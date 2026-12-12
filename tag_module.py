@@ -105,9 +105,10 @@ def api_tag_delete():
 
 
 # === [TAG_MODULE 3/4] START ===
-# 【功能備註】Genie 獨立自訂快捷 Tag 模組（第3段：前端 TAG_JS 雲端同步、Tag抽屜渲染與光標定位填入）
+# 【功能備註】Genie 獨立自訂快捷 Tag 模組（第3段：前端 TAG_JS 雲端同步、網格彈窗與即時搜尋過濾）
 TAG_JS = """
 let customTags = new Array();
+let tagManageMode = false;
 try { customTags = JSON.parse(localStorage.getItem("butler_custom_tags") || "[]"); } catch(e) { customTags = new Array(); }
 
 async function loadCloudTags(){
@@ -118,29 +119,23 @@ async function loadCloudTags(){
     if(Array.isArray(d.tags)){
       customTags = d.tags;
       try { localStorage.setItem("butler_custom_tags", JSON.stringify(customTags)); } catch(e) {}
-      if(curId === "record") renderTagDrawer();
+      let m = document.getElementById("tagModal");
+      if(m && m.style.display === "flex") renderTagGrid();
     }
   } catch(e) {}
 }
 
 function toggleTagDrawer(){
-  let td = document.getElementById("tagDrawer");
-  let sd = document.getElementById("chips");
-  let actBar = document.getElementById("actBar");
-  if(!td) return;
-  let isOpen = td.style.display === "flex";
-  if(sd) sd.style.display = "none";
-  td.style.display = isOpen ? "none" : "flex";
-  if(actBar) actBar.classList.toggle("top-bd", isOpen);
-  if(!isOpen) renderTagDrawer();
+  let m = document.getElementById("tagModal");
+  if(!m) return;
+  if(m.style.display === "flex"){ closeTagModal(); return; }
+  tagManageMode = false;
+  openTagManager();
 }
 
 function applyCustomTag(tpl){
+  closeTagModal();
   let inp = document.getElementById("txt");
-  let td = document.getElementById("tagDrawer");
-  let actBar = document.getElementById("actBar");
-  if(td) td.style.display = "none";
-  if(actBar) actBar.classList.add("top-bd");
   if(!inp) return;
   inp.value = tpl;
   inp.focus();
@@ -151,19 +146,13 @@ function applyCustomTag(tpl){
 
 function renderTagDrawer(){
   let td = document.getElementById("tagDrawer");
-  if(!td) return;
-  td.innerHTML = "";
-  customTags.forEach(tg => {
-    td.appendChild(makeChip(tg.name, () => applyCustomTag(tg.template), ""));
-  });
-  td.appendChild(makeChip("⚙️ 管理", openTagManager, "ok"));
+  if(td) td.style.display = "none";
 }
 """
 # === [TAG_MODULE 3/4] END ===
 
-
 # === [TAG_MODULE 4/4] START ===
-# 【功能備註】Genie 獨立自訂快捷 Tag 模組（第4段：前端 TAG_JS 新增、修改與刪除快捷 Tag 彈窗）
+# 【功能備註】Genie 獨立自訂快捷 Tag 模組（第4段：前端 TAG_JS 多列網格視窗與一鍵管理模式）
 TAG_JS += """
 function closeTagModal(){
   let m = document.getElementById("tagModal");
@@ -171,9 +160,9 @@ function closeTagModal(){
 }
 
 async function addOrEditTag(existing){
-  let name = prompt("請輸入 Tag 按鈕名稱（例如：🍜 食飯、🛒 買嘢、🧴 護膚）：", existing ? existing.name : "");
+  let name = prompt("請輸入 Tag 按鈕名稱（例如：🍜 食飯、🚇 地鐵葵興黃大仙）：", existing ? existing.name : "");
   if(name === null || !name.trim()) return;
-  let tpl = prompt("請輸入預設欄位模板（例如：項目： | 金額： | 付款：）：", existing ? existing.template : "項目： | 金額： | 付款：");
+  let tpl = prompt("請輸入預設欄位模板（例如：地鐵葵興黃大仙 $11 八達通）：", existing ? existing.template : "項目： | 金額： | 付款：");
   if(tpl === null || !tpl.trim()) return;
   try {
     let r = await fetch("/api/tag_save", {
@@ -185,8 +174,7 @@ async function addOrEditTag(existing){
     if(!r.ok || d.error) throw new Error(d.error || "儲存失敗");
     customTags = d.tags || new Array();
     try { localStorage.setItem("butler_custom_tags", JSON.stringify(customTags)); } catch(e) {}
-    renderTagDrawer();
-    openTagManager();
+    renderTagGrid();
   } catch(e) { alert("❌ " + e.message); }
 }
 
@@ -204,60 +192,102 @@ async function deleteCustomTag(tg){
     if(!r.ok || d.error) throw new Error(d.error || "刪除失敗");
     customTags = d.tags || new Array();
     try { localStorage.setItem("butler_custom_tags", JSON.stringify(customTags)); } catch(e) {}
-    renderTagDrawer();
-    openTagManager();
+    renderTagGrid();
   } catch(e) { alert("❌ " + e.message); }
+}
+
+function renderTagGrid(){
+  let list = document.getElementById("tagList");
+  let kwInp = document.getElementById("tagSearchInp");
+  if(!list) return;
+  let kw = kwInp ? kwInp.value.trim().toLowerCase() : "";
+  let filtered = kw ? customTags.filter(t => t.name.toLowerCase().includes(kw) || t.template.toLowerCase().includes(kw)) : customTags;
+  list.innerHTML = "";
+
+  let grid = document.createElement("div");
+  grid.style.cssText = "display:grid;grid-template-columns:repeat(auto-fill,minmax(108px,1fr));gap:8px;margin-top:4px";
+
+  if(tagManageMode){
+    let addBtn = document.createElement("button");
+    addBtn.className = "chip ok";
+    addBtn.style.cssText = "width:100%;padding:10px 6px;font-weight:bold;white-space:nowrap;overflow:hidden;text-overflow:ellipsis";
+    addBtn.innerText = "➕ 新增 Tag";
+    addBtn.onclick = () => addOrEditTag(null);
+    grid.appendChild(addBtn);
+  }
+
+  filtered.forEach(tg => {
+    if(!tagManageMode){
+      let btn = document.createElement("button");
+      btn.className = "chip";
+      btn.style.cssText = "width:100%;padding:10px 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis";
+      btn.title = tg.name + " → " + tg.template;
+      btn.innerText = tg.name;
+      btn.onclick = () => applyCustomTag(tg.template);
+      grid.appendChild(btn);
+    } else {
+      let card = document.createElement("div");
+      card.style.cssText = "display:flex;flex-direction:column;gap:4px;padding:6px;border:1px solid #475569;border-radius:10px";
+      let nm = document.createElement("div");
+      nm.style.cssText = "font-size:13px;font-weight:bold;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center";
+      nm.innerText = tg.name;
+      let act = document.createElement("div");
+      act.style.cssText = "display:flex;gap:4px";
+      let eb = document.createElement("button");
+      eb.className = "p-btn"; eb.style.flex = "1"; eb.innerText = "✏️";
+      eb.onclick = () => addOrEditTag(tg);
+      let db = document.createElement("button");
+      db.className = "p-btn del"; db.style.flex = "1"; db.innerText = "🗑️";
+      db.onclick = () => deleteCustomTag(tg);
+      act.appendChild(eb); act.appendChild(db);
+      card.appendChild(nm); card.appendChild(act);
+      grid.appendChild(card);
+    }
+  });
+
+  if(!filtered.length && !tagManageMode){
+    let empty = document.createElement("div");
+    empty.style.cssText = "text-align:center;color:#94a3b8;font-size:13px;padding:18px 0";
+    empty.innerText = kw ? "找不到符合的快捷 Tag" : "尚未設定自訂快捷 Tag，按右上角「⚙️ 管理」新增";
+    list.appendChild(empty);
+  } else {
+    list.appendChild(grid);
+  }
 }
 
 function openTagManager(){
   let m = document.getElementById("tagModal");
-  let list = document.getElementById("tagList");
-  if(!m || !list) return;
-  list.innerHTML = "";
-
-  let newBtn = document.createElement("button");
-  newBtn.className = "new-btn";
-  newBtn.innerText = "➕ 新增自訂快捷 Tag";
-  newBtn.onclick = () => addOrEditTag(null);
-  list.appendChild(newBtn);
-
-  if(!customTags.length){
-    let empty = document.createElement("div");
-    empty.style.cssText = "text-align:center;color:#94a3b8;font-size:13px;padding:14px 0";
-    empty.innerText = "尚未設定自訂快捷 Tag，按上方按鈕即可新增";
-    list.appendChild(empty);
-  } else {
-    customTags.forEach(tg => {
-      let item = document.createElement("div");
-      item.className = "p-item";
-      let info = document.createElement("div");
-      info.className = "p-info";
-      info.onclick = () => { closeTagModal(); applyCustomTag(tg.template); };
-      let title = document.createElement("div");
-      title.className = "p-title";
-      title.innerText = tg.name;
-      let sub = document.createElement("div");
-      sub.className = "p-sub";
-      sub.innerText = tg.template;
-      info.appendChild(title); info.appendChild(sub);
-
-      let acts = document.createElement("div");
-      acts.className = "p-acts";
-      let editBtn = document.createElement("button");
-      editBtn.className = "p-btn";
-      editBtn.innerText = "修改";
-      editBtn.onclick = () => addOrEditTag(tg);
-      let delBtn = document.createElement("button");
-      delBtn.className = "p-btn del";
-      delBtn.innerText = "刪除";
-      delBtn.onclick = () => deleteCustomTag(tg);
-      acts.appendChild(editBtn); acts.appendChild(delBtn);
-      item.appendChild(info); item.appendChild(acts);
-      list.appendChild(item);
-    });
+  if(!m) return;
+  let hd = m.querySelector(".modal-hd");
+  if(hd && !document.getElementById("tagModeBtn")){
+    let mBtn = document.createElement("button");
+    mBtn.id = "tagModeBtn";
+    mBtn.className = "p-btn";
+    mBtn.style.marginLeft = "auto";
+    mBtn.style.marginRight = "6px";
+    mBtn.onclick = () => { tagManageMode = !tagManageMode; mBtn.innerText = tagManageMode ? "✅ 完成" : "⚙️ 管理"; renderTagGrid(); };
+    hd.insertBefore(mBtn, hd.lastElementChild);
   }
+  let mBtn = document.getElementById("tagModeBtn");
+  if(mBtn) mBtn.innerText = tagManageMode ? "✅ 完成" : "⚙️ 管理";
+
+  let bd = document.getElementById("tagList");
+  if(bd && !document.getElementById("tagSearchInp")){
+    let sWrap = document.createElement("div");
+    sWrap.style.marginBottom = "8px";
+    let sInp = document.createElement("input");
+    sInp.id = "tagSearchInp";
+    sInp.type = "text";
+    sInp.placeholder = "🔍 搜尋快捷 Tag...";
+    sInp.style.cssText = "width:100%;box-sizing:border-box;padding:8px 10px;border-radius:10px;border:1px solid #475569;background:transparent;color:inherit;font-size:14px";
+    sInp.oninput = renderTagGrid;
+    sWrap.appendChild(sInp);
+    bd.parentNode.insertBefore(sWrap, bd);
+  }
+  let sInp = document.getElementById("tagSearchInp");
+  if(sInp) sInp.value = "";
+  renderTagGrid();
   m.style.display = "flex";
 }
 """
 # === [TAG_MODULE 4/4] END ===
-
