@@ -10,9 +10,9 @@
      - `TODO_MODULE 4/5`：Flask 路由（`/api/todos`、`/api/todo_add`、`/api/todo_edit`、`/api/todo_toggle`）。
      - `TODO_MODULE 5/5`：前端獨立 `TODO_JS` 引擎（頂部標題顯示星期 `📌 To-Do YYYY-MM-DD 星期幾`、無日期項目使用隱形全形空白前綴與有日期項目垂直對齊、四層排序保護、拖曳手柄 `⠿` 上下拉推調序 `localStorage["butler_todo_order"]`）。
    - **`tag_module.py`（獨立自訂快捷 Tag 藍圖模組 `tag_bp`）**：
-     - `TAG_MODULE 1/4`：Google Sheets `tags` 4 欄（`[TagID, Tag名稱, 預設欄位模板, 建立時間]`）雲端讀寫與快取失效引擎。
+     - `TAG_MODULE 1/4`：Google Sheets `tags` 5 欄（`[TagID, Tag名稱, 預設欄位模板, 建立時間, 分類]`，向下兼容舊 4 欄預設歸類「一般」）雲端讀寫與快取失效引擎。
      - `TAG_MODULE 2/4`：Flask 路由（`/api/tags`、`/api/tag_save`、`/api/tag_delete`）。
-     - `TAG_MODULE 3/4` & `4/4`：前端獨立 `TAG_JS` 引擎（雲端同步 `localStorage["butler_custom_tags"]`、可折疊 `tagDrawer` 橫向抽屜、點擊自動填入模板並將光標定位於首個冒號 `：` 後方、`⚙️ 管理` 新增／修改／刪除視窗）。
+     - `TAG_MODULE 3/4` & `4/4`：前端獨立 `TAG_JS` 引擎（雲端同步 `localStorage["butler_custom_tags"]`、多列網格彈窗 `tagModal`、頂部即時搜尋框與分類篩選列 `全部 / 交通 / 飲食...`、點擊自動填入模板並將光標定位於首個冒號 `：` 後方、右上角 `⚙️ 管理` 一鍵切換新增／修改／刪除模式）。
    - **`main.py` 全檔模組索引（PART 1 至 PART 9 連續無跳號）**：
      - `PART 1/9`：基礎設定、dotenv 載入、`GAS_WEBAPP_URL` 試算表轉接引擎（`ThreadPoolExecutor` 並行讀取 ＋ 20 秒 TTL 快取 ＋ 寫入失效）。
      - `PART 2A & 2B/9`：零硬編碼動態模型抓取 ＋ 雙引擎智慧呼叫（Gemini 12 秒超時快切單輪輪詢 ＋ Groq 免費 API 動態模型無縫接力備援）。
@@ -28,8 +28,8 @@
        - `5B2`：五大分頁結構化解析 Prompt（支援補記過去日期 `YYYY-MM-DD`、動態擴展消費分類、統一項目命名去多餘空格如 `巴士38`、`Inventory` 分離品項與牌子）。
        - `5C`：多模態解析執行與近 30 日綜合問答（禁用 `**` 星號）。
        - `5D`：編號預覽卡片生成（含補記日期標籤 `[MM-DD]`、牌子顯示、`$00.00` 金額格式）與漏填付款方式追問。
-     - `PART 6A/6B/6C/9`：全平台自適應雙主題網頁（`Microsoft JhengHei UI` 中英統一字體、`10px` 俐落小圓角防吃字、手機 `100dvh` / `-webkit-fill-available` 貼齊、電腦滑鼠白底黑字 / 手機深色黑底白字、頂部雙列滿版標籤、內嵌無彈窗 `To-Do` 視圖、全屏 `+Project` 管理頁、可折疊 `Stat` 與 `Tag` 抽屜）。
-     - `PART 7A/7B/7C/7D/7E/9`：前端完整 `<script>` 引擎（`7D` 由 `todo_module` 與 `tag_module` 注入 `TODO_JS` ＋ `TAG_JS`；其餘負責跳秒計時、點擊氣泡靜音複製、`Record` 本地最後 10 條記憶、可折疊 `📊 Stat` 與 `🏷️ Tag` 抽屜、精簡按鈕 `📊 Stat` / `🏷️ Tag` / `📋 Copy` / `✅ OK` / `🗑️ Del`）。
+     - `PART 6A/6B/6C/9`：全平台自適應雙主題網頁（`Microsoft JhengHei UI` 中英統一字體、`10px` 俐落小圓角防吃字、手機 `100dvh` / `-webkit-fill-available` 貼齊、電腦滑鼠白底黑字 / 手機深色黑底白字、頂部雙列滿版標籤、內嵌無彈窗 `To-Do` 視圖、全屏 `+Project` 管理頁、可折疊 `Stat` 抽屜與 `tagModal` 彈窗）。
+     - `PART 7A/7B/7C/7D/7E/9`：前端完整 `<script>` 引擎（`7D` 由 `todo_module` 與 `tag_module` 注入 `TODO_JS` ＋ `TAG_JS`；其餘負責跳秒計時、點擊氣泡靜音複製、`Record` 本地最後 10 條記憶、可折疊 `📊 Stat` 抽屜、精簡按鈕 `📊 Stat` / `🏷️ Tag` / `📋 Copy` / `✅ OK` / `🗑️ Del`）。
      - `PART 8A & 8B/9`：PNG 圖示生成（`/icon.png` 五角星與純白 `/blank.png`）、可 Install App 的純白 PWA Manifest、PIN 驗證、首頁與掛載 `todo_bp` 及 `tag_bp` 藍圖。
      - `PART 9/9`：雲端專案管理路由（新建/改名/刪除）、`/api/chat` 對話主路由與伺服器啟動入口。
 
@@ -49,9 +49,9 @@
      - 正式入表自動回報 `#列號`；調閱 `intake #100-#110` 或 `查紀錄`；關鍵字搜尋最近 30 條 `查 accounting 八達通`、`找 accounting 巴士`、`查 急凍藍莓`（自動轉 `YYYY-MM-DD` 並按欄位寬度垂直對齊）；雙向語序修改/刪除已入表（支援 `改 accounting #78 $38.5` 或 `accounting #78 改 $38.5`）。
    - **零 AI 五大快捷查詢（收納於底部 `📊 Stat` 可折疊抽屜，點開選完自動收合）**：
      - `🥗 Diet`（今日營養進度與動態目標缺口）、`🩺 Body`（最新身體/驗血指標）、`💸 Expense`（當月動態分類與付款方式加總）、`✨ Skin`（近 7 日護膚＋最後 2 次膚況）、`📦 Stock`（分牌子列出餘數，多牌子品項自動加總顯示 `[總計：XX]`）。
-   - **雲端自訂快捷模板 Tag（收納於底部 `🏷️ Tag` 可折疊抽屜，獨立模組 `tag_module.py`）**：
-     - 對應 Google Sheets `tags` 分頁（4 欄：`[TagID, Tag名稱, 預設欄位模板, 建立時間]`），多裝置即時雲端同步。
-     - 點按 `🏷️ Tag` 展開自訂 Tag 抽屜（與 `📊 Stat` 抽屜互斥展開）；點按任何自訂 Tag 自動收起抽屜、填入預設欄位模板並將光標自動定位於首個冒號 `：` 後方；點按 `⚙️ 管理` 可隨時 **➕ 新增**、**✏️ 修改** 或 **🗑️ 刪除** 任何 Tag。
+   - **雲端自訂分類快捷模板 Tag（底部 `🏷️ Tag` 網格彈窗，獨立模組 `tag_module.py`）**：
+     - 對應 Google Sheets `tags` 分頁（5 欄：`[TagID, Tag名稱, 預設欄位模板, 建立時間, 分類]`），多裝置即時雲端同步。
+     - 點按 `🏷️ Tag` 打開多列自動換行網格彈窗（`tagModal`），頂部附設**即時搜尋框**與**動態分類篩選列**（`全部`、自訂分類如 `交通` / `飲食` / `護膚`）；點按任何 Tag 自動關閉視窗、填入預設模板並將光標定位於首個冒號 `：` 後方；點按右上角 `⚙️ 管理` 切換管理模式，隨時 **➕ 新增**、**✏️ 修改**（名稱／分類／模板）或 **🗑️ 刪除** 任何 Tag。
    - **零 AI 指定日期營養統計**：凡問任何指定日期的營養或飲食（如 `12月9日`、`12月9日的蛋白質`、`尋日食咗咩`），於路由頂層直接攔截並由 Python 逐列精準加總，對照 `_calc_smart_targets()` 動態目標（`已攝取 / 應該攝取量`，顯示尚差或 `✅ 已達標`）。
    - **出入庫與牌子/單位**：`Inventory` 6 欄 `[日期, 項目, 牌子, 出入庫數量, 單位, 剩餘]`，僅明確提「入庫/出庫」才觸發，按 `(項目, 牌子)` 獨立累計結餘，支援包裝乘法換算（`30粒x10` → `+300粒`）並沿用歷史單位。對話僅存 `localStorage["butler_record_recent"]`。
 2. **📌 To-Do 內嵌式隨手時間軸清單（獨立模組 `todo_module.py`，對應 Google Sheets `to-do` 4 欄）**：
