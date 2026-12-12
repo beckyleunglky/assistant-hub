@@ -1,5 +1,5 @@
 # === [TAG_MODULE 1/4] START ===
-# 【功能備註】Genie 獨立自訂快捷 Tag 模組（第1段：Google Sheets tags 分頁雲端讀寫引擎）
+# 【功能備註】Genie 獨立自訂快捷 Tag 模組（第1段：Google Sheets tags 5欄雲端讀寫與分類支援）
 import time
 from datetime import datetime
 import pytz
@@ -11,8 +11,8 @@ def _get_tags_ws(sh):
     from main import get_ws_ci
     ws = get_ws_ci(sh, "tags")
     if not ws:
-        ws = sh.add_worksheet(title="tags", rows=500, cols=4)
-        ws.append_row(["TagID", "Tag名稱", "預設欄位模板", "建立時間"], value_input_option="USER_ENTERED")
+        ws = sh.add_worksheet(title="tags", rows=500, cols=5)
+        ws.append_row(["TagID", "Tag名稱", "預設欄位模板", "建立時間", "分類"], value_input_option="USER_ENTERED")
     return ws
 
 def get_cloud_tags(sh=None):
@@ -25,25 +25,28 @@ def get_cloud_tags(sh=None):
         tid = col_val(r, 0)
         name = col_val(r, 1)
         tpl = col_val(r, 2)
+        cat = col_val(r, 4) or "一般"
         if not tid or not name or tid.startswith("TagID"):
             continue
-        out.append({"row_index": idx, "id": tid, "name": name, "template": tpl})
+        out.append({"row_index": idx, "id": tid, "name": name, "template": tpl, "category": cat})
     return out
 
-def save_cloud_tag(tid, name, tpl):
+def save_cloud_tag(tid, name, tpl, cat="一般"):
     from main import get_sheet, col_val, invalidate_sheet_cache
     sh = get_sheet()
     ws = _get_tags_ws(sh)
     rows = ws.get_all_values()
     hk_now = datetime.now(pytz.timezone("Asia/Hong_Kong")).strftime("%Y-%m-%d %H:%M")
+    cat_clean = str(cat or "一般").strip() or "一般"
     for idx, r in enumerate(rows[1:], start=2):
         if col_val(r, 0) == tid:
             ws.update_cell(idx, 2, name)
             ws.update_cell(idx, 3, tpl)
+            ws.update_cell(idx, 5, cat_clean)
             invalidate_sheet_cache("tags")
             return get_cloud_tags(sh)
     new_id = tid or f"tag_{int(time.time() * 1000)}"
-    ws.append_row([new_id, name, tpl, hk_now], value_input_option="USER_ENTERED")
+    ws.append_row([new_id, name, tpl, hk_now, cat_clean], value_input_option="USER_ENTERED")
     invalidate_sheet_cache("tags")
     return get_cloud_tags(sh)
 
@@ -60,8 +63,9 @@ def delete_cloud_tag(tid):
 # === [TAG_MODULE 1/4] END ===
 
 
+
 # === [TAG_MODULE 2/4] START ===
-# 【功能備註】Genie 獨立自訂快捷 Tag 模組（第2段：/api/tags 讀取、新增修改與刪除路由）
+# 【功能備註】Genie 獨立自訂快捷 Tag 模組（第2段：/api/tags 讀取、含分類新增修改與刪除路由）
 @tag_bp.route("/api/tags")
 def api_tags():
     from main import check_pin
@@ -81,10 +85,11 @@ def api_tag_save():
     tid = str(data.get("id", "")).strip()
     name = str(data.get("name", "")).strip()
     tpl = str(data.get("template", "")).strip()
+    cat = str(data.get("category", "一般")).strip() or "一般"
     if not name or not tpl:
         return jsonify({"error": "請填寫 Tag 名稱及預設模板"}), 400
     try:
-        return jsonify({"tags": save_cloud_tag(tid, name, tpl)})
+        return jsonify({"tags": save_cloud_tag(tid, name, tpl, cat)})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -105,10 +110,11 @@ def api_tag_delete():
 
 
 # === [TAG_MODULE 3/4] START ===
-# 【功能備註】Genie 獨立自訂快捷 Tag 模組（第3段：前端 TAG_JS 雲端同步、網格彈窗與即時搜尋過濾）
+# 【功能備註】Genie 獨立自訂快捷 Tag 模組（第3段：前端 TAG_JS 雲端同步、分類篩選列與光標填入）
 TAG_JS = """
 let customTags = new Array();
 let tagManageMode = false;
+let selectedTagCat = "全部";
 try { customTags = JSON.parse(localStorage.getItem("butler_custom_tags") || "[]"); } catch(e) { customTags = new Array(); }
 
 async function loadCloudTags(){
@@ -148,11 +154,30 @@ function renderTagDrawer(){
   let td = document.getElementById("tagDrawer");
   if(td) td.style.display = "none";
 }
+
+function renderTagCatBar(){
+  let bar = document.getElementById("tagCatBar");
+  if(!bar) return;
+  let cats = ["全部"];
+  customTags.forEach(t => { let c = (t.category || "一般").trim(); if(c && !cats.includes(c)) cats.push(c); });
+  if(!cats.includes(selectedTagCat)) selectedTagCat = "全部";
+  bar.innerHTML = "";
+  cats.forEach(c => {
+    let b = document.createElement("button");
+    b.className = "chip" + (selectedTagCat === c ? " ok" : "");
+    b.style.cssText = "padding:4px 10px;font-size:12px;flex:0 0 auto";
+    b.innerText = c;
+    b.onclick = () => { selectedTagCat = c; renderTagGrid(); };
+    bar.appendChild(b);
+  });
+}
 """
 # === [TAG_MODULE 3/4] END ===
 
+
+
 # === [TAG_MODULE 4/4] START ===
-# 【功能備註】Genie 獨立自訂快捷 Tag 模組（第4段：前端 TAG_JS 多列網格視窗與一鍵管理模式）
+# 【功能備註】Genie 獨立自訂快捷 Tag 模組（第4段：前端 TAG_JS 分類網格視窗與一鍵管理模式）
 TAG_JS += """
 function closeTagModal(){
   let m = document.getElementById("tagModal");
@@ -160,15 +185,18 @@ function closeTagModal(){
 }
 
 async function addOrEditTag(existing){
-  let name = prompt("請輸入 Tag 按鈕名稱（例如：🍜 食飯、🚇 地鐵葵興黃大仙）：", existing ? existing.name : "");
+  let name = prompt("1/3 請輸入 Tag 按鈕名稱（例如：🚇 地鐵葵興黃大仙）：", existing ? existing.name : "");
   if(name === null || !name.trim()) return;
-  let tpl = prompt("請輸入預設欄位模板（例如：地鐵葵興黃大仙 $11 八達通）：", existing ? existing.template : "項目： | 金額： | 付款：");
+  let defCat = existing ? (existing.category || "一般") : (selectedTagCat !== "全部" ? selectedTagCat : "一般");
+  let cat = prompt("2/3 請輸入分類名稱（例如：交通、飲食、護膚、購物）：", defCat);
+  if(cat === null) return;
+  let tpl = prompt("3/3 請輸入預設欄位模板（例如：地鐵葵興黃大仙 $11 八達通）：", existing ? existing.template : "項目： | 金額： | 付款：");
   if(tpl === null || !tpl.trim()) return;
   try {
     let r = await fetch("/api/tag_save", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({pin: pin, id: existing ? existing.id : "", name: name.trim(), template: tpl.trim()})
+      body: JSON.stringify({pin: pin, id: existing ? existing.id : "", name: name.trim(), category: cat.trim() || "一般", template: tpl.trim()})
     });
     let d = await r.json();
     if(!r.ok || d.error) throw new Error(d.error || "儲存失敗");
@@ -197,13 +225,17 @@ async function deleteCustomTag(tg){
 }
 
 function renderTagGrid(){
+  renderTagCatBar();
   let list = document.getElementById("tagList");
   let kwInp = document.getElementById("tagSearchInp");
   if(!list) return;
   let kw = kwInp ? kwInp.value.trim().toLowerCase() : "";
-  let filtered = kw ? customTags.filter(t => t.name.toLowerCase().includes(kw) || t.template.toLowerCase().includes(kw)) : customTags;
+  let filtered = customTags.filter(t => {
+    let catOk = selectedTagCat === "全部" || (t.category || "一般") === selectedTagCat;
+    let kwOk = !kw || t.name.toLowerCase().includes(kw) || t.template.toLowerCase().includes(kw) || (t.category || "").toLowerCase().includes(kw);
+    return catOk && kwOk;
+  });
   list.innerHTML = "";
-
   let grid = document.createElement("div");
   grid.style.cssText = "display:grid;grid-template-columns:repeat(auto-fill,minmax(108px,1fr));gap:8px;margin-top:4px";
 
@@ -221,7 +253,7 @@ function renderTagGrid(){
       let btn = document.createElement("button");
       btn.className = "chip";
       btn.style.cssText = "width:100%;padding:10px 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis";
-      btn.title = tg.name + " → " + tg.template;
+      btn.title = "[" + (tg.category || "一般") + "] " + tg.name + " → " + tg.template;
       btn.innerText = tg.name;
       btn.onclick = () => applyCustomTag(tg.template);
       grid.appendChild(btn);
@@ -231,6 +263,9 @@ function renderTagGrid(){
       let nm = document.createElement("div");
       nm.style.cssText = "font-size:13px;font-weight:bold;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center";
       nm.innerText = tg.name;
+      let sub = document.createElement("div");
+      sub.style.cssText = "font-size:11px;color:#94a3b8;text-align:center";
+      sub.innerText = tg.category || "一般";
       let act = document.createElement("div");
       act.style.cssText = "display:flex;gap:4px";
       let eb = document.createElement("button");
@@ -240,7 +275,7 @@ function renderTagGrid(){
       db.className = "p-btn del"; db.style.flex = "1"; db.innerText = "🗑️";
       db.onclick = () => deleteCustomTag(tg);
       act.appendChild(eb); act.appendChild(db);
-      card.appendChild(nm); card.appendChild(act);
+      card.appendChild(nm); card.appendChild(sub); card.appendChild(act);
       grid.appendChild(card);
     }
   });
@@ -248,7 +283,7 @@ function renderTagGrid(){
   if(!filtered.length && !tagManageMode){
     let empty = document.createElement("div");
     empty.style.cssText = "text-align:center;color:#94a3b8;font-size:13px;padding:18px 0";
-    empty.innerText = kw ? "找不到符合的快捷 Tag" : "尚未設定自訂快捷 Tag，按右上角「⚙️ 管理」新增";
+    empty.innerText = kw ? "找不到符合的快捷 Tag" : "此分類暫無快捷 Tag，按右上角「⚙️ 管理」新增";
     list.appendChild(empty);
   } else {
     list.appendChild(grid);
@@ -261,10 +296,7 @@ function openTagManager(){
   let hd = m.querySelector(".modal-hd");
   if(hd && !document.getElementById("tagModeBtn")){
     let mBtn = document.createElement("button");
-    mBtn.id = "tagModeBtn";
-    mBtn.className = "p-btn";
-    mBtn.style.marginLeft = "auto";
-    mBtn.style.marginRight = "6px";
+    mBtn.id = "tagModeBtn"; mBtn.className = "p-btn"; mBtn.style.marginLeft = "auto"; mBtn.style.marginRight = "6px";
     mBtn.onclick = () => { tagManageMode = !tagManageMode; mBtn.innerText = tagManageMode ? "✅ 完成" : "⚙️ 管理"; renderTagGrid(); };
     hd.insertBefore(mBtn, hd.lastElementChild);
   }
@@ -273,16 +305,17 @@ function openTagManager(){
 
   let bd = document.getElementById("tagList");
   if(bd && !document.getElementById("tagSearchInp")){
-    let sWrap = document.createElement("div");
-    sWrap.style.marginBottom = "8px";
+    let topBox = document.createElement("div");
+    topBox.style.cssText = "display:flex;flex-direction:column;gap:6px;margin-bottom:8px";
     let sInp = document.createElement("input");
-    sInp.id = "tagSearchInp";
-    sInp.type = "text";
-    sInp.placeholder = "🔍 搜尋快捷 Tag...";
+    sInp.id = "tagSearchInp"; sInp.type = "text"; sInp.placeholder = "🔍 搜尋快捷 Tag...";
     sInp.style.cssText = "width:100%;box-sizing:border-box;padding:8px 10px;border-radius:10px;border:1px solid #475569;background:transparent;color:inherit;font-size:14px";
     sInp.oninput = renderTagGrid;
-    sWrap.appendChild(sInp);
-    bd.parentNode.insertBefore(sWrap, bd);
+    let cBar = document.createElement("div");
+    cBar.id = "tagCatBar";
+    cBar.style.cssText = "display:flex;gap:6px;overflow-x:auto;padding-bottom:2px";
+    topBox.appendChild(sInp); topBox.appendChild(cBar);
+    bd.parentNode.insertBefore(topBox, bd);
   }
   let sInp = document.getElementById("tagSearchInp");
   if(sInp) sInp.value = "";
@@ -291,3 +324,4 @@ function openTagManager(){
 }
 """
 # === [TAG_MODULE 4/4] END ===
+
