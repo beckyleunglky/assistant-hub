@@ -1919,14 +1919,12 @@ function renderChat(){
 
 
 
-
-
 # === [PART 7D/9] START ===
-# 【功能備註】前端核心引擎（D1段：由獨立模組 todo_module、tag_module 與 proj_module 注入前端引擎）
+# 【功能備註】前端核心引擎（D1段：由獨立模組 todo_module、tag_module 與 proj_module 安全注入前端引擎）
 from todo_module import TODO_JS
 from tag_module import TAG_JS
 from proj_module import PROJ_JS
-HTML_JS_1D1 = TODO_JS + "\n" + TAG_JS + "\n" + PROJ_JS
+HTML_JS_1D1 = f"\nwindow.eval({json.dumps(TODO_JS + chr(10) + TAG_JS + chr(10) + PROJ_JS)});\n"
 # === [PART 7D/9] END ===
 
 
