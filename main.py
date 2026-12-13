@@ -308,10 +308,8 @@ def call_gemini_smart(parts, use_search=False, json_mode=False):
 
 
 
-
-
 # === [PART 3/9] START ===
-# 【功能備註】雲端專案與對話資料庫（安全欄位取值、不靜默吞錯、Record與OCR過渡模式均不寫入chat_logs）
+# 【功能備註】雲端對話資料庫基礎讀寫（專案與雙層記憶邏輯已抽離至 proj_module.py）
 def col_val(row, idx):
     return str(row[idx]).strip() if len(row) > idx else ""
 
@@ -319,75 +317,25 @@ def get_chat_ws(sh):
     ws = get_ws_ci(sh, "chat_logs")
     if not ws:
         ws = sh.add_worksheet(title="chat_logs", rows=2000, cols=6)
-        ws.append_row(["ProjectID", "Project名", "人設指令", "角色", "內容", "時間"], value_input_option="USER_ENTERED")
+        ws.append_row(["ProjectID", "Project名", "Core內容", "角色", "內容", "時間"], value_input_option="USER_ENTERED")
     return ws
 
-def _write_chat_turn_sync(pid, pname, persona, role, text, ts_str):
+def _write_chat_turn_sync(pid, pname, core_txt, role, text, ts_str):
     with _CHAT_LOG_LOCK:
         sh = get_sheet()
         ws = get_chat_ws(sh)
-        ws.append_row([pid, pname, persona, role, text, ts_str], value_input_option="USER_ENTERED")
+        ws.append_row([pid, pname, core_txt, role, text, ts_str], value_input_option="USER_ENTERED")
 
-def save_chat_turn(pid, pname, persona, role, text, ts_str):
+def save_chat_turn(pid, pname, core_txt, role, text, ts_str):
     if not pid or pid in ("record", "ocr") or pname == "Image to Txt":
         return True
     invalidate_sheet_cache("chat_logs")
     threading.Thread(
         target=_write_chat_turn_sync,
-        args=(pid, pname, persona, role, text, ts_str),
+        args=(pid, pname, core_txt, role, text, ts_str),
         daemon=True,
     ).start()
     return True
-
-def load_cloud_projects(sh=None):
-    projs = {
-        "record": {"id": "record", "name": "📝 Record", "mode": "record", "persona": "", "msgs": []},
-        "advisor": {"id": "advisor", "name": "💬 Consultant", "mode": "consultant", "persona": "", "msgs": []},
-        "ocr": {"id": "ocr", "name": "🖼️ Image to Txt", "mode": "ocr", "persona": "", "msgs": []}
-    }
-    sh = sh or get_sheet()
-    ws = get_chat_ws(sh)
-    rows = ws.get_all_values()
-    for r in rows[1:]:
-        pid = col_val(r, 0)
-        pname = col_val(r, 1) or pid
-        persona = col_val(r, 2)
-        role = col_val(r, 3)
-        msg_txt = col_val(r, 4)
-        if not pid or pid in ("record", "ocr") or pname == "Image to Txt":
-            continue
-        if pid not in projs:
-            projs[pid] = {"id": pid, "name": pname, "mode": "consultant", "persona": persona, "msgs": []}
-        else:
-            if pname and pid != "advisor":
-                projs[pid]["name"] = pname
-            if persona:
-                projs[pid]["persona"] = persona
-        if msg_txt and msg_txt not in ("created", "已建立專案") and role in ("u", "b"):
-            projs[pid]["msgs"].append({"role": role, "text": msg_txt})
-    for pid in projs:
-        projs[pid]["msgs"] = projs[pid]["msgs"][-30:]
-    return projs
-
-def rename_cloud_project(pid, new_name):
-    if not pid or not new_name or pid in ("record", "advisor", "ocr"):
-        return
-    sh = get_sheet()
-    ws = get_chat_ws(sh)
-    rows = ws.get_all_values()
-    for idx, r in enumerate(rows[1:], start=2):
-        if col_val(r, 0) == pid:
-            ws.update_cell(idx, 2, new_name)
-
-def delete_cloud_project(pid):
-    if not pid or pid in ("record", "advisor", "ocr"):
-        return
-    sh = get_sheet()
-    ws = get_chat_ws(sh)
-    rows = ws.get_all_values()
-    to_del = [idx for idx, r in enumerate(rows[1:], start=2) if col_val(r, 0) == pid]
-    for idx in reversed(to_del):
-        ws.delete_rows(idx)
 
 def build_sheets_context(sh):
     sh.preload(["intake", "accounting"])
@@ -406,6 +354,7 @@ def build_sheets_context(sh):
         lines.append(f"本月累計消費：${m_total:g}")
     return "\n".join(lines)
 # === [PART 3/9] END ===
+
 
 
 
@@ -493,8 +442,9 @@ def handle_daily_analysis(sh):
 
 
 
+
 # === [PART 4C/9] START ===
-# 【功能備註】To Txt 極速OCR與 Chat/Project 聯網問答（去八股開場白、禁用###與***繁雜符號）
+# 【功能備註】To Txt 極速OCR與 Chat/Project 三層記憶聯網問答（委託 proj_module 執行）
 def handle_ocr_mode(text, imgs, ts_str):
     if not imgs:
         return "請先拍攝或選擇包含文字的圖片，我會立即為你準確提取文字。"
@@ -510,35 +460,8 @@ def handle_ocr_mode(text, imgs, ts_str):
     return call_gemini_smart(parts, use_search=False, json_mode=False).strip()
 
 def handle_consultant_mode(sh, text, imgs, proj, ts_str):
-    pid = proj.get("id", "advisor")
-    pname = proj.get("name", "💬 Chat")
-    persona = proj.get("persona", "")
-    sh.preload(["chat_logs", "intake", "accounting"] if pid == "advisor" else ["chat_logs"])
-    all_projs = load_cloud_projects(sh)
-    hist = all_projs.get(pid, {}).get("msgs", [])[-12:]
-    hist_txt = "\n".join([f"{'User' if m['role']=='u' else 'Assistant'}: {m['text']}" for m in hist])
-    save_chat_turn(pid, pname, persona, "u", text or "📷 [圖片]", ts_str)
-
-    ctx = build_sheets_context(sh) if pid == "advisor" else ""
-    role_desc = f"角色設定：{persona}。" if persona else "精通香港本地生活、營養飲食、個人理財與各類消費分析。"
-    sys_msg = (
-        f"專案：{pname}。{role_desc}"
-        "請用自然、精準、簡潔的繁體中文直接回答問題。"
-        "【排版與語氣嚴格要求】：\n"
-        "1. 嚴禁使用「作為你的專屬 AI 顧問」、「你好！很高興為你解答」等客套開場白，開門見山直接答重點。\n"
-        "2. 嚴禁使用 ### 標題符號或大量 *** 星號框線，版面保持乾淨清爽（可用簡潔數字編號或 • 分點）。\n"
-        "3. 遇到產品型號、規格、最新資訊或專業知識時，善用 Google 搜尋核實真確資料。"
-    )
-    if ctx:
-        sys_msg += f"\n\n【用戶最新 Google Sheets 數據（僅供唯讀參考）】\n{ctx}"
-    if hist_txt:
-        sys_msg += f"\n\n【近期對話紀錄】\n{hist_txt}"
-
-    parts = [f"{sys_msg}\n\n用戶最新訊息：{text}"] + [_b64_to_part(img_b64) for img_b64 in imgs]
-    rep = call_gemini_smart(parts, use_search=True, json_mode=False).strip()
-    rep = re.sub(r"^#{1,6}\s*", "", rep, flags=re.M).replace("***", "")
-    save_chat_turn(pid, pname, persona, "b", rep, ts_str)
-    return rep
+    from proj_module import handle_project_chat
+    return handle_project_chat(sh, text, imgs, proj, ts_str)
 # === [PART 4C/9] END ===
 
 
@@ -1457,8 +1380,9 @@ html.is-pc .td-edit{border-color:#cbd5e1 !important;color:#334155 !important}
 # === [PART 6B/9] END ===
 
 
+
 # === [PART 6C/9] START ===
-# 【功能備註】網頁主體HTML結構（頂部導航、聊天區、內嵌To-Do、可折疊Stat與自訂Tag抽屜及底部操作列）及HTML_HEAD拼合（C段）
+# 【功能備註】網頁主體HTML結構（頂部導航、聊天區、內嵌To-Do、Tools與Core彈窗及底部操作列）及HTML_HEAD拼合（C段）
 HTML_BODY = """<body><div class="app-shell">
 <div class="tabs-wrap">
   <div class="tabs-row" id="fixedTabs"></div>
@@ -1493,8 +1417,18 @@ HTML_BODY = """<body><div class="app-shell">
 </div>
 <div class="modal-bg" id="tagModal" onclick="if(event.target===this)closeTagModal()">
   <div class="modal">
-    <div class="modal-hd"><span>🏷️ 自訂快捷 Tag 管理</span><button class="p-btn" onclick="closeTagModal()">✕</button></div>
+    <div class="modal-hd"><span>🧰 Tools</span><button class="p-btn" onclick="closeTagModal()">✕</button></div>
     <div class="modal-bd" id="tagList"></div>
+  </div>
+</div>
+<div class="modal-bg" id="coreModal" onclick="if(event.target===this)closeCoreModal()">
+  <div class="modal">
+    <div class="modal-hd"><span id="coreModalTitle">🧠 Core 核心內容</span><button class="p-btn" onclick="closeCoreModal()">✕</button></div>
+    <div class="modal-bd">
+      <div style="font-size:12.5px;color:#94a3b8;line-height:1.4">寫入長期背景、角色定位或固定規則。每次對話 AI 都會優先參考，且按「🧹 Clear」時永遠保留。</div>
+      <textarea id="coreTextarea" rows="8" placeholder="例如：2位大人、預算$8000、已訂西門町酒店..." style="width:100%;padding:10px 12px;border-radius:10px;border:1px solid #475569;background:transparent;color:inherit;font-size:14.5px;line-height:1.5;resize:vertical"></textarea>
+      <button class="new-btn" onclick="saveCoreModal()">💾 儲存 Core 內容</button>
+    </div>
   </div>
 </div>
 """
@@ -1506,9 +1440,8 @@ HTML_HEAD = HTML_CSS_BASE + HTML_CSS_MODAL_PC + HTML_BODY
 
 
 
-
 # === [PART 7A/9] START ===
-# 【功能備註】前端核心引擎（A段：獨立完整閉合script、點擊氣泡靜音複製、Record本地最後10條對話記憶、即時跳秒計時）
+# 【功能備註】前端核心引擎（A段：點擊氣泡靜音複製、黃色星星收藏切換、Record本地記憶與即時跳秒計時）
 HTML_JS_1A = """<script>
 let pin = localStorage.getItem("butler_pin") || "";
 let projects = {}, curId = "record", isSending = false;
@@ -1517,9 +1450,7 @@ let closedTabs = JSON.parse(localStorage.getItem("butler_closed_tabs") || "[]");
 function getProj(id){ return Object.prototype.hasOwnProperty.call(projects, id) ? Reflect.get(projects, id) : null; }
 
 function saveRecordLocal(msgs){
-  try {
-    localStorage.setItem("butler_record_recent", JSON.stringify((msgs || []).slice(-10)));
-  } catch(e) {}
+  try { localStorage.setItem("butler_record_recent", JSON.stringify((msgs || []).slice(-10))); } catch(e) {}
 }
 
 function copyTextSilent(txt, onDone){
@@ -1549,17 +1480,38 @@ function startTicker(el, prefix){
   return () => clearInterval(iv);
 }
 
-function addMsg(t, cls){
+function addMsg(t, cls, msgObj = null){
   let c = document.getElementById("chat"), d = document.createElement("div");
   d.className = "msg " + cls;
   d.style.cursor = "pointer";
   d.title = "輕點複製內容";
+  if(msgObj && msgObj.star) d.style.borderColor = "#eab308";
+
   let body = document.createElement("div");
   body.innerText = t;
-  let tm = document.createElement("div");
-  tm.style.cssText = "font-size:10.5px;opacity:0.65;text-align:right;margin-top:4px";
+
+  let foot = document.createElement("div");
+  foot.style.cssText = "display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:4px";
+
+  let tm = document.createElement("span");
+  tm.style.cssText = "font-size:10.5px;opacity:0.65";
   let origTime = new Date().toTimeString().slice(0, 5);
   tm.innerText = origTime;
+  foot.appendChild(tm);
+
+  if(msgObj && !["record", "ocr", "todo"].includes(curId)){
+    let stBtn = document.createElement("span");
+    stBtn.title = "星標收藏重點（Clear 時保留）";
+    stBtn.style.cssText = "font-size:14px;line-height:1;padding:1px 3px;cursor:pointer;user-select:none;opacity:" + (msgObj.star ? "1" : "0.55");
+    stBtn.innerText = msgObj.star ? "⭐" : "☆";
+    stBtn.onclick = (e) => {
+      e.stopPropagation();
+      msgObj.text = body.innerText;
+      toggleBubbleStar(msgObj, stBtn, d);
+    };
+    foot.appendChild(stBtn);
+  }
+
   d.onclick = () => {
     let sel = window.getSelection ? window.getSelection().toString() : "";
     if(sel) return;
@@ -1569,7 +1521,7 @@ function addMsg(t, cls){
       setTimeout(() => { tm.innerText = origTime; tm.style.opacity = "0.65"; }, 1200);
     });
   };
-  d.appendChild(body); d.appendChild(tm);
+  d.appendChild(body); d.appendChild(foot);
   c.appendChild(d); c.scrollTop = c.scrollHeight;
   return body;
 }
@@ -1633,11 +1585,14 @@ async function sendPayload(t, b64s){
   document.getElementById("sendBtn").disabled = true;
   document.getElementById("txt").value = "";
   let uShow = t || ("📷 [已傳送 " + b64s.length + " 張圖片]");
-  addMsg(uShow, "u");
   p.msgs = p.msgs || [];
-  p.msgs.push({role: "u", text: uShow});
+  let uObj = {role: "u", text: uShow, star: false};
+  p.msgs.push(uObj);
+  addMsg(uShow, "u", uObj);
   if(p.id === "record") saveRecordLocal(p.msgs);
-  let waitBubble = addMsg("⏳ 處理中...", "b");
+
+  let bObj = {role: "b", text: "", star: false};
+  let waitBubble = addMsg("⏳ 處理中...", "b", bObj);
   let stopTick = startTicker(waitBubble, "⏳ 處理中...");
   let ctrl = new AbortController();
   let timer = setTimeout(() => ctrl.abort(), 55000);
@@ -1646,13 +1601,14 @@ async function sendPayload(t, b64s){
       method: "POST",
       headers: {"Content-Type": "application/json"},
       signal: ctrl.signal,
-      body: JSON.stringify({pin: pin, text: t, imgs: b64s, proj: {id: p.id, name: p.name, mode: p.mode, persona: p.persona}})
+      body: JSON.stringify({pin: pin, text: t, imgs: b64s, proj: {id: p.id, name: p.name, mode: p.mode, core: p.core || ""}})
     });
     let d = await r.json();
     stopTick();
     let rep = d.reply || "⚠️ 無回應";
     waitBubble.innerText = rep;
-    p.msgs.push({role: "b", text: rep});
+    bObj.text = rep;
+    p.msgs.push(bObj);
     if(p.id === "record") saveRecordLocal(p.msgs);
   } catch(e) {
     stopTick();
@@ -1672,11 +1628,8 @@ async function sendPayload(t, b64s){
 
 
 
-
-
-
 # === [PART 7B/9] START ===
-# 【功能備註】前端核心引擎（B段：雲端數據同步、分頁渲染、內建專案管理彈窗與建立/改名/刪除邏輯）
+# 【功能備註】前端核心引擎（B段：雲端數據同步、內建專案管理彈窗與建立/改名/刪除邏輯）
 HTML_JS_1B = """
 function closeModal(){
   let m = document.getElementById("projModal");
@@ -1686,8 +1639,7 @@ function closeModal(){
 async function createNewProject(){
   let name = prompt("請輸入新專案名稱：");
   if(!name || !name.trim()) return;
-  let persona = prompt("請輸入專屬角色設定或指令（可留空）：") || "";
-  let newProj = {id: "proj_" + Date.now(), name: name.trim(), mode: "custom", persona: persona.trim(), msgs: []};
+  let newProj = {id: "proj_" + Date.now(), name: name.trim(), mode: "custom", core: "", msgs: []};
   try {
     let r = await fetch("/api/new_proj", {
       method: "POST",
@@ -1760,7 +1712,7 @@ function openProjectManager(){
       title.innerText = p.name + (closedTabs.includes(p.id) ? "（已收起）" : "");
       let sub = document.createElement("div");
       sub.className = "p-sub";
-      sub.innerText = p.persona || "一般自訂對話專案";
+      sub.innerText = p.core ? ("🧠 " + p.core.replace(/\\s+/g, " ").slice(0, 40)) : "一般自訂對話專案";
       info.appendChild(title); info.appendChild(sub);
 
       let acts = document.createElement("div");
@@ -1772,7 +1724,7 @@ function openProjectManager(){
       let delBtn = document.createElement("button");
       delBtn.className = "p-btn del";
       delBtn.innerText = "刪除";
-      delBtn.onclick = async () => { curId = p.id; await clearCurrentProject(); openProjectManager(); };
+      delBtn.onclick = async () => { curId = p.id; await deleteCurrentProject(); openProjectManager(); };
       acts.appendChild(renBtn); acts.appendChild(delBtn);
       item.appendChild(info); item.appendChild(acts);
       list.appendChild(item);
@@ -1787,7 +1739,7 @@ function openProjectManager(){
 
 
 # === [PART 7C/9] START ===
-# 【功能備註】前端核心引擎（C段：專案關閉/刪除、雲端同步載入、頂列四掣切換與合併Tools工作台入口）
+# 【功能備註】前端核心引擎（C段：專案關閉/刪除、全站移除Copy掣與Project四掣佈局）
 HTML_JS_1C = """
 async function closeCurrentProject(){
   let p = getProj(curId);
@@ -1800,11 +1752,11 @@ async function closeCurrentProject(){
   renderTabs(); renderChat();
 }
 
-async function clearCurrentProject(){
+async function deleteCurrentProject(){
   let p = getProj(curId);
   if(!p || ["record", "advisor", "ocr", "todo"].includes(p.id)) return;
   let ok = true;
-  try { ok = confirm("⚠️ 確定要徹底刪除專案「" + p.name + "」及其所有雲端對話紀錄嗎？此操作無法還原！"); } catch(e) { ok = true; }
+  try { ok = confirm("⚠️ 確定要徹底刪除專案「" + p.name + "」及其所有雲端資料嗎？此操作無法還原！"); } catch(e) { ok = true; }
   if(!ok) return;
   try {
     let r = await fetch("/api/delete_proj", {
@@ -1909,13 +1861,6 @@ function makeChip(label, onclickFn, extraClass){
   return btn;
 }
 
-function toggleSummaryDrawer(){
-  let bar = document.getElementById("chips"), actBar = document.getElementById("actBar");
-  let isOpen = bar.style.display === "flex";
-  bar.style.display = isOpen ? "none" : "flex";
-  if(actBar) actBar.classList.toggle("top-bd", isOpen);
-}
-
 function runSummary(cmd){
   let bar = document.getElementById("chips"), actBar = document.getElementById("actBar");
   bar.style.display = "none";
@@ -1949,40 +1894,24 @@ function renderChat(){
   if(p.id === "record") welcome = "👋 Record 模式";
   else if(p.id === "ocr") welcome = "🖼️ To Txt 極速模式";
   else if(p.id === "advisor") welcome = "💬 請講！";
-  else welcome = "💬 專案「" + p.name + "」" + (p.persona ? "（" + p.persona + "）" : "") + " 有咩幫到你";
+  else welcome = "💬 專案「" + p.name + "」" + (p.core ? "\n🧠 Core：" + p.core : " 有咩幫到你");
 
   addMsg(welcome, "b");
-  (p.msgs || []).forEach(m => addMsg(m.text, m.role));
+  (p.msgs || []).forEach(m => addMsg(m.text, m.role, m));
 
   if(p.id === "record"){
     renderTagDrawer();
     actBtns.appendChild(makeChip("🧰 Tools", toggleTagDrawer, ""));
-    actBtns.appendChild(makeChip("📋 Copy", copyLastBotMsg, ""));
     actBtns.appendChild(makeChip("✅ OK", () => quick("ok"), "ok"));
     actBtns.appendChild(makeChip("🗑️ Del", () => quick("取消"), ""));
   } else if(p.id === "ocr"){
-    actBtns.appendChild(makeChip("📋 Copy", copyLastBotMsg, "ok"));
     actBtns.appendChild(makeChip("🧹 清空", () => { p.msgs = []; renderChat(); }, ""));
-  } else if(p.id === "advisor"){
-    actBtns.appendChild(makeChip("📋 Copy", copyLastBotMsg, ""));
-  } else {
-    actBtns.appendChild(makeChip("📋 Copy", copyLastBotMsg, ""));
+  } else if(p.id !== "advisor"){
+    actBtns.appendChild(makeChip("🧠 Core", openCoreModal, ""));
+    actBtns.appendChild(makeChip("🧹 Clear", clearProjectUnstarred, ""));
     actBtns.appendChild(makeChip("📁 Close", closeCurrentProject, ""));
-    actBtns.appendChild(makeChip("🗑️ Clear", clearCurrentProject, "danger"));
-    actBtns.appendChild(makeChip("📝 總結", () => quick("總結我哋剛才傾嘅重點"), ""));
+    actBtns.appendChild(makeChip("🗑️ Delete", deleteCurrentProject, "danger"));
   }
-}
-
-function copyLastBotMsg(btn){
-  let p = getProj(curId);
-  if(!p || !p.msgs) return;
-  let bots = p.msgs.filter(m => m.role === "b");
-  if(!bots.length) return;
-  let lastTxt = bots[bots.length - 1].text;
-  let origLabel = btn ? btn.innerText : "";
-  copyTextSilent(lastTxt, () => {
-    if(btn){ btn.innerText = "✅ 已複製！"; setTimeout(() => { btn.innerText = origLabel; }, 1500); }
-  });
 }
 """
 # === [PART 7C/9] END ===
@@ -1992,11 +1921,14 @@ function copyLastBotMsg(btn){
 
 
 # === [PART 7D/9] START ===
-# 【功能備註】前端核心引擎（D1段：由獨立模組 todo_module 與 tag_module 注入前端引擎）
+# 【功能備註】前端核心引擎（D1段：由獨立模組 todo_module、tag_module 與 proj_module 注入前端引擎）
 from todo_module import TODO_JS
 from tag_module import TAG_JS
-HTML_JS_1D1 = TODO_JS + "\n" + TAG_JS
+from proj_module import PROJ_JS
+HTML_JS_1D1 = TODO_JS + "\n" + TAG_JS + "\n" + PROJ_JS
 # === [PART 7D/9] END ===
+
+
 
 
 
@@ -2103,12 +2035,15 @@ def check_pin(req_pin):
 
 
 
+
 # === [PART 8B/9] START ===
-# 【功能備註】PWA純白啟動Manifest、首頁與掛載獨立To-Do及Tag模組藍圖（B段）
+# 【功能備註】PWA純白啟動Manifest、首頁與掛載獨立To-Do、Tag及Proj模組藍圖（B段）
 from todo_module import todo_bp
 from tag_module import tag_bp
+from proj_module import proj_bp, load_cloud_projects
 app.register_blueprint(todo_bp)
 app.register_blueprint(tag_bp)
+app.register_blueprint(proj_bp)
 
 @app.route("/icon.png")
 def genie_icon():
@@ -2153,46 +2088,8 @@ def api_dash():
 
 
 
-
-
 # === [PART 9/9] START ===
-# 【功能備註】雲端專案管理路由（新建/改名/刪除）、對話主路由與伺服器啟動入口
-@app.route("/api/new_proj", methods=["POST"])
-def api_new_proj():
-    data = request.get_json(silent=True) or {}
-    if not check_pin(data.get("pin")):
-        return jsonify({"error": "Unauthorized"}), 401
-    proj = data.get("proj") or {}
-    hk_now = datetime.now(pytz.timezone("Asia/Hong_Kong"))
-    ts_str = hk_now.strftime("%Y-%m-%d %H:%M")
-    try:
-        save_chat_turn(proj.get("id", ""), proj.get("name", ""), proj.get("persona", ""), "sys", "created", ts_str)
-        return jsonify({"ok": True})
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 500
-
-@app.route("/api/rename_proj", methods=["POST"])
-def api_rename_proj():
-    data = request.get_json(silent=True) or {}
-    if not check_pin(data.get("pin")):
-        return jsonify({"error": "Unauthorized"}), 401
-    try:
-        rename_cloud_project(data.get("id", ""), data.get("name", ""))
-        return jsonify({"ok": True})
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 500
-
-@app.route("/api/delete_proj", methods=["POST"])
-def api_delete_proj():
-    data = request.get_json(silent=True) or {}
-    if not check_pin(data.get("pin")):
-        return jsonify({"error": "Unauthorized"}), 401
-    try:
-        delete_cloud_project(data.get("id", ""))
-        return jsonify({"ok": True})
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 500
-
+# 【功能備註】對話主路由與伺服器啟動入口（專案管理路由已抽離至 proj_module.py）
 @app.route("/api/chat", methods=["POST"])
 def api_chat():
     data = request.get_json(silent=True) or {}
@@ -2208,3 +2105,5 @@ if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
 # === [PART 9/9] END ===
+
+
