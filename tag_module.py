@@ -109,12 +109,20 @@ def api_tag_delete():
 # === [TAG_MODULE 2/4] END ===
 
 
+
 # === [TAG_MODULE 3/4] START ===
-# 【功能備註】Genie 獨立自訂快捷 Tag 模組（第3段：前端 TAG_JS 雲端同步、分類篩選列與光標填入）
+# 【功能備註】Genie 獨立快捷工具模組（第3段：前端 TAG_JS 雲端同步、Stat融入分類列與光標填入）
 TAG_JS = """
 let customTags = new Array();
 let tagManageMode = false;
 let selectedTagCat = "全部";
+const STAT_TOOLS = [
+  {name: "🥗 Diet", cmd: "Diet"},
+  {name: "🩺 Body", cmd: "Body"},
+  {name: "💸 Expense", cmd: "Expense"},
+  {name: "✨ Skin", cmd: "Skin"},
+  {name: "📦 Stock", cmd: "Inventory"}
+];
 try { customTags = JSON.parse(localStorage.getItem("butler_custom_tags") || "[]"); } catch(e) { customTags = new Array(); }
 
 async function loadCloudTags(){
@@ -158,7 +166,7 @@ function renderTagDrawer(){
 function renderTagCatBar(){
   let bar = document.getElementById("tagCatBar");
   if(!bar) return;
-  let cats = ["全部"];
+  let cats = ["全部", "📊 Stat"];
   customTags.forEach(t => { let c = (t.category || "一般").trim(); if(c && !cats.includes(c)) cats.push(c); });
   if(!cats.includes(selectedTagCat)) selectedTagCat = "全部";
   bar.innerHTML = "";
@@ -176,8 +184,11 @@ function renderTagCatBar(){
 
 
 
+
+
+
 # === [TAG_MODULE 4/4] START ===
-# 【功能備註】Genie 獨立自訂快捷 Tag 模組（第4段：前端 TAG_JS 分類網格視窗與一鍵管理模式）
+# 【功能備註】Genie 獨立快捷工具模組（第4段：前端 TAG_JS Tools網格視窗與精簡捷徑管理）
 TAG_JS += """
 function closeTagModal(){
   let m = document.getElementById("tagModal");
@@ -185,12 +196,12 @@ function closeTagModal(){
 }
 
 async function addOrEditTag(existing){
-  let name = prompt("1/3 請輸入 Tag 按鈕名稱（例如：🚇 地鐵葵興黃大仙）：", existing ? existing.name : "");
+  let name = prompt("1/3 捷徑名稱：", existing ? existing.name : "");
   if(name === null || !name.trim()) return;
-  let defCat = existing ? (existing.category || "一般") : (selectedTagCat !== "全部" ? selectedTagCat : "一般");
-  let cat = prompt("2/3 請輸入分類名稱（例如：交通、飲食、護膚、購物）：", defCat);
+  let defCat = existing ? (existing.category || "一般") : (selectedTagCat !== "全部" && selectedTagCat !== "📊 Stat" ? selectedTagCat : "一般");
+  let cat = prompt("2/3 捷徑分類：", defCat);
   if(cat === null) return;
-  let tpl = prompt("3/3 請輸入預設欄位模板（例如：地鐵葵興黃大仙 $11 八達通）：", existing ? existing.template : "項目： | 金額： | 付款：");
+  let tpl = prompt("3/3 捷徑內容：", existing ? existing.template : "");
   if(tpl === null || !tpl.trim()) return;
   try {
     let r = await fetch("/api/tag_save", {
@@ -208,7 +219,7 @@ async function addOrEditTag(existing){
 
 async function deleteCustomTag(tg){
   let ok = true;
-  try { ok = confirm("⚠️ 確定要刪除快捷 Tag「" + tg.name + "」嗎？"); } catch(e) { ok = true; }
+  try { ok = confirm("⚠️ 確定要刪除捷徑「" + tg.name + "」嗎？"); } catch(e) { ok = true; }
   if(!ok) return;
   try {
     let r = await fetch("/api/tag_delete", {
@@ -230,11 +241,6 @@ function renderTagGrid(){
   let kwInp = document.getElementById("tagSearchInp");
   if(!list) return;
   let kw = kwInp ? kwInp.value.trim().toLowerCase() : "";
-  let filtered = customTags.filter(t => {
-    let catOk = selectedTagCat === "全部" || (t.category || "一般") === selectedTagCat;
-    let kwOk = !kw || t.name.toLowerCase().includes(kw) || t.template.toLowerCase().includes(kw) || (t.category || "").toLowerCase().includes(kw);
-    return catOk && kwOk;
-  });
   list.innerHTML = "";
   let grid = document.createElement("div");
   grid.style.cssText = "display:grid;grid-template-columns:repeat(auto-fill,minmax(108px,1fr));gap:8px;margin-top:4px";
@@ -243,47 +249,69 @@ function renderTagGrid(){
     let addBtn = document.createElement("button");
     addBtn.className = "chip ok";
     addBtn.style.cssText = "width:100%;padding:10px 6px;font-weight:bold;white-space:nowrap;overflow:hidden;text-overflow:ellipsis";
-    addBtn.innerText = "➕ 新增 Tag";
+    addBtn.innerText = "➕ 新增捷徑";
     addBtn.onclick = () => addOrEditTag(null);
     grid.appendChild(addBtn);
   }
 
-  filtered.forEach(tg => {
-    if(!tagManageMode){
+  let hasAny = false;
+  if(!tagManageMode && (selectedTagCat === "全部" || selectedTagCat === "📊 Stat")){
+    STAT_TOOLS.forEach(st => {
+      if(kw && !st.name.toLowerCase().includes(kw) && !st.cmd.toLowerCase().includes(kw)) return;
+      hasAny = true;
       let btn = document.createElement("button");
       btn.className = "chip";
       btn.style.cssText = "width:100%;padding:10px 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis";
-      btn.title = "[" + (tg.category || "一般") + "] " + tg.name + " → " + tg.template;
-      btn.innerText = tg.name;
-      btn.onclick = () => applyCustomTag(tg.template);
+      btn.innerText = st.name;
+      btn.onclick = () => { closeTagModal(); runSummary(st.cmd); };
       grid.appendChild(btn);
-    } else {
-      let card = document.createElement("div");
-      card.style.cssText = "display:flex;flex-direction:column;gap:4px;padding:6px;border:1px solid #475569;border-radius:10px";
-      let nm = document.createElement("div");
-      nm.style.cssText = "font-size:13px;font-weight:bold;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center";
-      nm.innerText = tg.name;
-      let sub = document.createElement("div");
-      sub.style.cssText = "font-size:11px;color:#94a3b8;text-align:center";
-      sub.innerText = tg.category || "一般";
-      let act = document.createElement("div");
-      act.style.cssText = "display:flex;gap:4px";
-      let eb = document.createElement("button");
-      eb.className = "p-btn"; eb.style.flex = "1"; eb.innerText = "✏️";
-      eb.onclick = () => addOrEditTag(tg);
-      let db = document.createElement("button");
-      db.className = "p-btn del"; db.style.flex = "1"; db.innerText = "🗑️";
-      db.onclick = () => deleteCustomTag(tg);
-      act.appendChild(eb); act.appendChild(db);
-      card.appendChild(nm); card.appendChild(sub); card.appendChild(act);
-      grid.appendChild(card);
-    }
-  });
+    });
+  }
 
-  if(!filtered.length && !tagManageMode){
+  if(selectedTagCat !== "📊 Stat"){
+    let filtered = customTags.filter(t => {
+      let catOk = selectedTagCat === "全部" || (t.category || "一般") === selectedTagCat;
+      let kwOk = !kw || t.name.toLowerCase().includes(kw) || t.template.toLowerCase().includes(kw) || (t.category || "").toLowerCase().includes(kw);
+      return catOk && kwOk;
+    });
+    filtered.forEach(tg => {
+      hasAny = true;
+      if(!tagManageMode){
+        let btn = document.createElement("button");
+        btn.className = "chip";
+        btn.style.cssText = "width:100%;padding:10px 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis";
+        btn.title = "[" + (tg.category || "一般") + "] " + tg.name + " → " + tg.template;
+        btn.innerText = tg.name;
+        btn.onclick = () => applyCustomTag(tg.template);
+        grid.appendChild(btn);
+      } else {
+        let card = document.createElement("div");
+        card.style.cssText = "display:flex;flex-direction:column;gap:4px;padding:6px;border:1px solid #475569;border-radius:10px";
+        let nm = document.createElement("div");
+        nm.style.cssText = "font-size:13px;font-weight:bold;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center";
+        nm.innerText = tg.name;
+        let sub = document.createElement("div");
+        sub.style.cssText = "font-size:11px;color:#94a3b8;text-align:center";
+        sub.innerText = tg.category || "一般";
+        let act = document.createElement("div");
+        act.style.cssText = "display:flex;gap:4px";
+        let eb = document.createElement("button");
+        eb.className = "p-btn"; eb.style.flex = "1"; eb.innerText = "✏️";
+        eb.onclick = () => addOrEditTag(tg);
+        let db = document.createElement("button");
+        db.className = "p-btn del"; db.style.flex = "1"; db.innerText = "🗑️";
+        db.onclick = () => deleteCustomTag(tg);
+        act.appendChild(eb); act.appendChild(db);
+        card.appendChild(nm); card.appendChild(sub); card.appendChild(act);
+        grid.appendChild(card);
+      }
+    });
+  }
+
+  if(!hasAny && !tagManageMode){
     let empty = document.createElement("div");
     empty.style.cssText = "text-align:center;color:#94a3b8;font-size:13px;padding:18px 0";
-    empty.innerText = kw ? "找不到符合的快捷 Tag" : "此分類暫無快捷 Tag，按右上角「⚙️ 管理」新增";
+    empty.innerText = kw ? "找不到符合的捷徑" : "此分類暫無捷徑，按右上角「⚙️ 管理」新增";
     list.appendChild(empty);
   } else {
     list.appendChild(grid);
@@ -294,11 +322,15 @@ function openTagManager(){
   let m = document.getElementById("tagModal");
   if(!m) return;
   let hd = m.querySelector(".modal-hd");
-  if(hd && !document.getElementById("tagModeBtn")){
-    let mBtn = document.createElement("button");
-    mBtn.id = "tagModeBtn"; mBtn.className = "p-btn"; mBtn.style.marginLeft = "auto"; mBtn.style.marginRight = "6px";
-    mBtn.onclick = () => { tagManageMode = !tagManageMode; mBtn.innerText = tagManageMode ? "✅ 完成" : "⚙️ 管理"; renderTagGrid(); };
-    hd.insertBefore(mBtn, hd.lastElementChild);
+  if(hd){
+    let titleSpan = hd.querySelector("span");
+    if(titleSpan) titleSpan.innerText = "🧰 Tools";
+    if(!document.getElementById("tagModeBtn")){
+      let mBtn = document.createElement("button");
+      mBtn.id = "tagModeBtn"; mBtn.className = "p-btn"; mBtn.style.marginLeft = "auto"; mBtn.style.marginRight = "6px";
+      mBtn.onclick = () => { tagManageMode = !tagManageMode; mBtn.innerText = tagManageMode ? "✅ 完成" : "⚙️ 管理"; renderTagGrid(); };
+      hd.insertBefore(mBtn, hd.lastElementChild);
+    }
   }
   let mBtn = document.getElementById("tagModeBtn");
   if(mBtn) mBtn.innerText = tagManageMode ? "✅ 完成" : "⚙️ 管理";
@@ -308,7 +340,7 @@ function openTagManager(){
     let topBox = document.createElement("div");
     topBox.style.cssText = "display:flex;flex-direction:column;gap:6px;margin-bottom:8px";
     let sInp = document.createElement("input");
-    sInp.id = "tagSearchInp"; sInp.type = "text"; sInp.placeholder = "🔍 搜尋快捷 Tag...";
+    sInp.id = "tagSearchInp"; sInp.type = "text"; sInp.placeholder = "🔍 Search Tools...";
     sInp.style.cssText = "width:100%;box-sizing:border-box;padding:8px 10px;border-radius:10px;border:1px solid #475569;background:transparent;color:inherit;font-size:14px";
     sInp.oninput = renderTagGrid;
     let cBar = document.createElement("div");
@@ -324,4 +356,3 @@ function openTagManager(){
 }
 """
 # === [TAG_MODULE 4/4] END ===
-
