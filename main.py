@@ -1712,7 +1712,7 @@ function openProjectManager(){
       title.innerText = p.name + (closedTabs.includes(p.id) ? "（已收起）" : "");
       let sub = document.createElement("div");
       sub.className = "p-sub";
-      sub.innerText = p.core ? ("🧠 " + p.core.split("\\n").join(" ").slice(0, 40)) : "一般自訂對話專案";
+      sub.innerText = p.core ? ("🧠 " + p.core.split(String.fromCharCode(10)).join(" ").slice(0, 40)) : "一般自訂對話專案";
       info.appendChild(title); info.appendChild(sub);
 
       let acts = document.createElement("div");
@@ -1933,15 +1933,15 @@ HTML_JS_1D1 = TODO_JS + "\n" + TAG_JS + "\n" + PROJ_JS
 
 
 
-
-
 # === [PART 7E/9] START ===
 # 【功能備註】前端核心引擎（E段：To-Do雲端載入與新增、啟動loadAll及Script閉合拼裝）
 HTML_JS_1E = """
 async function openTodoModal(){
   let box = document.getElementById("todoList"), hd = document.getElementById("todoHdTitle");
   let now = new Date();
-  if(hd) hd.innerText = "📌 To-Do " + now.getFullYear() + "-" + (now.getMonth() + 1) + "-" + now.getDate();
+  let wks = ["星期日","星期一","星期二","星期三","星期四","星期五","星期六"];
+  let ymd = now.getFullYear() + "-" + String(now.getMonth() + 1).padStart(2, "0") + "-" + String(now.getDate()).padStart(2, "0");
+  if(hd) hd.innerText = "📌 To-Do " + ymd + " " + wks[now.getDay()];
   box.innerHTML = "⏳ 載入中...";
   try {
     let r = await fetch("/api/todos?pin=" + encodeURIComponent(pin || ""));
