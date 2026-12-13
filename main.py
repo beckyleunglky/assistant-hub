@@ -1784,8 +1784,10 @@ function openProjectManager(){
 # === [PART 7B/9] END ===
 
 
+
+
 # === [PART 7C/9] START ===
-# 【功能備註】前端核心引擎（C段：專案關閉/刪除、雲端同步載入、頂列四掣切換與可折疊Stat及Tag抽屜）
+# 【功能備註】前端核心引擎（C段：專案關閉/刪除、雲端同步載入、頂列四掣切換與合併Tools工作台入口）
 HTML_JS_1C = """
 async function closeCurrentProject(){
   let p = getProj(curId);
@@ -1908,9 +1910,8 @@ function makeChip(label, onclickFn, extraClass){
 }
 
 function toggleSummaryDrawer(){
-  let bar = document.getElementById("chips"), td = document.getElementById("tagDrawer"), actBar = document.getElementById("actBar");
+  let bar = document.getElementById("chips"), actBar = document.getElementById("actBar");
   let isOpen = bar.style.display === "flex";
-  if(td) td.style.display = "none";
   bar.style.display = isOpen ? "none" : "flex";
   if(actBar) actBar.classList.toggle("top-bd", isOpen);
 }
@@ -1954,14 +1955,8 @@ function renderChat(){
   (p.msgs || []).forEach(m => addMsg(m.text, m.role));
 
   if(p.id === "record"){
-    bar.appendChild(makeChip("🥗 Diet", () => runSummary("Diet"), ""));
-    bar.appendChild(makeChip("🩺 Body", () => runSummary("Body"), ""));
-    bar.appendChild(makeChip("💸 Expense", () => runSummary("Expense"), ""));
-    bar.appendChild(makeChip("✨ Skin", () => runSummary("Skin"), ""));
-    bar.appendChild(makeChip("📦 Stock", () => runSummary("Inventory"), ""));
     renderTagDrawer();
-    actBtns.appendChild(makeChip("📊 Stat", toggleSummaryDrawer, ""));
-    actBtns.appendChild(makeChip("🏷️ Tag", toggleTagDrawer, ""));
+    actBtns.appendChild(makeChip("🧰 Tools", toggleTagDrawer, ""));
     actBtns.appendChild(makeChip("📋 Copy", copyLastBotMsg, ""));
     actBtns.appendChild(makeChip("✅ OK", () => quick("ok"), "ok"));
     actBtns.appendChild(makeChip("🗑️ Del", () => quick("取消"), ""));
