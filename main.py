@@ -1712,7 +1712,7 @@ function openProjectManager(){
       title.innerText = p.name + (closedTabs.includes(p.id) ? "（已收起）" : "");
       let sub = document.createElement("div");
       sub.className = "p-sub";
-      sub.innerText = p.core ? ("🧠 " + p.core.replace(/\\s+/g, " ").slice(0, 40)) : "一般自訂對話專案";
+      sub.innerText = p.core ? ("🧠 " + p.core.split("\\n").join(" ").slice(0, 40)) : "一般自訂對話專案";
       info.appendChild(title); info.appendChild(sub);
 
       let acts = document.createElement("div");
@@ -1734,6 +1734,7 @@ function openProjectManager(){
 }
 """
 # === [PART 7B/9] END ===
+
 
 
 
