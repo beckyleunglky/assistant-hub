@@ -237,19 +237,19 @@ def api_todo_toggle():
 
 
 # === [TODO_MODULE 5/5] START ===
-TODO_JS = """
+TODO_JS = r"""
 function updateTodoHeaderWeek(){
   let now = new Date();
   let wks = ["星期日","星期一","星期二","星期三","星期四","星期五","星期六"];
   let ymd = now.getFullYear() + "-" + String(now.getMonth() + 1).padStart(2, "0") + "-" + String(now.getDate()).padStart(2, "0");
-  let hdr = Array.from(document.querySelectorAll("div,span,h1,h2,h3,p")).find(el => el.children.length === 0 && /To-Do\\s+\\d{4}-\\d{2}-\\d{2}/.test(el.textContent));
+  let hdr = Array.from(document.querySelectorAll("div,span,h1,h2,h3,p")).find(el => el.children.length === 0 && /To-Do\s+\d{4}-\d{2}-\d{2}/.test(el.textContent));
   if(hdr) hdr.textContent = "📌 To-Do " + ymd + " " + wks[now.getDay()];
 }
 document.addEventListener("DOMContentLoaded", updateTodoHeaderWeek);
 function splitTodoDisplay(raw){
-  let s = String(raw || "").trim().replace(/^(\\d)號/, "0$1號");
-  let m = s.match(/^(\\d{2}號\\s*星期[一二三四五六日天])\\s*(.*)$/);
-  if(m) return {prefix: m[1].replace(/\\s+/g, " "), title: m[2] || ""};
+  let s = String(raw || "").trim().replace(/^(\d)號/, "0$1號");
+  let m = s.match(/^(\d{2}號\s*星期[一二三四五六日天])\s*(.*)$/);
+  if(m) return {prefix: m[1].replace(/\s+/g, " "), title: m[2] || ""};
   return {prefix: "", title: s};
 }
 function _tdKey(it){ return (it.due || "") + "|" + (it.task || ""); }
