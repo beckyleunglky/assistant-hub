@@ -212,10 +212,6 @@ def get_model_candidates():
 
 
 
-
-
-
-
 # === [PART 2B/9] START ===
 # 【功能備註】智慧模型呼叫引擎（B段：Gemini省額度單輪呼叫 ＋ Groq免費API動態模型無縫接力備援）
 def _call_groq_fallback(parts, json_mode=False):
@@ -302,10 +298,6 @@ def call_gemini_smart(parts, use_search=False, json_mode=False):
         return groq_ans
     raise RuntimeError(f"呼叫失敗：{last_err}")
 # === [PART 2B/9] END ===
-
-
-
-
 
 
 # === [PART 3/9] START ===
@@ -1439,10 +1431,9 @@ HTML_HEAD = HTML_CSS_BASE + HTML_CSS_MODAL_PC + HTML_BODY
 
 
 
-
 # === [PART 7A/9] START ===
 # 【功能備註】前端核心引擎（A段：點擊氣泡靜音複製、黃色星星收藏切換、Record本地記憶與即時跳秒計時）
-HTML_JS_1A = """<script>
+HTML_JS_1A = r"""<script>
 let pin = localStorage.getItem("butler_pin") || "";
 let projects = {}, curId = "record", isSending = false;
 let closedTabs = JSON.parse(localStorage.getItem("butler_closed_tabs") || "[]");
@@ -1627,10 +1618,9 @@ async function sendPayload(t, b64s){
 
 
 
-
 # === [PART 7B/9] START ===
 # 【功能備註】前端核心引擎（B段：雲端數據同步、內建專案管理彈窗與建立/改名/刪除邏輯）
-HTML_JS_1B = """
+HTML_JS_1B = r"""
 function closeModal(){
   let m = document.getElementById("projModal");
   if(m) m.style.display = "none";
@@ -1712,7 +1702,7 @@ function openProjectManager(){
       title.innerText = p.name + (closedTabs.includes(p.id) ? "（已收起）" : "");
       let sub = document.createElement("div");
       sub.className = "p-sub";
-      sub.innerText = p.core ? ("🧠 " + p.core.split(String.fromCharCode(10)).join(" ").slice(0, 40)) : "一般自訂對話專案";
+      sub.innerText = p.core ? ("🧠 " + p.core.split("\n").join(" ").slice(0, 40)) : "一般自訂對話專案";
       info.appendChild(title); info.appendChild(sub);
 
       let acts = document.createElement("div");
@@ -1737,11 +1727,9 @@ function openProjectManager(){
 
 
 
-
-
 # === [PART 7C/9] START ===
 # 【功能備註】前端核心引擎（C段：專案關閉/刪除、全站移除Copy掣與Project四掣佈局）
-HTML_JS_1C = """
+HTML_JS_1C = r"""
 async function closeCurrentProject(){
   let p = getProj(curId);
   if(!p || ["record", "advisor", "ocr", "todo"].includes(p.id)) return;
@@ -1919,6 +1907,7 @@ function renderChat(){
 
 
 
+
 # === [PART 7D/9] START ===
 # 【功能備註】前端核心引擎（D1段：由獨立模組 todo_module、tag_module 與 proj_module 安全注入前端引擎）
 from todo_module import TODO_JS
@@ -1930,10 +1919,9 @@ HTML_JS_1D1 = f"\nwindow.eval({json.dumps(TODO_JS + chr(10) + TAG_JS + chr(10) +
 
 
 
-
 # === [PART 7E/9] START ===
 # 【功能備註】前端核心引擎（E段：To-Do雲端載入與新增、啟動loadAll及Script閉合拼裝）
-HTML_JS_1E = """
+HTML_JS_1E = r"""
 async function openTodoModal(){
   let box = document.getElementById("todoList"), hd = document.getElementById("todoHdTitle");
   let now = new Date();
@@ -1975,6 +1963,7 @@ loadAll(false);
 HTML_JS_1 = HTML_JS_1A + HTML_JS_1B + HTML_JS_1C + HTML_JS_1D1 + HTML_JS_1E
 HTML_APP = HTML_HEAD + HTML_JS_1
 # === [PART 7E/9] END ===
+
 
 
 
