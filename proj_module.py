@@ -1,5 +1,5 @@
 # === [PROJ_MODULE 1/5] START ===
-# 【功能備註】Genie 獨立專案與雙層記憶模組（第1段：chat_logs讀寫、Core核心設定與黃色星標持久化）
+# 【功能備註】Genie 獨立專案與雙層記憶模組（第1段：chat_logs讀寫、Core、Gemini專屬網址與黃色星標持久化）
 import re
 from datetime import datetime
 import pytz
@@ -7,12 +7,24 @@ from flask import Blueprint, request, jsonify
 
 proj_bp = Blueprint("proj_bp", __name__)
 
+def _unpack_core_and_url(raw_col):
+    s = str(raw_col or "")
+    if "||URL||" in s:
+        c, u = s.split("||URL||", 1)
+        return c.strip(), u.strip()
+    return s.strip(), ""
+
+def _pack_core_and_url(core_txt, url_txt):
+    c = str(core_txt or "").strip()
+    u = str(url_txt or "").strip()
+    return f"{c}||URL||{u}" if u else c
+
 def load_cloud_projects(sh=None):
     from main import get_sheet, get_chat_ws, col_val
     projs = {
-        "record": {"id": "record", "name": "📝 Record", "mode": "record", "core": "", "msgs": []},
-        "advisor": {"id": "advisor", "name": "💬 Consultant", "mode": "consultant", "core": "", "msgs": []},
-        "ocr": {"id": "ocr", "name": "🖼️ Image to Txt", "mode": "ocr", "core": "", "msgs": []}
+        "record": {"id": "record", "name": "📝 Record", "mode": "record", "core": "", "url": "", "msgs": []},
+        "advisor": {"id": "advisor", "name": "💬 Consultant", "mode": "consultant", "core": "", "url": "", "msgs": []},
+        "ocr": {"id": "ocr", "name": "🖼️ Image to Txt", "mode": "ocr", "core": "", "url": "", "msgs": []}
     }
     sh = sh or get_sheet()
     ws = get_chat_ws(sh)
@@ -40,18 +52,19 @@ def load_cloud_projects(sh=None):
     for idx, r in enumerate(rows[1:], start=2):
         pid = col_val(r, 0)
         pname = col_val(r, 1) or pid
-        core_col = col_val(r, 2)
+        c_txt, u_txt = _unpack_core_and_url(col_val(r, 2))
         role = col_val(r, 3)
         msg_txt = col_val(r, 4)
         if not pid or pid in ("record", "ocr") or pname == "Image to Txt":
             continue
         if pid not in projs:
-            projs[pid] = {"id": pid, "name": pname, "mode": "custom", "core": core_col, "msgs": []}
+            projs[pid] = {"id": pid, "name": pname, "mode": "custom", "core": c_txt, "url": u_txt, "msgs": []}
         else:
             if pname and pid != "advisor":
                 projs[pid]["name"] = pname
-            if core_col or (role == "sys" and msg_txt == "core_updated"):
-                projs[pid]["core"] = core_col
+            if c_txt or u_txt or (role == "sys" and msg_txt == "core_updated"):
+                projs[pid]["core"] = c_txt
+                projs[pid]["url"] = u_txt
         if role in ("u", "b") and msg_txt and msg_txt not in ("created", "已建立專案"):
             is_star = (pid, msg_txt) in starred_set
             if idx <= cleared_idx.get(pid, 0) and not is_star:
@@ -59,9 +72,7 @@ def load_cloud_projects(sh=None):
             projs[pid]["msgs"].append({"role": role, "text": msg_txt, "star": is_star})
 
     for pid in projs:
-        stars = [m for m in projs[pid]["msgs"] if m.get("star")]
         normals = [m for m in projs[pid]["msgs"] if not m.get("star")][-24:]
-        star_texts = {m["text"] for m in stars}
         merged = [m for m in projs[pid]["msgs"] if m.get("star") or m in normals]
         projs[pid]["msgs"] = merged[-35:]
     return projs
@@ -70,28 +81,31 @@ def load_cloud_projects(sh=None):
 
 
 # === [PROJ_MODULE 2/5] START ===
-# 【功能備註】Genie 獨立專案與雙層記憶模組（第2段：Core更新、星標切換、Clear非星標與Delete專案）
+# 【功能備註】Genie 獨立專案與雙層記憶模組（第2段：Core與Gemini專屬網址更新、星標切換與Clear）
 def _hk_ts():
     return datetime.now(pytz.timezone("Asia/Hong_Kong")).strftime("%Y-%m-%d %H:%M")
 
-def update_project_core(pid, pname, core_txt):
+def update_project_core(pid, pname, core_txt, url_txt=""):
     from main import save_chat_turn
     if not pid or pid in ("record", "advisor", "ocr"):
         return
-    save_chat_turn(pid, pname, core_txt, "sys", "core_updated", _hk_ts())
+    packed = _pack_core_and_url(core_txt, url_txt)
+    save_chat_turn(pid, pname, packed, "sys", "core_updated", _hk_ts())
 
-def toggle_msg_star(pid, pname, core_txt, msg_txt, is_star):
+def toggle_msg_star(pid, pname, core_txt, msg_txt, is_star, url_txt=""):
     from main import save_chat_turn
     if not pid or not msg_txt or pid in ("record", "ocr"):
         return
     flag = "1" if is_star else "0"
-    save_chat_turn(pid, pname, core_txt, "sys", f"star:{flag}:{msg_txt}", _hk_ts())
+    packed = _pack_core_and_url(core_txt, url_txt)
+    save_chat_turn(pid, pname, packed, "sys", f"star:{flag}:{msg_txt}", _hk_ts())
 
-def clear_unstarred_project(pid, pname, core_txt):
+def clear_unstarred_project(pid, pname, core_txt, url_txt=""):
     from main import save_chat_turn
     if not pid or pid in ("record", "ocr"):
         return
-    save_chat_turn(pid, pname, core_txt, "sys", "cleared", _hk_ts())
+    packed = _pack_core_and_url(core_txt, url_txt)
+    save_chat_turn(pid, pname, packed, "sys", "cleared", _hk_ts())
 
 def rename_cloud_project(pid, new_name):
     from main import get_sheet, get_chat_ws, col_val
@@ -115,6 +129,7 @@ def delete_cloud_project(pid):
     for idx in reversed(to_del):
         ws.delete_rows(idx)
 # === [PROJ_MODULE 2/5] END ===
+
 
 
 
@@ -166,7 +181,7 @@ def handle_project_chat(sh, text, imgs, proj, ts_str):
 
 
 # === [PROJ_MODULE 4/5] START ===
-# 【功能備註】Genie 獨立專案與雙層記憶模組（第4段：/api/*_proj 專案管理與星標API路由）
+# 【功能備註】Genie 獨立專案與雙層記憶模組（第4段：/api/*_proj 專案管理、Gemini連結與星標API路由）
 @proj_bp.route("/api/new_proj", methods=["POST"])
 def api_new_proj():
     from main import check_pin, save_chat_turn
@@ -175,7 +190,8 @@ def api_new_proj():
         return jsonify({"error": "Unauthorized"}), 401
     proj = data.get("proj") or {}
     try:
-        save_chat_turn(proj.get("id", ""), proj.get("name", ""), proj.get("core", ""), "sys", "created", _hk_ts())
+        packed = _pack_core_and_url(proj.get("core", ""), proj.get("url", ""))
+        save_chat_turn(proj.get("id", ""), proj.get("name", ""), packed, "sys", "created", _hk_ts())
         return jsonify({"ok": True})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
@@ -187,7 +203,7 @@ def api_proj_core():
     if not check_pin(data.get("pin")):
         return jsonify({"error": "Unauthorized"}), 401
     try:
-        update_project_core(data.get("id", ""), data.get("name", ""), data.get("core", ""))
+        update_project_core(data.get("id", ""), data.get("name", ""), data.get("core", ""), data.get("url", ""))
         return jsonify({"ok": True})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
@@ -199,7 +215,7 @@ def api_proj_star():
     if not check_pin(data.get("pin")):
         return jsonify({"error": "Unauthorized"}), 401
     try:
-        toggle_msg_star(data.get("id", ""), data.get("name", ""), data.get("core", ""), data.get("text", ""), bool(data.get("star")))
+        toggle_msg_star(data.get("id", ""), data.get("name", ""), data.get("core", ""), data.get("text", ""), bool(data.get("star")), data.get("url", ""))
         return jsonify({"ok": True})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
@@ -211,7 +227,7 @@ def api_proj_clear():
     if not check_pin(data.get("pin")):
         return jsonify({"error": "Unauthorized"}), 401
     try:
-        clear_unstarred_project(data.get("id", ""), data.get("name", ""), data.get("core", ""))
+        clear_unstarred_project(data.get("id", ""), data.get("name", ""), data.get("core", ""), data.get("url", ""))
         return jsonify({"ok": True})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
@@ -244,8 +260,8 @@ def api_delete_proj():
 
 
 # === [PROJ_MODULE 5/5] START ===
-# 【功能備註】Genie 獨立專案與雙層記憶模組（第5段：前端 PROJ_JS 黃色星標互動、Core設定框與Clear過濾）
-PROJ_JS = """
+# 【功能備註】Genie 獨立專案與雙層記憶模組（第5段：前端 PROJ_JS 專屬Gemini直連、Core網址綁定與星標）
+PROJ_JS = r"""
 function closeCoreModal(){
   let m = document.getElementById("coreModal");
   if(m) m.style.display = "none";
@@ -256,29 +272,58 @@ function openCoreModal(){
   if(!p || ["record", "advisor", "ocr", "todo"].includes(p.id)) return;
   let m = document.getElementById("coreModal");
   let ta = document.getElementById("coreTextarea");
+  let uInp = document.getElementById("coreUrlInput");
   let hd = document.getElementById("coreModalTitle");
   if(!m || !ta) return;
-  if(hd) hd.innerText = "🧠 " + p.name + " — Core 核心內容";
+  if(hd) hd.innerText = "🧠 " + p.name + " — Core 與 Gemini 連結";
   ta.value = p.core || "";
+  if(uInp) uInp.value = p.url || "";
   m.style.display = "flex";
-  ta.focus();
 }
 
 async function saveCoreModal(){
   let p = getProj(curId);
   let ta = document.getElementById("coreTextarea");
+  let uInp = document.getElementById("coreUrlInput");
   if(!p || !ta) return;
   let newCore = ta.value.trim();
+  let newUrl = uInp ? uInp.value.trim() : (p.url || "");
   p.core = newCore;
+  p.url = newUrl;
   closeCoreModal();
   renderChat();
   try {
     await fetch("/api/proj_core", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({pin: pin, id: p.id, name: p.name, core: newCore})
+      body: JSON.stringify({pin: pin, id: p.id, name: p.name, core: newCore, url: newUrl})
     });
   } catch(e) {}
+}
+
+async function openBoundGemini(){
+  let p = getProj(curId);
+  if(!p || ["record", "advisor", "ocr", "todo"].includes(p.id)) return;
+  let targetUrl = (p.url || "").trim();
+  if(!targetUrl){
+    let inp = prompt("請貼入此專案專屬的官方 Gemini 網址（例如 https://google.com... 或 /app/...，留空則開首頁）：", "");
+    if(inp === null) return;
+    targetUrl = inp.trim() || ("https://" + "https://google.com");
+    p.url = targetUrl;
+    try {
+      await fetch("/api/proj_core", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({pin: pin, id: p.id, name: p.name, core: p.core || "", url: targetUrl})
+      });
+    } catch(e) {}
+  }
+  let stars = (p.msgs || []).filter(m => m.star).map(m => "⭐ " + m.text);
+  let clipParts = [];
+  if(p.core) clipParts.push("【Core 背景】\n" + p.core);
+  if(stars.length) clipParts.push("【重點筆記】\n" + stars.join("\n"));
+  if(clipParts.length) copyTextSilent(clipParts.join("\n\n"));
+  window.open(targetUrl, "_blank");
 }
 
 async function toggleBubbleStar(msgObj, starBtn, bubbleEl){
@@ -293,7 +338,7 @@ async function toggleBubbleStar(msgObj, starBtn, bubbleEl){
     await fetch("/api/proj_star", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({pin: pin, id: p.id, name: p.name, core: p.core || "", text: msgObj.text, star: nextStar})
+      body: JSON.stringify({pin: pin, id: p.id, name: p.name, core: p.core || "", url: p.url || "", text: msgObj.text, star: nextStar})
     });
   } catch(e) {}
 }
@@ -310,10 +355,9 @@ async function clearProjectUnstarred(){
     await fetch("/api/proj_clear", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({pin: pin, id: p.id, name: p.name, core: p.core || ""})
+      body: JSON.stringify({pin: pin, id: p.id, name: p.name, core: p.core || "", url: p.url || ""})
     });
   } catch(e) {}
 }
 """
 # === [PROJ_MODULE 5/5] END ===
-
