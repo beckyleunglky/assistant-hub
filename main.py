@@ -211,40 +211,12 @@ def get_model_candidates():
 # === [PART 2A/9] END ===
 
 
-
-# === [PART 2B/9] START ===
-# 【功能備註】智慧模型呼叫引擎（B段：Gemini省額度單輪呼叫 ＋ Groq免費API動態模型無縫接力備援）
-def _call_groq_fallback(parts, json_mode=False):
-    g_key = os.environ.get("GROQ_API_KEY", "").strip()
-    if not g_key:
-        return None
-    base_url = "https://" + "https://groq.com"
-    headers = {"Authorization": f"Bearer {g_key}", "Content-Type": "application/json"}
-    text_chunks, img_b64_list = [], []
-    for p in parts:
-        if isinstance(p, str):
-            text_chunks.append(p)
-        elif hasattr(p, "inline_data") and getattr(p.inline_data, "data", None):
-            img_b64_list.append(base64.b64encode(p.inline_data.data).decode("ascii"))
-    prompt_txt = "\n".join(text_chunks).strip()
-    if not prompt_txt:
-        return None
-
-    cands = []
-    try:
-        mr = requests.get(f"{base_url}/models", headers=headers, timeout=8)
-        if mr.status_code == 200:
-            ids = [m.get("id", "") for m in (mr.json().get("data") or []) if m.get("id")]
-            if img_b64_list:
-                cands = [x for x in ids if any(k in x.lower() for k in ("vision", "scout", "maverick")) and "guard" not in x.lower()]
-            else:
-                cands = [x for x in ids if not any(k in x.lower() for k in ("whisper", "tts", "guard", "prompt-guard", "orpheus", "compound"))]
-                cands.sort(key=lambda x: (0 if "70b" in x.lower() else (1 if "8b" in x.lower() else 2), x))
-    except Exception:
-        pass
-    if not cands:
-        cands = ["meta-llama/llama-4-scout-17b-16e-instruct"] if img_b64_list else ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
-
+# === [PART 2B1/9] START ===
+# 【功能備註】智慧模型呼叫引擎（B1段：OpenRouter免費池與Groq免費API雙重無縫備援引擎）
+def _openai_compat_call(base_url, api_key, models, prompt_txt, img_b64_list, json_mode=False, extra_headers=None):
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    if extra_headers:
+        headers.update(extra_headers)
     if img_b64_list:
         content_arr = [{"type": "text", "text": prompt_txt}]
         for b64_s in img_b64_list[:3]:
@@ -252,8 +224,8 @@ def _call_groq_fallback(parts, json_mode=False):
         msgs = [{"role": "user", "content": content_arr}]
     else:
         msgs = [{"role": "user", "content": prompt_txt}]
-
-    for m_id in cands[:3]:
+    last_err = "無可用模型"
+    for m_id in models[:4]:
         try:
             body = {"model": m_id, "messages": msgs, "temperature": 0.2}
             if json_mode:
@@ -262,11 +234,51 @@ def _call_groq_fallback(parts, json_mode=False):
             if res.status_code == 200:
                 ans = (res.json().get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
                 if ans:
-                    return ans
-        except Exception:
-            continue
-    return None
+                    return ans, ""
+            else:
+                last_err = f"HTTP {res.status_code}"
+        except Exception as ex:
+            last_err = str(ex)
+    return None, last_err
 
+def _call_free_fallbacks(parts, json_mode=False):
+    text_chunks, img_b64_list = [], []
+    for p in parts:
+        if isinstance(p, str):
+            text_chunks.append(p)
+        elif hasattr(p, "inline_data") and getattr(p.inline_data, "data", None):
+            img_b64_list.append(base64.b64encode(p.inline_data.data).decode("ascii"))
+    prompt_txt = "\n".join(text_chunks).strip()
+    if not prompt_txt:
+        return None, "空白提示詞"
+    if len(prompt_txt) > 14000:
+        prompt_txt = prompt_txt[:4500] + "\n...(略)...\n" + prompt_txt[-8500:]
+
+    errs = []
+    or_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    if or_key:
+        or_url = "https://" + "openrouter.ai/api/v1"
+        or_models = ["openrouter/free", "meta-llama/llama-3.3-70b-instruct:free", "google/gemma-3-27b-it:free"]
+        ans, err = _openai_compat_call(or_url, or_key, or_models, prompt_txt, img_b64_list, json_mode, {"HTTP-Referer": "https://genie-app", "X-Title": "Genie"})
+        if ans:
+            return ans, ""
+        errs.append(f"OpenRouter:{err}")
+
+    g_key = os.environ.get("GROQ_API_KEY", "").strip()
+    if g_key:
+        g_url = "https://" + "https://groq.com"
+        g_models = ["meta-llama/llama-4-scout-17b-16e-instruct"] if img_b64_list else ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
+        ans, err = _openai_compat_call(g_url, g_key, g_models, prompt_txt, img_b64_list, json_mode)
+        if ans:
+            return ans, ""
+        errs.append(f"Groq:{err}")
+
+    return None, " | ".join(errs) or "未設定備援金鑰"
+# === [PART 2B1/9] END ===
+
+
+# === [PART 2B2/9] START ===
+# 【功能備註】智慧模型呼叫引擎（B2段：Gemini省額度單輪呼叫 ＋ OpenRouter/Groq無縫接力調度）
 def call_gemini_smart(parts, use_search=False, json_mode=False):
     client = _get_client()
     last_err = None
@@ -293,11 +305,13 @@ def call_gemini_smart(parts, use_search=False, json_mode=False):
                     last_err = e2
             continue
 
-    groq_ans = _call_groq_fallback(parts, json_mode=json_mode)
-    if groq_ans:
-        return groq_ans
-    raise RuntimeError(f"呼叫失敗：{last_err}")
-# === [PART 2B/9] END ===
+    fb_ans, fb_err = _call_free_fallbacks(parts, json_mode=json_mode)
+    if fb_ans:
+        return fb_ans
+    raise RuntimeError(f"Gemini 額滿，備援失敗（{fb_err}）")
+# === [PART 2B2/9] END ===
+
+
 
 
 # === [PART 3/9] START ===
