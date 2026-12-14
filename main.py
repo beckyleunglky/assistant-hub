@@ -1389,7 +1389,7 @@ html.is-pc .td-edit{border-color:#cbd5e1 !important;color:#334155 !important}
 
 # === [PART 6C/9] START ===
 # 【功能備註】網頁主體HTML結構（頂部導航、聊天區、內嵌To-Do、Tools與Core彈窗及底部操作列）及HTML_HEAD拼合（C段）
-HTML_BODY = """<body><div class="app-shell">
+HTML_BODY = r"""<body><div class="app-shell">
 <div class="tabs-wrap">
   <div class="tabs-row" id="fixedTabs"></div>
   <div class="tabs-row" id="projTabs"></div>
@@ -1431,9 +1431,11 @@ HTML_BODY = """<body><div class="app-shell">
   <div class="modal">
     <div class="modal-hd"><span id="coreModalTitle">🧠 Core 核心內容</span><button class="p-btn" onclick="closeCoreModal()">✕</button></div>
     <div class="modal-bd">
-      <div style="font-size:12.5px;color:#94a3b8;line-height:1.4">寫入長期背景、角色定位或固定規則。每次對話 AI 都會優先參考，且按「🧹 Clear」時永遠保留。</div>
-      <textarea id="coreTextarea" rows="8" placeholder="例如：2位大人、預算$8000、已訂西門町酒店..." style="width:100%;padding:10px 12px;border-radius:10px;border:1px solid #475569;background:transparent;color:inherit;font-size:14.5px;line-height:1.5;resize:vertical"></textarea>
-      <button class="new-btn" onclick="saveCoreModal()">💾 儲存 Core 內容</button>
+      <div style="font-size:12px;color:#94a3b8">🔗 綁定專屬官方 Gemini 網址（點底部 ✨ Gemini 掣一鍵直達）：</div>
+      <input type="text" id="coreUrlInput" placeholder="https://google.com... 或 /app/..." style="width:100%;height:38px;padding:0 10px;border-radius:10px;border:1px solid #475569;background:transparent;color:inherit;font-size:13.5px">
+      <div style="font-size:12px;color:#94a3b8;margin-top:4px">🧠 Core 長期背景與規則（Clear 時永遠保留）：</div>
+      <textarea id="coreTextarea" rows="7" placeholder="例如：2位大人、預算$8000、已訂西門町酒店..." style="width:100%;padding:10px 12px;border-radius:10px;border:1px solid #475569;background:transparent;color:inherit;font-size:14.5px;line-height:1.5;resize:vertical"></textarea>
+      <button class="new-btn" onclick="saveCoreModal()">💾 儲存設定</button>
     </div>
   </div>
 </div>
@@ -1441,6 +1443,7 @@ HTML_BODY = """<body><div class="app-shell">
 
 HTML_HEAD = HTML_CSS_BASE + HTML_CSS_MODAL_PC + HTML_BODY
 # === [PART 6C/9] END ===
+
 
 
 
@@ -1740,9 +1743,8 @@ function openProjectManager(){
 # === [PART 7B/9] END ===
 
 
-
 # === [PART 7C/9] START ===
-# 【功能備註】前端核心引擎（C段：專案關閉/刪除、全站移除Copy掣與Project四掣佈局）
+# 【功能備註】前端核心引擎（C段：專案關閉/刪除、全站移除Copy掣與Project五掣含Gemini直連佈局）
 HTML_JS_1C = r"""
 async function closeCurrentProject(){
   let p = getProj(curId);
@@ -1910,6 +1912,7 @@ function renderChat(){
   } else if(p.id === "ocr"){
     actBtns.appendChild(makeChip("🧹 清空", () => { p.msgs = []; renderChat(); }, ""));
   } else if(p.id !== "advisor"){
+    actBtns.appendChild(makeChip("✨ Gemini", openBoundGemini, "ok"));
     actBtns.appendChild(makeChip("🧠 Core", openCoreModal, ""));
     actBtns.appendChild(makeChip("🧹 Clear", clearProjectUnstarred, ""));
     actBtns.appendChild(makeChip("📁 Close", closeCurrentProject, ""));
