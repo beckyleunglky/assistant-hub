@@ -775,9 +775,8 @@ def get_recent_30d_records(sh, hk_now):
 
 
 
-
 # === [PART 5A4/9] START ===
-# 【功能備註】五大分頁 #列號 區間查詢、關鍵字搜尋（整齊對齊與\$00.00金額格式）與已入表紀錄精準修改/刪除引擎
+# 【功能備註】五大分頁 #列號 區間查詢、關鍵字搜尋（支援類別:XX前綴、整齊對齊與\$00.00金額格式）與已入表紀錄精準修改/刪除引擎
 SHEET_ALIASES = {
     "intake": "intake", "飲食": "intake",
     "accounting": "accounting", "記帳": "accounting", "開支": "accounting",
@@ -853,7 +852,9 @@ def handle_row_range_query(sh, clean_txt):
     if m_kw and not re.match(r"^(?:體脂|體重|身體|消費|護膚)\(\Z\)", m_kw.group(2).strip()):
         s_raw = m_kw.group(1) or ""
         kw_raw = m_kw.group(2).strip()
-        kws = [k.lower() for k in re.split(r"\s+", kw_raw) if k]
+        raw_tokens = [k for k in re.split(r"\s+", kw_raw) if k]
+        kws = [re.sub(r"^(?:消費)?(?:類別|分類|項目|付款|日期|牌子)\s*[:：]\s*", "", k, flags=re.I).lower() for k in raw_tokens]
+        kws = [k for k in kws if k]
         target_sheets = (_resolve_sheet_name(s_raw),) if s_raw else ("intake", "accounting", "medical record", "skin care", "Inventory")
         for s_t in target_sheets:
             invalidate_sheet_cache(s_t)
@@ -976,7 +977,6 @@ def handle_row_edit_or_delete(sh, clean_txt):
     except Exception as ex:
         return f"⚠️ 修改失敗：{str(ex)}"
 # === [PART 5A4/9] END ===
-
 
 
 
