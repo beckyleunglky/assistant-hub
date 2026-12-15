@@ -980,32 +980,40 @@ def handle_row_edit_or_delete(sh, clean_txt):
 
 
 
-
-
-
 # === [PART 5B1/9] START ===
 # 【功能備註】Record 路由分流、零AI快捷與指定日期營養查詢攔截、待確認預覽修改上下文（B1段）
 def _try_direct_date_nutrition(sh, clean_txt, hk_now):
-    low = clean_txt.lower()
-    if any(k in low for k in ("$", "元", "蚊", "八達通", "red", "tb", "earn", "現金", "入庫", "出庫", "體重", "體脂", "心率", "血壓", "護膚", "面膜", "開支", "消費", "使咗", "買", "expense", "body", "skin", "存貨", "庫存")):
-        return None
-    has_food_kw = any(k in low for k in ("蛋白", "鐵", "水", "卡路里", "kcal", "熱量", "飲食", "進食", "攝取", "食", "吃", "飲", "餐", "營養", "intake"))
+    low = clean_txt.lower().strip()
     m_iso = re.search(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", clean_txt)
     m_md = re.search(r"(\d{1,2})\s*(?:月|[-/])\s*(\d{1,2})\s*日?", clean_txt)
     target_ymd = ""
+    date_span = ""
     if m_iso:
         target_ymd = f"{int(m_iso.group(1)):04d}-{int(m_iso.group(2)):02d}-{int(m_iso.group(3)):02d}"
+        date_span = m_iso.group(0)
     elif m_md:
         target_ymd = f"{hk_now.year:04d}-{int(m_md.group(1)):02d}-{int(m_md.group(2)):02d}"
+        date_span = m_md.group(0)
     elif any(w in clean_txt for w in ("昨日", "尋日", "琴日")):
         target_ymd = (hk_now - timedelta(days=1)).strftime("%Y-%m-%d")
+        date_span = next(w for w in ("昨日", "尋日", "琴日") if w in clean_txt)
     elif "前日" in clean_txt:
         target_ymd = (hk_now - timedelta(days=2)).strftime("%Y-%m-%d")
-    elif any(w in clean_txt for w in ("今日", "今天")) and has_food_kw:
+        date_span = "前日"
+    elif any(w in clean_txt for w in ("今日", "今天")):
         target_ymd = hk_now.strftime("%Y-%m-%d")
+        date_span = next(w for w in ("今日", "今天") if w in clean_txt)
     if not target_ymd:
         return None
-    if not has_food_kw and len(clean_txt) > 14:
+
+    rest = low.replace(date_span.lower(), "").strip(" ？?。.!！,，、的")
+    is_pure_date = (rest == "")
+    is_explicit_query = any(k in rest for k in (
+        "查", "問", "多少", "幾多", "進度", "缺口", "總結", "統計", "分析",
+        "營養", "蛋白", "鐵", "水", "卡路里", "kcal", "熱量", "intake",
+        "食咗咩", "吃了什麼", "食咩", "吃什麼", "紀錄"
+    ))
+    if not (is_pure_date or is_explicit_query):
         return None
 
     sh.preload(("intake", "medical record", "targets"))
@@ -1115,6 +1123,8 @@ def process_message(user_id, text, imgs, proj):
             "4. 若修改 accounting 的「單價（unit_price）」或「數量（qty）」，自動重算 total = qty * unit_price；若改 total 則重算 unit_price = total / qty。\n"
         )
 # === [PART 5B1/9] END ===
+
+
 
 
 
