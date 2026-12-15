@@ -773,7 +773,6 @@ def get_recent_30d_records(sh, hk_now):
 
 
 
-
 # === [PART 5A4/9] START ===
 # 【功能備註】五大分頁 #列號 區間查詢、關鍵字搜尋（整齊對齊與\$00.00金額格式）與已入表紀錄精準修改/刪除引擎
 SHEET_ALIASES = {
@@ -830,6 +829,8 @@ def handle_row_range_query(sh, clean_txt):
     if low in ("查紀錄", "最近紀錄", "查編號"):
         out = ["📑 最近已入表紀錄（可用 `改 分頁 #列號 內容` 修改）："]
         target_sheets = ("intake", "accounting", "medical record", "skin care", "Inventory")
+        for s_t in target_sheets:
+            invalidate_sheet_cache(s_t)
         sh.preload(target_sheets)
         for s_title in target_sheets:
             ws = get_ws_ci(sh, s_title)
@@ -851,6 +852,8 @@ def handle_row_range_query(sh, clean_txt):
         kw_raw = m_kw.group(2).strip()
         kws = [k.lower() for k in re.split(r"\s+", kw_raw) if k]
         target_sheets = (_resolve_sheet_name(s_raw),) if s_raw else ("intake", "accounting", "medical record", "skin care", "Inventory")
+        for s_t in target_sheets:
+            invalidate_sheet_cache(s_t)
         sh.preload(target_sheets)
         raw_hits = list()
         acc_sum = 0.0
@@ -861,7 +864,8 @@ def handle_row_range_query(sh, clean_txt):
             rows = ws.get_all_values()
             for idx in range(len(rows), 1, -1):
                 r = rows[idx - 1]
-                row_str = " | ".join(str(x).strip() for x in r)
+                norm_cells = [_norm_d_str(col_val(r, 0))] + [str(x).strip() for x in r[1:]]
+                row_str = " | ".join(norm_cells)
                 if all(k in row_str.lower() for k in kws):
                     raw_hits.append(_fmt_search_row(s_title, idx, r, show_sheet=not bool(s_raw)))
                     if s_title == "accounting" and len(r) >= 6:
@@ -893,7 +897,7 @@ def handle_row_range_query(sh, clean_txt):
             header += f"（合計：\${acc_sum:,.2f}）"
         return header + "：\n" + "\n".join(lines)
 
-    m = re.match(r"^(intake|accounting|medical\s*record|medical|skin\s*care|skin|inventory|飲食|記帳|開支|身體|護膚|庫存|存貨)\s*#?(\d+)(?:\s*[-~至到]\s*#?(\d+))?\s*\(\Z\)", low)
+    m = re.match(r"^(?:查|找)?\s*(intake|accounting|medical\s*record|medical|skin\s*care|skin|inventory|飲食|記帳|開支|身體|護膚|庫存|存貨)\s*#?(\d+)(?:\s*[-~至到]\s*#?(\d+))?\s*\(\Z\)", low)
     if not m:
         return None
     s_title = _resolve_sheet_name(m.group(1))
@@ -902,6 +906,7 @@ def handle_row_range_query(sh, clean_txt):
     if r1 > r2:
         r1, r2 = r2, r1
     r2 = min(r2, r1 + 49)
+    invalidate_sheet_cache(s_title)
     ws = get_ws_ci(sh, s_title)
     if not ws:
         return f"⚠️ 找不到分頁 `{s_title}`。"
