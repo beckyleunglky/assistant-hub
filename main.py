@@ -1151,7 +1151,6 @@ def process_message(user_id, text, imgs, proj):
 
 
 
-
 # === [PART 5C/9] START ===
 # 【功能備註】Record 多模態解析執行（C段：指定日期Python零誤差營養精準計算＋動態應該攝取量目標）
     parts = [f"{prompt}\n\n用戶輸入：{clean_txt}"] + [_b64_to_part(img_b64) for img_b64 in (imgs or [])]
@@ -1227,8 +1226,9 @@ def process_message(user_id, text, imgs, proj):
         q_prompt = (
             f"你是專屬個人數據查詢助手。今日香港日期：{today_ymd}（UTC+8 香港時區）。\n"
             "請根據以下用戶最近 30 日的 Google Sheets 真實紀錄（所有日期均已轉換為香港時區 YYYY-MM-DD），用簡潔準確的繁體中文直接回答用戶問題：\n"
-            "1. 列出紀錄時，只顯示 `YYYY-MM-DD` 日期，**絕對不要顯示任何時間（如 00:00 或 HH:MM:SS）**。\n"
-            "2. 若需要加總或比較請逐項精準計算核對，不要使用 ** 星號，無相關紀錄請如實說明。\n\n"
+            "1. 列出紀錄時，每筆必須以「順序編號. #列號 | YYYY-MM-DD | ...」格式開頭（例如：`1. #143 | 2026-12-14 | ...`），方便用戶數數目及隨時用 `改 分頁 #列號` 修改。\n"
+            "2. 只顯示 `YYYY-MM-DD` 純日期，**絕對不要顯示任何時間（如 00:00 或 HH:MM:SS）**。\n"
+            "3. 若需要加總或比較請逐項精準計算核對，不要使用 ** 星號，無相關紀錄請如實說明。\n\n"
             f"{rec_30d}\n\n用戶問題：{clean_txt}"
         )
         return call_gemini_smart([q_prompt], use_search=False, json_mode=False).strip()
