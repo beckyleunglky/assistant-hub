@@ -744,11 +744,11 @@ def get_recent_30d_records(sh, hk_now):
     cutoff = (hk_now - timedelta(days=30)).strftime("%Y-%m-%d")
     out = []
     sheets_cfg = [
-        ("intake", "飲食攝取(日期|時間|項目|份量|蛋白|鐵|熱量)"),
+        ("intake", "飲食攝取(日期|項目|份量|蛋白|鐵|熱量)"),
         ("accounting", "消費帳目(日期|類別|項目|數量|單價|總計|付款)"),
         ("medical record", "身體醫療(日期|類別|指標|數值)"),
         ("skin care", "護膚紀錄(日期|時段|產品|儀器|膚況)"),
-        ("Inventory", "存貨異動(日期|項目|數量|剩餘)")
+        ("Inventory", "存貨異動(日期|項目|牌子|數量|單位|剩餘)")
     ]
     sh.preload([s[0] for s in sheets_cfg])
     for sname, label in sheets_cfg:
@@ -761,7 +761,10 @@ def get_recent_30d_records(sh, hk_now):
                 continue
             d_s = _norm_d_str(col_val(r, 0))
             if d_s >= cutoff:
-                vals = [d_s] + [col_val(r, i) for i in range(1, len(r))]
+                if sname == "intake":
+                    vals = [d_s] + [col_val(r, i) for i in range(2, len(r))]
+                else:
+                    vals = [d_s] + [col_val(r, i) for i in range(1, len(r))]
                 rows.append(" | ".join(vals))
         if rows:
             out.append(f"【{label}】\n" + "\n".join(rows[-60:]))
@@ -1222,13 +1225,14 @@ def process_message(user_id, text, imgs, proj):
 
         rec_30d = get_recent_30d_records(sh, hk_now)
         q_prompt = (
-            f"你是專屬個人數據查詢助手。今日香港時間：{ts_str}。\n"
-            "請根據以下用戶最近 30 日的 Google Sheets 真實紀錄，用簡潔準確的繁體中文直接回答用戶問題（若需要加總或比較請逐項精準計算核對，不要使用 ** 星號，無相關紀錄請如實說明）：\n\n"
+            f"你是專屬個人數據查詢助手。今日香港日期：{today_ymd}（UTC+8 香港時區）。\n"
+            "請根據以下用戶最近 30 日的 Google Sheets 真實紀錄（所有日期均已轉換為香港時區 YYYY-MM-DD），用簡潔準確的繁體中文直接回答用戶問題：\n"
+            "1. 列出紀錄時，只顯示 `YYYY-MM-DD` 日期，**絕對不要顯示任何時間（如 00:00 或 HH:MM:SS）**。\n"
+            "2. 若需要加總或比較請逐項精準計算核對，不要使用 ** 星號，無相關紀錄請如實說明。\n\n"
             f"{rec_30d}\n\n用戶問題：{clean_txt}"
         )
         return call_gemini_smart([q_prompt], use_search=False, json_mode=False).strip()
 # === [PART 5C/9] END ===
-
 
 
     
