@@ -1131,13 +1131,13 @@ def process_message(user_id, text, imgs, proj):
 
 
 # === [PART 5B2/9] START ===
-# 【功能備註】五大分頁結構化解析Prompt（支援補記日期、動態擴展消費分類、統一項目命名與Inventory分離牌子）（B2段）
+# 【功能備註】五大分頁結構化解析Prompt（支援補記日期、強制指定消費分類、統一項目命名與Inventory分離牌子）（B2段）
     prompt = (
         f"目前香港今日日期：{today_ymd}（{hk_now.strftime('%A')}）。\n"
         "你是專屬個人生活與財務記帳解析引擎。請從用戶的文字或收據/食物/體脂磅/護膚/皮膚特寫圖片中提取結構化紀錄，並嚴格輸出純 JSON（不要任何 markdown 標記或解釋）：\n"
         "{\n"
         '  "intake": [{"date": "YYYY-MM-DD(無提及日期則留空字串)", "item": "食物/飲品/補充品名", "portion": "份量如200g/2粒/500ml/1份", "protein": 蛋白質克數數字, "iron": 鐵質毫克數字, "water": 水量毫升數字, "kcal": 卡路里數字}],\n'
-        '  "accounting": [{"date": "YYYY-MM-DD(無提及日期則留空字串)", "category": "消費分類(可自由擴展，如食/衣/住/行/娛樂/醫療/美容/日用品/禮物等1-3字分類)", "item": "消費項目", "qty": 數量數字(預設1), "unit_price": 單價數字, "total": 總金額數字, "payment": "付款方式如八達通/Red/TB/Earn more/現金(無提及則留空字串)"}],\n'
+        '  "accounting": [{"date": "YYYY-MM-DD(無提及日期則留空字串)", "category": "消費分類(若用戶寫明[消費類別 XXX]必須原樣填XXX)", "item": "消費項目", "qty": 數量數字(預設1), "unit_price": 單價數字, "total": 總金額數字, "payment": "付款方式如八達通/Red/TB/Earn more/現金(無提及則留空字串)"}],\n'
         '  "medical": [{"date": "YYYY-MM-DD(無提及日期則留空字串)", "category": "Body Measurement/Vital Signs/Lab Result", "item": "指標名稱如體重/心率/BMI/血壓/體脂率", "value": "帶單位數值如56.3kg或90次/分或22.6"}],\n'
         '  "skincare": [{"date": "YYYY-MM-DD(無提及日期則留空字串)", "period": "早或晚(無提及則留空字串)", "products": "使用的護膚品/面膜名稱(無則留空字串)", "device_mode": "使用的美容儀及模式(無則留空字串)", "condition": "皮膚狀況重點摘要(例如雙頰微紅、T字位略油、毛孔粗大、乾燥脫皮、暗粒等；無則留空字串)"}],\n'
         '  "inventory": [{"date": "YYYY-MM-DD(無提及日期則留空字串)", "item": "物品通用名稱(如面膜/護髮素/維他命C)", "brand": "牌子名稱(如肌研/Torriden/Joseristine，無提及則留空字串)", "delta": 變動總數量數字, "unit": "最小使用單位如粒/片/塊/支/包/罐/個(無提及則留空字串)"}]\n'
@@ -1149,7 +1149,10 @@ def process_message(user_id, text, imgs, proj):
         "   - 情況 B（純買食材／超市貨品／未食用的食品採購，如「買乳酪 2盒 $171」、「超市買牛奶/生果/急凍藍莓」或帶 [accounting] 標記）：**只記在 accounting，intake 必須為 []**！\n"
         "   - 情況 C（純進食無提價錢，如「食咗2隻蛋」、「飲水 500ml」）：只記在 intake，accounting 為 []。\n"
         "2. intake 營養估算規則：凡有進食食物或飲品，必須根據香港常見餐飲份量主動合理估算 protein（克）、iron（毫克）、water（毫升，湯水/飲品估算水量，固體食物填0）與 kcal（卡路里），不可全填 0；純維他命補充品無熱量則可填 0。\n"
-        "3. accounting 規則：分類（category）不限於固定選項，若用戶指定新分類（如「美容」、「日用品」、「寵物」、「進修」）必須直接採用；未指定時優先歸入簡潔 1-3 字分類（如食、衣、住、行、娛樂、醫療、美容、日用品），避免通通塞入「其他」；項目名稱（item）統一格式，中文與路線編號/英文之間不留多餘空格（例如「巴士 38」統一輸出為「巴士38」）；若無提及付款方式，payment 必須留空字串 \"\"。\n"
+        "3. accounting 規則（最高優先級）：\n"
+        "   - 凡輸入包含 `[消費類別 XXX]`、`[類別 XXX]`、`[分類 XXX]` 或 `消費類別：XXX`（例如 `[消費類別 CF]`），`category` 必須 100% 原樣填入該指定名稱（例如 `\"CF\"`），**嚴禁自行猜測或改寫成食/衣/住/行**！\n"
+        "   - 若輸入包含「不入庫」，`inventory` 必須為 `[]`。\n"
+        "   - 未指定分類時，優先歸入簡潔 1-3 字分類（如食、衣、住、行、娛樂、醫療、美容、日用品），避免通通塞入「其他」；項目名稱（item）統一格式，中文與路線編號/英文之間不留多餘空格（例如「巴士 38」統一輸出為「巴士38」）；若無提及付款方式，payment 必須留空字串 \"\"。\n"
         "4. medical 規則：體重、心率、BMI、體脂率、血壓等身體數據全部放入 medical，體重 category 填 Body Measurement，value 保留單位（如 56.3kg）。\n"
         "5. skincare 規則：塗抹護膚品、敷面膜、使用美容儀，或上傳皮膚/面部特寫相片時，必須填入 skincare。\n"
         "6. inventory 規則：只有當用戶明確提及「入庫」時才填入正數 delta；明確提及「出庫」時才填入負數 delta；務必將「item（品項）」與「brand（牌子）」分開填寫（如「面膜 肌研 入庫 30塊」→ item=\"面膜\", brand=\"肌研\"）；支援包裝乘法（如「30粒x10」→ 300 粒）。\n"
@@ -1157,6 +1160,7 @@ def process_message(user_id, text, imgs, proj):
         f"{prev_ctx}"
     )
 # === [PART 5B2/9] END ===
+
 
 
 
