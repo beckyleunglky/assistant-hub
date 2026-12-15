@@ -364,8 +364,6 @@ def build_sheets_context(sh):
 
 
 
-
-
 # === [PART 4A/9] START ===
 # 【功能備註】Daily Analysis 日期UTC+8標準化與體重/驗血動態目標計算
 from datetime import timedelta
@@ -376,7 +374,7 @@ def _norm_d_str(val):
     if m_iso:
         dt = datetime.strptime(f"{m_iso.group(1)} {m_iso.group(2)}", "%Y-%m-%d %H:%M:%S") + timedelta(hours=8)
         return dt.strftime("%Y-%m-%d")
-    m1 = re.search(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
+    m1 = re.search(r"(\d{4})[-/\s]+(\d{1,2})[-/\s]+(\d{1,2})", s)
     if m1:
         return f"{m1.group(1)}-{int(m1.group(2)):02d}-{int(m1.group(3)):02d}"
     return s
