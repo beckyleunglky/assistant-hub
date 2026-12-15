@@ -95,15 +95,16 @@ def _norm_todo_dt(val):
 
 
 
-
-# === [TODO_MODULE 3/5] START ===
+# === [TODO_MODULE 3/6] START ===
+# 功能：Genie 獨立 To-Do 模組（第3段：to-do 多清單讀取、E欄LIST分類與四層智慧排序）
 def get_genie_todos(sh):
     from main import get_ws_ci, col_val
     ws = get_ws_ci(sh, "to-do")
     if not ws:
-        return list()
+        return {"todos": list(), "lists": ["一般"]}
     hk_today = datetime.now(pytz.timezone("Asia/Hong_Kong")).strftime("%Y-%m-%d")
     latest_map = {}
+    list_names = ["一般"]
     for idx, r in enumerate(ws.get_all_values(), start=1):
         if not isinstance(r, list) or len(r) < 2:
             continue
@@ -113,7 +114,22 @@ def get_genie_todos(sh):
         status = col_val(r, 2).lower() or "todo"
         dt_s = _norm_todo_dt(c0)
         created_s = col_val(r, 3)
-        latest_map[f"{dt_s}|{task_txt}"] = {"row_index": idx, "due": dt_s, "task": task_txt, "status": status, "created": created_s}
+        lst_name = col_val(r, 4) or "一般"
+        if task_txt == "__LIST__":
+            if status == "deleted":
+                list_names = [x for x in list_names if x != lst_name]
+                for k in list(latest_map.keys()):
+                    if latest_map[k]["list"] == lst_name:
+                        del latest_map[k]
+            elif lst_name not in list_names:
+                list_names.append(lst_name)
+            continue
+        if lst_name not in list_names and status != "deleted":
+            list_names.append(lst_name)
+        latest_map[f"{lst_name}|{dt_s}|{task_txt}"] = {
+            "row_index": idx, "due": dt_s, "task": task_txt,
+            "status": status, "created": created_s, "list": lst_name
+        }
 
     def _todo_sort_key(x):
         d = x["due"]
@@ -130,16 +146,19 @@ def get_genie_todos(sh):
     active = [v for v in valid_items if v["status"] != "done"]
     done_list = [v for v in valid_items if v["status"] == "done"]
     active.sort(key=_todo_sort_key)
-    return (active + done_list[-6:])[:30]
+    if "一般" not in list_names:
+        list_names.insert(0, "一般")
+    return {"todos": (active + done_list[-12:])[:60], "lists": list_names}
 
 def append_genie_todos(sh, rows):
-    from main import get_ws_ci
+    from main import get_ws_ci, invalidate_sheet_cache
     ws = get_ws_ci(sh, "to-do")
     if not ws:
-        ws = sh.add_worksheet(title="to-do", rows=1000, cols=4)
-        ws.append_row(["執行時間(YYYY-MM-DD HH:MM)", "事項內容", "狀態(todo/done)", "建立時間"], value_input_option="USER_ENTERED")
+        ws = sh.add_worksheet(title="to-do", rows=1000, cols=5)
+        ws.append_row(["執行時間(YYYY-MM-DD HH:MM)", "事項內容", "狀態(todo/done)", "建立時間", "LIST"], value_input_option="USER_ENTERED")
     for r in rows:
         ws.append_row(r, value_input_option="USER_ENTERED")
+    invalidate_sheet_cache("to-do")
 
 def parse_todo_items(txt, hk_now):
     rule_hit = _rule_parse_todo(txt, hk_now)
@@ -158,19 +177,17 @@ def parse_todo_items(txt, hk_now):
     except Exception:
         pass
     return [{"due": "", "task": txt}]
-# === [TODO_MODULE 3/5] END ===
+# === [TODO_MODULE 3/6] END ===
 
-
-
-
-# === [TODO_MODULE 4/5] START ===
+# === [TODO_MODULE 4/6] START ===
+# 功能：Genie 獨立 To-Do 模組（第4段：/api/todos、新增、修改、勾選及多清單管理路由）
 @todo_bp.route("/api/todos")
 def api_todos():
     from main import check_pin, get_sheet
     if not check_pin(request.args.get("pin")):
         return jsonify({"error": "Unauthorized"}), 401
     try:
-        return jsonify({"todos": get_genie_todos(get_sheet())})
+        return jsonify(get_genie_todos(get_sheet()))
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -181,16 +198,17 @@ def api_todo_add():
     if not check_pin(data.get("pin")):
         return jsonify({"error": "Unauthorized"}), 401
     txt = str(data.get("text", "")).strip()
+    lst_name = str(data.get("list_name", "")).strip() or "一般"
     if not txt:
         return jsonify({"error": "請輸入待辦事項"}), 400
     hk_now = datetime.now(pytz.timezone("Asia/Hong_Kong"))
     ts_full = hk_now.strftime("%Y-%m-%d %H:%M")
     try:
         items = parse_todo_items(txt, hk_now)
-        rows = [[it.get("due", ""), it.get("task", txt), "todo", ts_full] for it in items if it.get("task")]
+        rows = [[it.get("due", ""), it.get("task", txt), "todo", ts_full, lst_name] for it in items if it.get("task")]
         sh = get_sheet()
         append_genie_todos(sh, rows)
-        return jsonify({"todos": get_genie_todos(sh)})
+        return jsonify(get_genie_todos(sh))
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -204,18 +222,19 @@ def api_todo_edit():
     if not new_txt:
         return jsonify({"error": "內容不可為空"}), 400
     old_due, old_task = str(data.get("old_due", "")).strip(), str(data.get("old_task", "")).strip()
+    lst_name = str(data.get("list_name", "")).strip() or "一般"
     status = "done" if str(data.get("status", "")).strip() == "done" else "todo"
     created = str(data.get("created", "")).strip()
     hk_now = datetime.now(pytz.timezone("Asia/Hong_Kong"))
     ts_full = hk_now.strftime("%Y-%m-%d %H:%M")
     try:
         sh = get_sheet()
-        rows = [[old_due, old_task, "deleted", created]] if old_task else list()
+        rows = [[old_due, old_task, "deleted", created, lst_name]] if old_task else list()
         for it in parse_todo_items(new_txt, hk_now):
             if it.get("task"):
-                rows.append([it.get("due", ""), it.get("task"), status, created or ts_full])
+                rows.append([it.get("due", ""), it.get("task"), status, created or ts_full, lst_name])
         append_genie_todos(sh, rows)
-        return jsonify({"todos": get_genie_todos(sh)})
+        return jsonify(get_genie_todos(sh))
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -227,17 +246,59 @@ def api_todo_toggle():
         return jsonify({"error": "Unauthorized"}), 401
     new_status = "done" if str(data.get("status", "")).strip() == "done" else "todo"
     due_s, task_s, created_s = str(data.get("due", "")).strip(), str(data.get("task", "")).strip(), str(data.get("created", "")).strip()
+    lst_name = str(data.get("list_name", "")).strip() or "一般"
     if task_s:
-        append_genie_todos(get_sheet(), [[due_s, task_s, new_status, created_s]])
+        append_genie_todos(get_sheet(), [[due_s, task_s, new_status, created_s, lst_name]])
     return jsonify({"ok": True})
-# === [TODO_MODULE 4/5] END ===
 
+@todo_bp.route("/api/todo_list_manage", methods=["POST"])
+def api_todo_list_manage():
+    from main import check_pin, get_sheet
+    data = request.get_json(silent=True) or {}
+    if not check_pin(data.get("pin")):
+        return jsonify({"error": "Unauthorized"}), 401
+    action = str(data.get("action", "")).strip()
+    name = str(data.get("name", "")).strip()
+    new_name = str(data.get("new_name", "")).strip()
+    hk_now = datetime.now(pytz.timezone("Asia/Hong_Kong"))
+    ts_full = hk_now.strftime("%Y-%m-%d %H:%M")
+    sh = get_sheet()
+    if action == "create":
+        if not name:
+            return jsonify({"error": "請輸入清單名稱"}), 400
+        append_genie_todos(sh, [["", "__LIST__", "active", ts_full, name]])
+        return jsonify(get_genie_todos(sh))
+    if action == "rename":
+        if not name or not new_name or name == "一般":
+            return jsonify({"error": "無效的清單名稱"}), 400
+        cur = get_genie_todos(sh).get("todos") or list()
+        rows = [["", "__LIST__", "deleted", ts_full, name], ["", "__LIST__", "active", ts_full, new_name]]
+        for it in cur:
+            if it.get("list") == name:
+                rows.append([it["due"], it["task"], "deleted", it["created"], name])
+                rows.append([it["due"], it["task"], it["status"], it["created"] or ts_full, new_name])
+        append_genie_todos(sh, rows)
+        return jsonify(get_genie_todos(sh))
+    if action == "delete":
+        if not name or name == "一般":
+            return jsonify({"error": "預設清單「一般」不可刪除"}), 400
+        cur = get_genie_todos(sh).get("todos") or list()
+        rows = [["", "__LIST__", "deleted", ts_full, name]]
+        for it in cur:
+            if it.get("list") == name:
+                rows.append([it["due"], it["task"], "deleted", it["created"], name])
+        append_genie_todos(sh, rows)
+        return jsonify(get_genie_todos(sh))
+    return jsonify({"error": "未知操作"}), 400
+# === [TODO_MODULE 4/6] END ===
 
+# === [TODO_MODULE 5/6] START ===
+# 功能：Genie 獨立 To-Do 模組（第5段：前端多清單標籤列、新增、改名與刪除清單UI）
+TODO_JS_1 = r"""
+let _gnAllTodos = [];
+let _gnTodoLists = ["一般"];
+let _gnCurTodoList = localStorage.getItem("butler_cur_todo_list") || "一般";
 
-
-
-# === [TODO_MODULE 5/5] START ===
-TODO_JS = r"""
 function updateTodoHeaderWeek(){
   let now = new Date();
   let wks = ["星期日","星期一","星期二","星期三","星期四","星期五","星期六"];
@@ -246,13 +307,89 @@ function updateTodoHeaderWeek(){
   if(hdr) hdr.textContent = "📌 To-Do " + ymd + " " + wks[now.getDay()];
 }
 document.addEventListener("DOMContentLoaded", updateTodoHeaderWeek);
+
+function ensureGenieTodoListBar(){
+  let box = document.getElementById("todoList");
+  if(!box || !box.parentNode) return null;
+  let bar = document.getElementById("gnTodoListBar");
+  if(!bar){
+    bar = document.createElement("div");
+    bar.id = "gnTodoListBar";
+    bar.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;padding:8px 12px;border-bottom:1px solid #334155;align-items:center;";
+    box.parentNode.insertBefore(bar, box);
+  }
+  return bar;
+}
+function renderGenieTodoListBar(){
+  let bar = ensureGenieTodoListBar();
+  if(!bar) return;
+  if(!_gnTodoLists.includes(_gnCurTodoList)) _gnCurTodoList = "一般";
+  try { localStorage.setItem("butler_cur_todo_list", _gnCurTodoList); } catch(e) {}
+  bar.innerHTML = "";
+  _gnTodoLists.forEach(name => {
+    let cnt = _gnAllTodos.filter(x => (x.list || "一般") === name && x.status !== "done").length;
+    let btn = document.createElement("button");
+    let active = name === _gnCurTodoList;
+    btn.textContent = name + (cnt > 0 ? " (" + cnt + ")" : "");
+    btn.style.cssText = "padding:5px 11px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;border:1px solid " + (active ? "#d97706" : "#475569") + ";background:" + (active ? "#9a5b13" : "transparent") + ";color:" + (active ? "#fef3c7" : "inherit") + ";";
+    btn.onclick = () => { _gnCurTodoList = name; renderGenieTodoListBar(); renderTodoItems(_gnAllTodos); };
+    bar.appendChild(btn);
+  });
+  let addBtn = document.createElement("button");
+  addBtn.textContent = "➕ 新清單";
+  addBtn.style.cssText = "padding:5px 10px;border-radius:10px;font-size:12px;cursor:pointer;border:1px dashed #64748b;background:transparent;color:inherit;opacity:.85;";
+  addBtn.onclick = async () => {
+    let n = prompt("輸入新 To-Do List 名稱（例如：買嘢、美容、旅行）：");
+    if(!n || !n.trim()) return;
+    n = n.trim();
+    if(_gnTodoLists.includes(n)){ _gnCurTodoList = n; renderGenieTodoListBar(); renderTodoItems(_gnAllTodos); return; }
+    let r = await fetch("/api/todo_list_manage", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({pin:pin, action:"create", name:n})});
+    let d = await r.json();
+    if(d.todos){ _gnAllTodos = d.todos; _gnTodoLists = d.lists || ["一般", n]; _gnCurTodoList = n; renderGenieTodoListBar(); renderTodoItems(_gnAllTodos); }
+  };
+  bar.appendChild(addBtn);
+
+  if(_gnCurTodoList !== "一般"){
+    let renBtn = document.createElement("button");
+    renBtn.textContent = "✏️";
+    renBtn.title = "重新命名此清單";
+    renBtn.style.cssText = "margin-left:auto;padding:4px 8px;border-radius:8px;font-size:12px;cursor:pointer;border:1px solid #475569;background:transparent;color:inherit;";
+    renBtn.onclick = async () => {
+      let nn = prompt("將清單「" + _gnCurTodoList + "」改名為：", _gnCurTodoList);
+      if(!nn || !nn.trim() || nn.trim() === _gnCurTodoList) return;
+      nn = nn.trim();
+      let r = await fetch("/api/todo_list_manage", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({pin:pin, action:"rename", name:_gnCurTodoList, new_name:nn})});
+      let d = await r.json();
+      if(d.todos){ _gnAllTodos = d.todos; _gnTodoLists = d.lists || ["一般"]; _gnCurTodoList = nn; renderGenieTodoListBar(); renderTodoItems(_gnAllTodos); }
+    };
+    bar.appendChild(renBtn);
+
+    let delBtn = document.createElement("button");
+    delBtn.textContent = "🗑️";
+    delBtn.title = "刪除此清單";
+    delBtn.style.cssText = "padding:4px 8px;border-radius:8px;font-size:12px;cursor:pointer;border:1px solid #991b1b;background:#991b1b;color:#fff;";
+    delBtn.onclick = async () => {
+      if(!confirm("確定刪除清單「" + _gnCurTodoList + "」及其內所有事項？")) return;
+      let r = await fetch("/api/todo_list_manage", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({pin:pin, action:"delete", name:_gnCurTodoList})});
+      let d = await r.json();
+      if(d.todos){ _gnAllTodos = d.todos; _gnTodoLists = d.lists || ["一般"]; _gnCurTodoList = "一般"; renderGenieTodoListBar(); renderTodoItems(_gnAllTodos); }
+    };
+    bar.appendChild(delBtn);
+  }
+}
+"""
+# === [TODO_MODULE 5/6] END ===
+
+# === [TODO_MODULE 6/6] START ===
+# 功能：Genie 獨立 To-Do 模組（第6段：四層排序、拖曳調序、項目渲染、增改覆寫及JS合併）
+TODO_JS_2 = r"""
 function splitTodoDisplay(raw){
   let s = String(raw || "").trim().replace(/^(\d)號/, "0$1號");
   let m = s.match(/^(\d{2}號\s*星期[一二三四五六日天])\s*(.*)$/);
   if(m) return {prefix: m[1].replace(/\s+/g, " "), title: m[2] || ""};
   return {prefix: "", title: s};
 }
-function _tdKey(it){ return (it.due || "") + "|" + (it.task || ""); }
+function _tdKey(it){ return (it.list || "一般") + "|" + (it.due || "") + "|" + (it.task || ""); }
 function _tdGroup(it, tdYmd){
   if(it.status === "done") return 4;
   if(!it.due) return 1;
@@ -262,7 +399,7 @@ function _tdGroup(it, tdYmd){
 }
 function applySavedTodoOrder(list, tdYmd){
   let ord = new Array();
-  try { ord = JSON.parse(localStorage.getItem("butler_todo_order") || "[]"); } catch(e) { ord = new Array(); }
+  try { ord = JSON.parse(localStorage.getItem("butler_todo_order_" + _gnCurTodoList) || "[]"); } catch(e) { ord = new Array(); }
   return list.slice().sort((a, b) => {
     let ga = _tdGroup(a, tdYmd), gb = _tdGroup(b, tdYmd);
     if(ga !== gb) return ga - gb;
@@ -277,7 +414,7 @@ function applySavedTodoOrder(list, tdYmd){
 }
 function saveTodoDomOrder(){
   let keys = Array.from(document.querySelectorAll("#todoList .td-item")).map(el => el.dataset.key).filter(Boolean);
-  try { localStorage.setItem("butler_todo_order", JSON.stringify(keys)); } catch(e) {}
+  try { localStorage.setItem("butler_todo_order_" + _gnCurTodoList, JSON.stringify(keys)); } catch(e) {}
 }
 function bindTodoDrag(box, row, handle){
   let dragging = false, startY = 0;
@@ -306,10 +443,13 @@ function bindTodoDrag(box, row, handle){
     window.addEventListener("mousemove", mm); window.addEventListener("mouseup", mu);
   });
 }
-function renderTodoItems(list){
+function renderTodoItems(allList){
   updateTodoHeaderWeek();
+  if(Array.isArray(allList)) _gnAllTodos = allList;
+  renderGenieTodoListBar();
   let box = document.getElementById("todoList");
-  if(!list.length){ box.innerHTML = "<div style='text-align:center;padding:20px;color:#94a3b8'>目前沒有待辦事項</div>"; return; }
+  let list = _gnAllTodos.filter(it => (it.list || "一般") === _gnCurTodoList);
+  if(!list.length){ box.innerHTML = "<div style='text-align:center;padding:20px;color:#94a3b8'>「" + _gnCurTodoList + "」目前沒有待辦事項</div>"; return; }
   let now = new Date();
   let tdPref = String(now.getDate()).padStart(2, "0") + "號";
   let tdYmd = now.getFullYear() + "-" + String(now.getMonth() + 1).padStart(2, "0") + "-" + String(now.getDate()).padStart(2, "0");
@@ -341,26 +481,63 @@ function renderTodoItems(list){
         let r = await fetch("/api/todo_edit", {
           method: "POST",
           headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({pin: pin, old_due: it.due, old_task: it.task, new_text: newTxt, status: isDone ? "done" : "todo", created: it.created})
+          body: JSON.stringify({pin: pin, old_due: it.due, old_task: it.task, new_text: newTxt, status: isDone ? "done" : "todo", created: it.created, list_name: _gnCurTodoList})
         });
         let d = await r.json();
         if(!r.ok || d.error) throw new Error(d.error || "修改失敗");
+        _gnTodoLists = d.lists || _gnTodoLists;
         renderTodoItems(d.todos || new Array());
       } catch(err) { editBtn.innerText = "✏️"; alert("⚠️ " + err.message); }
     };
     row.onclick = async () => {
       isDone = !isDone;
+      it.status = isDone ? "done" : "todo";
       row.classList.toggle("done", isDone);
       row.classList.toggle("today", isToday && !isDone);
       row.querySelector(".td-chk").innerText = isDone ? "✅" : "⬜";
+      renderGenieTodoListBar();
       await fetch("/api/todo_toggle", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({pin: pin, due: it.due, task: it.task, status: isDone ? "done" : "todo", created: it.created})
+        body: JSON.stringify({pin: pin, due: it.due, task: it.task, status: isDone ? "done" : "todo", created: it.created, list_name: _gnCurTodoList})
       });
     };
     box.appendChild(row);
   });
 }
+window.loadTodos = async function(){
+  updateTodoHeaderWeek();
+  let box = document.getElementById("todoList");
+  if(box) box.innerHTML = "⏳ 載入中...";
+  try {
+    let r = await fetch("/api/todos?pin=" + encodeURIComponent(pin || ""));
+    let d = await r.json();
+    _gnTodoLists = d.lists || ["一般"];
+    renderTodoItems(d.todos || new Array());
+  } catch(e) { if(box) box.innerHTML = "⚠️ 載入失敗：" + e.message; }
+};
+window.openTodoView = window.loadTodos;
+window.addTodo = async function(){
+  let inp = document.getElementById("tdInp"), btn = document.getElementById("tdAddBtn");
+  if(!inp || !btn) return;
+  let val = inp.value.trim();
+  if(!val || btn.disabled) return;
+  btn.disabled = true; btn.innerText = "⏳";
+  try {
+    let r = await fetch("/api/todo_add", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({pin: pin, text: val, list_name: _gnCurTodoList})
+    });
+    let d = await r.json();
+    btn.disabled = false; btn.innerText = "➕";
+    if(!r.ok || d.error) throw new Error(d.error || "新增失敗");
+    inp.value = "";
+    _gnTodoLists = d.lists || _gnTodoLists;
+    renderTodoItems(d.todos || new Array());
+  } catch(e) { btn.disabled = false; btn.innerText = "➕"; alert("⚠️ " + e.message); }
+};
 """
-# === [TODO_MODULE 5/5] END ===
+TODO_JS = TODO_JS_1 + "\n" + TODO_JS_2
+# === [TODO_MODULE 6/6] END ===
+
