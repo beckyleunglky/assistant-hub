@@ -23,8 +23,7 @@ def load_cloud_projects(sh=None):
     from main import get_sheet, get_chat_ws, col_val
     projs = {
         "record": {"id": "record", "name": "📝 Record", "mode": "record", "core": "", "url": "", "msgs": []},
-        "advisor": {"id": "advisor", "name": "💬 Consultant", "mode": "consultant", "core": "", "url": "", "msgs": []},
-        "ocr": {"id": "ocr", "name": "🖼️ Image to Txt", "mode": "ocr", "core": "", "url": "", "msgs": []}
+        "advisor": {"id": "advisor", "name": "💬 Chat", "mode": "consultant", "core": "", "url": "", "msgs": []}
     }
     sh = sh or get_sheet()
     ws = get_chat_ws(sh)
@@ -55,7 +54,7 @@ def load_cloud_projects(sh=None):
         c_txt, u_txt = _unpack_core_and_url(col_val(r, 2))
         role = col_val(r, 3)
         msg_txt = col_val(r, 4)
-        if not pid or pid in ("record", "ocr") or pname == "Image to Txt":
+        if not pid or pid in ("record", "ocr") or pname in ("Image to Txt", "To Txt"):
             continue
         if pid not in projs:
             projs[pid] = {"id": pid, "name": pname, "mode": "custom", "core": c_txt, "url": u_txt, "msgs": []}
@@ -77,6 +76,8 @@ def load_cloud_projects(sh=None):
         projs[pid]["msgs"] = merged[-35:]
     return projs
 # === [PROJ_MODULE 1/5] END ===
+
+
 
 
 
@@ -306,9 +307,9 @@ async function openBoundGemini(){
   if(!p || ["record", "advisor", "ocr", "todo"].includes(p.id)) return;
   let targetUrl = (p.url || "").trim();
   if(!targetUrl){
-    let inp = prompt("請貼入此專案專屬的官方 Gemini 網址（例如 https://google.com... 或 /app/...，留空則開首頁）：", "");
+    let inp = prompt("請貼入此專案專屬的官方 Gemini 網址（留空則開首頁）：", "");
     if(inp === null) return;
-    targetUrl = inp.trim() || ("https://" + "https://google.com");
+    targetUrl = inp.trim() || "https://google.com";
     p.url = targetUrl;
     try {
       await fetch("/api/proj_core", {
@@ -361,3 +362,5 @@ async function clearProjectUnstarred(){
 }
 """
 # === [PROJ_MODULE 5/5] END ===
+
+
