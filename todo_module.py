@@ -413,7 +413,7 @@ function renderGenieTodoListBar(){
 
 
 # === [TODO_MODULE 6/6] START ===
-# 功能：Genie 獨立 To-Do 模組（第6段：四層排序、拖曳調序、項目渲染、增改覆寫及JS合併）
+# 功能：Genie 獨立 To-Do 模組（第6段：四層排序、拖曳調序、項目渲染、覆寫openTodoModal/addTodoInModal及JS合併）
 TODO_JS_2 = r"""
 function splitTodoDisplay(raw){
   let s = String(raw || "").trim().replace(/^(\d)號/, "0$1號");
@@ -537,24 +537,24 @@ function renderTodoItems(allList){
     box.appendChild(row);
   });
 }
-window.loadTodos = async function(){
+window.openTodoModal = async function(){
   updateTodoHeaderWeek();
   let box = document.getElementById("todoList");
   if(box) box.innerHTML = "⏳ 載入中...";
   try {
-    let r = await fetch("/api/todos?pin=" + encodeURIComponent(pin || ""));
+    let r = await fetch("/api/todos?pin=" + encodeURIComponent(pin || ""), {cache: "no-store"});
     let d = await r.json();
-    _gnTodoLists = d.lists || ["一般"];
+    _gnTodoLists = Array.isArray(d.lists) && d.lists.length ? d.lists : ["一般"];
     renderTodoItems(d.todos || new Array());
   } catch(e) { if(box) box.innerHTML = "⚠️ 載入失敗：" + e.message; }
 };
-window.openTodoView = window.loadTodos;
-window.addTodo = async function(){
+window.addTodoInModal = async function(){
   let inp = document.getElementById("tdInp"), btn = document.getElementById("tdAddBtn");
   if(!inp || !btn) return;
   let val = inp.value.trim();
   if(!val || btn.disabled) return;
-  btn.disabled = true; btn.innerText = "⏳";
+  btn.disabled = true; let sec = 0; btn.innerText = "⏳ 0s";
+  let iv = setInterval(() => { sec++; btn.innerText = "⏳ " + sec + "s"; }, 1000);
   try {
     let r = await fetch("/api/todo_add", {
       method: "POST",
@@ -562,14 +562,16 @@ window.addTodo = async function(){
       body: JSON.stringify({pin: pin, text: val, list_name: _gnCurTodoList})
     });
     let d = await r.json();
-    btn.disabled = false; btn.innerText = "➕";
+    clearInterval(iv); btn.disabled = false; btn.innerText = "➕ 新增";
     if(!r.ok || d.error) throw new Error(d.error || "新增失敗");
     inp.value = "";
-    _gnTodoLists = d.lists || _gnTodoLists;
+    _gnTodoLists = Array.isArray(d.lists) && d.lists.length ? d.lists : _gnTodoLists;
     renderTodoItems(d.todos || new Array());
-  } catch(e) { btn.disabled = false; btn.innerText = "➕"; alert("⚠️ " + e.message); }
+  } catch(e) { clearInterval(iv); btn.disabled = false; btn.innerText = "➕ 新增"; alert("⚠️ " + e.message); }
 };
+window.loadTodos = window.openTodoModal;
+window.openTodoView = window.openTodoModal;
+window.addTodo = window.addTodoInModal;
 """
 TODO_JS = TODO_JS_1 + "\n" + TODO_JS_2
 # === [TODO_MODULE 6/6] END ===
-
