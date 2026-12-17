@@ -1952,7 +1952,7 @@ HTML_JS_1D1 = f"\nwindow.eval({json.dumps(TODO_JS + chr(10) + TAG_JS + chr(10) +
 
 
 # === [PART 7E/9] START ===
-# 【功能備註】前端核心引擎（E段：To-Do雲端載入與新增、啟動loadAll及Script閉合拼裝）
+# 【功能備註】前端核心引擎（E段：To-Do雲端載入與新增、Android PWA Service Worker註冊與啟動loadAll）
 HTML_JS_1E = r"""
 async function openTodoModal(){
   let box = document.getElementById("todoList"), hd = document.getElementById("todoHdTitle");
@@ -1986,6 +1986,12 @@ async function addTodoInModal(){
   } catch(e) { clearInterval(iv); btn.disabled = false; btn.innerText = "➕ 新增"; alert("⚠️ " + e.message); }
 }
 
+if("serviceWorker" in navigator){
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  });
+}
+
 loadAll(false);
 </script>
 </body>
@@ -1995,6 +2001,7 @@ loadAll(false);
 HTML_JS_1 = HTML_JS_1A + HTML_JS_1B + HTML_JS_1C + HTML_JS_1D1 + HTML_JS_1E
 HTML_APP = HTML_HEAD + HTML_JS_1
 # === [PART 7E/9] END ===
+
 
 
 
@@ -2053,9 +2060,8 @@ def check_pin(req_pin):
 
 
 
-
 # === [PART 8B/9] START ===
-# 【功能備註】主畫面 /app 路由、PWA Manifest、琥珀星芒 PNG 圖示與三大獨立模組藍圖註冊（B段）
+# 【功能備註】主畫面 /app 路由、Android WebAPK 完整 Manifest、Service Worker 與全尺寸 PNG 圖示（B段）
 from flask import Response
 from todo_module import todo_bp
 from tag_module import tag_bp
@@ -2065,32 +2071,65 @@ app.register_blueprint(todo_bp)
 app.register_blueprint(tag_bp)
 app.register_blueprint(proj_bp)
 
+def _get_sized_genie_png(target_size):
+    raw_png = build_genie_png()
+    try:
+        from PIL import Image
+        im = Image.open(io.BytesIO(raw_png)).convert("RGBA")
+        if im.size != (target_size, target_size):
+            im = im.resize((target_size, target_size), Image.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        return buf.getvalue()
+    except Exception:
+        return raw_png
+
 @app.route("/")
 @app.route("/app")
 def index_app():
     return Response(HTML_APP, mimetype="text/html")
 
+@app.route("/sw.js")
+def service_worker_js():
+    sw_code = (
+        "self.addEventListener('install', e => self.skipWaiting());\n"
+        "self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));\n"
+        "self.addEventListener('fetch', e => {});\n"
+    )
+    return Response(sw_code, mimetype="application/javascript", headers={"Cache-Control": "no-cache"})
+
 @app.route("/manifest.json")
 def manifest_json():
     return jsonify({
-        "name": "Genie",
+        "id": "/app",
+        "name": "Genie 個人助理",
         "short_name": "Genie",
+        "description": "Genie 個人生活總管與智慧助理",
         "start_url": "/app",
+        "scope": "/",
         "display": "standalone",
+        "orientation": "portrait",
         "background_color": "#ffffff",
-        "theme_color": "#ffffff",
+        "theme_color": "#d97706",
         "icons": [
-            {"src": "/icon.png?v=4", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
-            {"src": "/apple-touch-icon.png?v=4", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"}
+            {"src": "/icon-192.png?v=6", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+            {"src": "/icon-192.png?v=6", "sizes": "192x192", "type": "image/png", "purpose": "maskable"},
+            {"src": "/icon-512.png?v=6", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+            {"src": "/icon-512.png?v=6", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}
         ]
     })
 
 @app.route("/icon.png")
+@app.route("/icon-192.png")
 @app.route("/apple-touch-icon.png")
 @app.route("/apple-touch-icon-precomposed.png")
 @app.route("/favicon.ico")
-def genie_icon_png():
-    return Response(build_genie_png(), mimetype="image/png", headers={"Cache-Control": "public, max-age=86400"})
+def genie_icon_192():
+    return Response(_get_sized_genie_png(192), mimetype="image/png", headers={"Cache-Control": "public, max-age=86400"})
+
+@app.route("/icon-512.png")
+def genie_icon_512():
+    return Response(_get_sized_genie_png(512), mimetype="image/png", headers={"Cache-Control": "public, max-age=86400"})
 
 @app.route("/blank.png")
 def blank_png():
@@ -2106,8 +2145,6 @@ def api_dash():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 # === [PART 8B/9] END ===
-
-
 
 
 
