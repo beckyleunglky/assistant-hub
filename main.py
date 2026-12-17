@@ -1339,6 +1339,42 @@ button.send{flex-shrink:0;height:40px;background:#9a5b13;color:#fef3c7;border:1p
 
 
 
+# === [PART 6B/9] START ===
+# 【功能備註】彈窗樣式、To-Do輸入列、專案管理卡片與手機白底淺色/電腦深色雙主題適配CSS（B段）
+HTML_CSS_MODAL_PC = """
+.modal-bg{position:fixed;inset:0;background:rgba(15,23,42,0.68);display:none;align-items:center;justify-content:center;padding:16px;z-index:50;backdrop-filter:blur(2px)}
+.modal{width:100%;max-width:460px;max-height:84dvh;background:#1e293b;color:#f8fafc;border:1px solid #334155;border-radius:14px;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 40px rgba(0,0,0,0.4)}
+.modal-hd{flex-shrink:0;padding:12px 14px;border-bottom:1px solid #334155;display:flex;align-items:center;justify-content:space-between;font-weight:700;font-size:15px}
+.modal-bd{flex:1;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:12px 14px;display:flex;flex-direction:column;gap:8px}
+.td-add-box{flex-shrink:0;display:flex;gap:6px;padding:10px 12px;border-bottom:1px solid #334155;background:#1e293b}
+.new-btn{width:100%;height:38px;background:#9a5b13;color:#fef3c7;border:1px solid #d97706;border-radius:10px;font-weight:700;font-size:13.5px;cursor:pointer;flex-shrink:0}
+.p-item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;border-radius:10px;border:1px solid #334155;background:#0f172a}
+.p-info{flex:1;min-width:0;cursor:pointer}
+.p-title{font-weight:700;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.p-sub{font-size:12px;color:#94a3b8;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.p-acts{display:flex;gap:5px;flex-shrink:0}
+.p-btn{height:28px;padding:0 9px;border-radius:8px;border:1px solid #475569;background:#334155;color:#f8fafc;font-size:12px;font-weight:600;cursor:pointer}
+.p-btn.del{background:#991b1b;border-color:#b91c1c;color:#fff}
+
+html:not(.is-pc) .app-shell{background:#ffffff;color:#1e293b;border:none}
+html:not(.is-pc) .tabs-wrap,html:not(.is-pc) .sum-drawer,html:not(.is-pc) .act-bar,html:not(.is-pc) .inp,html:not(.is-pc) .td-add-box{background:#f8fafc;border-color:#e2e8f0}
+html:not(.is-pc) .act-bar.top-bd{border-top-color:#e2e8f0}
+html:not(.is-pc) .tab{background:#ffffff;color:#475569;border-color:#cbd5e1}
+html:not(.is-pc) .tab.add{background:#f1f5f9;color:#1e293b;border-color:#cbd5e1}
+html:not(.is-pc) #chat,html:not(.is-pc) #todoView{background:#ffffff;color:#1e293b}
+html:not(.is-pc) .msg.b{background:#f1f5f9;color:#1e293b;border-color:#e2e8f0}
+html:not(.is-pc) .msg.u{background:#fef3c7;color:#78350f;border-color:#f59e0b}
+html:not(.is-pc) .chip{background:#e2e8f0;color:#1e293b}
+html:not(.is-pc) .chip.ok{background:#9a5b13;color:#fef3c7}
+html:not(.is-pc) .chip.danger{background:#dc2626;color:#fff}
+html:not(.is-pc) .ico-btn,html:not(.is-pc) input[type=text]{background:#ffffff;color:#1e293b;border-color:#cbd5e1}
+html:not(.is-pc) .modal,html:not(.is-pc) .modal-hd{background:#ffffff;color:#1e293b;border-color:#e2e8f0}
+html:not(.is-pc) .p-item{background:#f8fafc;border-color:#e2e8f0;color:#1e293b}
+html:not(.is-pc) .p-btn{background:#e2e8f0;color:#1e293b;border-color:#cbd5e1}
+html:not(.is-pc) .p-btn.del{background:#dc2626;color:#fff;border-color:#dc2626}
+</style></head>
+"""
+# === [PART 6B/9] END ===
 
 
 
