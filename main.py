@@ -1294,17 +1294,16 @@ def process_message(user_id, text, imgs, proj):
 
 
 
-
-
 # === [PART 6A/9] START ===
-# 【功能備註】前端網頁基礎頭與手機深色主題CSS（A段：全白啟動、手機100%高度貼齊、10px小圓角與Microsoft JhengHei UI字體）
+# 【功能備註】前端網頁基礎頭與手機深色主題CSS（A段：全白啟動、手機100%高度貼齊、10px小圓角與Apple Touch Icon）
 HTML_CSS_BASE = """<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="theme-color" content="#ffffff">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="Genie">
-<link rel="icon" type="image/png" href="/icon.png">
-<link rel="manifest" href="/manifest.json">
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=4">
+<link rel="icon" type="image/png" href="/icon.png?v=4">
+<link rel="manifest" href="/manifest.json?v=4">
 <script>if(window.matchMedia("(hover: hover) and (pointer: fine)").matches || navigator.maxTouchPoints===0){document.documentElement.classList.add("is-pc");}</script>
 <title>Genie</title><style>
 *{box-sizing:border-box;font-family:"Microsoft JhengHei UI","Microsoft JhengHei","PingFang HK",sans-serif}
@@ -1339,97 +1338,6 @@ button.send{flex-shrink:0;height:40px;background:#9a5b13;color:#fef3c7;border:1p
 # === [PART 6A/9] END ===
 
 
-
-# === [PART 6B/9] START ===
-# 【功能備註】手機主畫面高清 App Icon 生成器（琥珀金漸層＋立體筆記簿與神燈星芒，內建零依賴 PNG 後備）
-import struct
-import zlib
-
-def _fallback_amber_png(size=180):
-    raw_rows = bytearray()
-    cx, cy = size / 2.0, size / 2.0
-    max_r = size * 0.48
-    for y in range(size):
-        raw_rows.append(0)
-        for x in range(size):
-            dx, dy = abs(x - cx), abs(y - cy)
-            # 圓角方形遮罩
-            corner_r = size * 0.22
-            in_box = True
-            if dx > max_r - corner_r and dy > max_r - corner_r:
-                if (dx - (max_r - corner_r))**2 + (dy - (max_r - corner_r))**2 > corner_r**2:
-                    in_box = False
-            if not in_box:
-                raw_rows.extend((250, 248, 245, 255))
-                continue
-            t = (x + y) / (2.0 * size)
-            r = int(245 * (1 - t) + 180 * t)
-            g = int(158 * (1 - t) + 83 * t)
-            b = int(11 * (1 - t) + 9 * t)
-            # 中央白色圓角卡片輪廓
-            if dx < size * 0.24 and dy < size * 0.28:
-                r, g, b = 255, 252, 245
-            raw_rows.extend((r, g, b, 255))
-    def _chunk(tag, data):
-        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-    ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
-    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(bytes(raw_rows), 6)) + _chunk(b"IEND", b"")
-
-def make_app_icon_png(size=180):
-    try:
-        from PIL import Image, ImageDraw
-        img = Image.new("RGBA", (size, size), (250, 248, 245, 255))
-        draw = ImageDraw.Draw(img)
-        pad = int(size * 0.04)
-        rad = int(size * 0.22)
-        # 琥珀暖金漸層底色
-        for y in range(pad, size - pad):
-            t = (y - pad) / max(1, (size - 2 * pad))
-            r = int(245 * (1 - t) + 180 * t)
-            g = int(158 * (1 - t) + 83 * t)
-            b = int(11 * (1 - t) + 9 * t)
-            draw.line([(pad, y), (size - pad, y)], fill=(r, g, b, 255))
-        # 圓角遮罩裁切
-        mask = Image.new("L", (size, size), 0)
-        ImageDraw.Draw(mask).rounded_rectangle([pad, pad, size - pad, size - pad], radius=rad, fill=255)
-        bg = Image.new("RGBA", (size, size), (250, 248, 245, 255))
-        img = Image.composite(img, bg, mask)
-        draw = ImageDraw.Draw(img)
-
-        # 中央象牙白記事本卡片
-        cx, cy = size * 0.48, size * 0.52
-        cw, ch = size * 0.44, size * 0.52
-        x0, y0 = int(cx - cw / 2), int(cy - ch / 2)
-        x1, y1 = int(cx + cw / 2), int(cy + ch / 2)
-        draw.rounded_rectangle([x0, y0, x1, y1], radius=int(size * 0.07), fill=(255, 253, 248, 255))
-
-        # 卡片內三條暖棕橫線
-        lx0, lx1 = int(x0 + cw * 0.18), int(x1 - cw * 0.18)
-        lw = max(2, int(size * 0.028))
-        for i, frac in enumerate([0.32, 0.52, 0.72]):
-            ly = int(y0 + ch * frac)
-            end_x = int(lx0 + (lx1 - lx0) * (0.65 if i == 2 else 1.0))
-            draw.rounded_rectangle([lx0, ly - lw // 2, end_x, ly + lw // 2], radius=lw // 2, fill=(180, 110, 40, 255))
-
-        # 右上角金色星芒（Genie 魔法光點）
-        sx, sy = int(size * 0.72), int(size * 0.27)
-        sr = int(size * 0.13)
-        sr_in = int(sr * 0.32)
-        star_pts = [
-            (sx, sy - sr), (sx + sr_in, sy - sr_in),
-            (sx + sr, sy), (sx + sr_in, sy + sr_in),
-            (sx, sy + sr), (sx - sr_in, sy + sr_in),
-            (sx - sr, sy), (sx - sr_in, sy - sr_in),
-        ]
-        draw.polygon(star_pts, fill=(255, 250, 220, 255))
-
-        buf = io.BytesIO()
-        img.save(buf, format="PNG")
-        return buf.getvalue()
-    except Exception as e:
-        print(f"[ICON PIL FALLBACK] {e}")
-        return _fallback_amber_png(size)
-# === [PART 6B/9] END ===
 
 
 
@@ -2110,42 +2018,47 @@ def check_pin(req_pin):
 
 
 
-
 # === [PART 8B/9] START ===
-# 【功能備註】手機主畫面 PWA Manifest、全尺寸 Apple Touch Icon 與快捷查詢 API
+# 【功能備註】主畫面 /app 路由、PWA Manifest、琥珀星芒 PNG 圖示與三大獨立模組藍圖註冊（B段）
+from flask import Response
+from todo_module import todo_bp
+from tag_module import tag_bp
+from proj_module import proj_bp, load_cloud_projects
+
+app.register_blueprint(todo_bp)
+app.register_blueprint(tag_bp)
+app.register_blueprint(proj_bp)
+
+@app.route("/")
+@app.route("/app")
+def index_app():
+    return Response(HTML_APP, mimetype="text/html")
+
 @app.route("/manifest.json")
 def manifest_json():
-    pin_q = request.args.get("pin", "").strip()
-    start_u = f"/?pin={pin_q}" if pin_q else "/"
     return jsonify({
-        "name": "Genie 個人助理",
+        "name": "Genie",
         "short_name": "Genie",
-        "start_url": start_u,
+        "start_url": "/app",
         "display": "standalone",
-        "background_color": "#faf8f5",
-        "theme_color": "#d97706",
+        "background_color": "#ffffff",
+        "theme_color": "#ffffff",
         "icons": [
-            {"src": "/icon-192.png?v=3", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
-            {"src": "/icon-512.png?v=3", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}
+            {"src": "/icon.png?v=4", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+            {"src": "/apple-touch-icon.png?v=4", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"}
         ]
     })
 
+@app.route("/icon.png")
 @app.route("/apple-touch-icon.png")
 @app.route("/apple-touch-icon-precomposed.png")
-def apple_touch_icon():
-    return Response(make_app_icon_png(180), mimetype="image/png", headers={"Cache-Control": "public, max-age=86400"})
-
-@app.route("/icon-192.png")
-def icon_192():
-    return Response(make_app_icon_png(192), mimetype="image/png", headers={"Cache-Control": "public, max-age=86400"})
-
-@app.route("/icon-512.png")
-def icon_512():
-    return Response(make_app_icon_png(512), mimetype="image/png", headers={"Cache-Control": "public, max-age=86400"})
-
 @app.route("/favicon.ico")
-def favicon_ico():
-    return Response(make_app_icon_png(64), mimetype="image/png", headers={"Cache-Control": "public, max-age=86400"})
+def genie_icon_png():
+    return Response(build_genie_png(), mimetype="image/png", headers={"Cache-Control": "public, max-age=86400"})
+
+@app.route("/blank.png")
+def blank_png():
+    return Response(build_blank_png(), mimetype="image/png", headers={"Cache-Control": "public, max-age=86400"})
 
 @app.route("/api/dash")
 def api_dash():
@@ -2157,8 +2070,6 @@ def api_dash():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 # === [PART 8B/9] END ===
-
-
 
 
 
