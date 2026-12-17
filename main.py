@@ -472,9 +472,8 @@ def handle_consultant_mode(sh, text, imgs, proj, ts_str):
 
 
 
-
 # === [PART 5A/9] START ===
-# 【功能備註】Record 庫存6欄（含牌子）分牌子餘數計算、雙層統計與日期解析輔助（A段）
+# 【功能備註】Record 庫存6欄（含牌子）分牌子餘數計算（自動隱藏0存貨項目）、雙層統計與日期解析輔助（A段）
 PENDING_RECORDS = {}
 
 def get_inventory_info(sh):
@@ -509,8 +508,12 @@ def handle_inventory_query(sh):
         return "📦 目前 Inventory 尚無任何出入庫紀錄。"
     grouped = {}
     for (item, brand), rem in balances.items():
+        if rem <= 0:
+            continue
         u = units.get((item, brand)) or item_units.get(item, "")
         grouped.setdefault(item, []).append((brand, rem, u))
+    if not grouped:
+        return "📦 目前所有存貨結餘均為 0。"
     lines = ["📦 目前最新存貨餘數："]
     for item, entries in grouped.items():
         if len(entries) == 1 and not entries[0][0]:
