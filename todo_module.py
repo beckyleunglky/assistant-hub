@@ -292,12 +292,40 @@ def api_todo_list_manage():
     return jsonify({"error": "未知操作"}), 400
 # === [TODO_MODULE 4/6] END ===
 
+
+
 # === [TODO_MODULE 5/6] START ===
-# 功能：Genie 獨立 To-Do 模組（第5段：前端多清單標籤列、新增、改名與刪除清單UI）
+# 功能：Genie 獨立 To-Do 模組（第5段：前端樣式注入修復、多清單標籤列、新增、改名與刪除清單UI）
 TODO_JS_1 = r"""
 let _gnAllTodos = [];
 let _gnTodoLists = ["一般"];
 let _gnCurTodoList = localStorage.getItem("butler_cur_todo_list") || "一般";
+
+function ensureGenieTodoStyle(){
+  if(document.getElementById("gnTodoFixStyle")) return;
+  let st = document.createElement("style");
+  st.id = "gnTodoFixStyle";
+  st.textContent = `
+    #todoView .td-add-box{display:flex !important;align-items:center;gap:8px;padding:10px 12px;width:100%;box-sizing:border-box}
+    #todoView #tdInp{flex:1 1 auto !important;min-width:0 !important;width:auto !important}
+    #todoView #tdAddBtn{flex:0 0 auto !important;white-space:nowrap !important;padding:0 14px !important}
+    #todoList{display:flex;flex-direction:column;gap:8px;padding:10px 12px;overflow-y:auto}
+    #todoList .td-item{display:flex !important;flex-direction:row !important;align-items:center !important;gap:8px;padding:10px 12px;border-radius:10px;border:1px solid #334155;background:#1e293b;cursor:pointer}
+    #todoList .td-item.today{border-color:#d97706;background:#2a1808}
+    #todoList .td-item.done{opacity:.5;text-decoration:line-through}
+    #todoList .td-drag{flex:0 0 auto;line-height:1}
+    #todoList .td-chk{flex:0 0 auto;font-size:17px;line-height:1}
+    #todoList .td-prefix{flex:0 0 92px;width:92px;font-size:13.5px;font-weight:600;color:#fbbf24;white-space:nowrap}
+    #todoList .td-title{flex:1 1 auto;min-width:0;font-size:14.5px;font-weight:600;word-break:break-word}
+    #todoList .td-edit{flex:0 0 auto;margin-left:auto;background:transparent;border:1px solid #475569;color:#cbd5e1;border-radius:8px;padding:4px 8px;font-size:12px;cursor:pointer}
+    html.is-pc #todoList .td-item{background:#f8fafc;border-color:#cbd5e1;color:#0f172a}
+    html.is-pc #todoList .td-item.today{background:#fffbeb;border-color:#d97706}
+    html.is-pc #todoList .td-prefix{color:#b45309}
+    html.is-pc #todoList .td-edit{border-color:#cbd5e1;color:#334155}
+  `;
+  document.head.appendChild(st);
+}
+ensureGenieTodoStyle();
 
 function updateTodoHeaderWeek(){
   let now = new Date();
@@ -309,6 +337,7 @@ function updateTodoHeaderWeek(){
 document.addEventListener("DOMContentLoaded", updateTodoHeaderWeek);
 
 function ensureGenieTodoListBar(){
+  ensureGenieTodoStyle();
   let box = document.getElementById("todoList");
   if(!box || !box.parentNode) return null;
   let bar = document.getElementById("gnTodoListBar");
@@ -379,6 +408,9 @@ function renderGenieTodoListBar(){
 }
 """
 # === [TODO_MODULE 5/6] END ===
+
+
+
 
 # === [TODO_MODULE 6/6] START ===
 # 功能：Genie 獨立 To-Do 模組（第6段：四層排序、拖曳調序、項目渲染、增改覆寫及JS合併）
