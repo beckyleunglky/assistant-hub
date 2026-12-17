@@ -448,25 +448,13 @@ def handle_daily_analysis(sh):
 
 
 # === [PART 4C/9] START ===
-# 【功能備註】To Txt 極速OCR與 Chat/Project 三層記憶聯網問答（委託 proj_module 執行）
-def handle_ocr_mode(text, imgs, ts_str):
-    if not imgs:
-        return "請先拍攝或選擇包含文字的圖片，我會立即為你準確提取文字。"
-
-    prompt = (
-        "你是一個高精度 OCR 文字提取引擎。請極速、100% 準確地提取圖片中的所有文字（保留原本的繁體中文/英文/數字、換行與段落結構）。"
-        "絕對不要加任何開場白、解釋、總結或 Markdown 框線，直接輸出純文字結果即可。"
-    )
-    if text and text.strip() and text.strip() != "提取文字":
-        prompt += f"\n補充要求：{text.strip()}"
-
-    parts = [prompt] + [_b64_to_part(img_b64) for img_b64 in imgs]
-    return call_gemini_smart(parts, use_search=False, json_mode=False).strip()
-
+# 【功能備註】Chat/Project 三層記憶聯網問答（委託 proj_module 執行）
 def handle_consultant_mode(sh, text, imgs, proj, ts_str):
     from proj_module import handle_project_chat
     return handle_project_chat(sh, text, imgs, proj, ts_str)
 # === [PART 4C/9] END ===
+
+
 
 
 
@@ -983,6 +971,7 @@ def handle_row_edit_or_delete(sh, clean_txt):
 
 
 
+
 # === [PART 5B1/9] START ===
 # 【功能備註】Record 路由分流、零AI快捷與指定日期營養查詢攔截、待確認預覽修改上下文（B1段）
 def _try_direct_date_nutrition(sh, clean_txt, hk_now):
@@ -1061,10 +1050,6 @@ def process_message(user_id, text, imgs, proj):
     clean_txt = (text or "").strip()
     proj = proj or {"id": "record", "name": "📝 Record", "mode": "record", "persona": ""}
     mode = proj.get("mode", "record")
-    pid = proj.get("id", "record")
-
-    if pid == "ocr" or mode == "ocr":
-        return handle_ocr_mode(clean_txt, imgs or [], ts_str)
 
     sh = get_sheet()
 
@@ -1126,7 +1111,6 @@ def process_message(user_id, text, imgs, proj):
             "4. 若修改 accounting 的「單價（unit_price）」或「數量（qty）」，自動重算 total = qty * unit_price；若改 total 則重算 unit_price = total / qty。\n"
         )
 # === [PART 5B1/9] END ===
-
 
 
 
@@ -1767,12 +1751,13 @@ function openProjectManager(){
 # === [PART 7B/9] END ===
 
 
+
 # === [PART 7C/9] START ===
-# 【功能備註】前端核心引擎（C段：專案關閉/刪除、全站移除Copy掣與Project五掣含Gemini直連佈局）
+# 【功能備註】前端核心引擎（C段：頂部固定4鍵含Proj、點擊Proj才展開專案膠囊列、專案五掣含Gemini直連佈局）
 HTML_JS_1C = r"""
 async function closeCurrentProject(){
   let p = getProj(curId);
-  if(!p || ["record", "advisor", "ocr", "todo"].includes(p.id)) return;
+  if(!p || ["record", "advisor", "todo"].includes(p.id)) return;
   if(!closedTabs.includes(p.id)){
     closedTabs.push(p.id);
     localStorage.setItem("butler_closed_tabs", JSON.stringify(closedTabs));
@@ -1783,7 +1768,7 @@ async function closeCurrentProject(){
 
 async function deleteCurrentProject(){
   let p = getProj(curId);
-  if(!p || ["record", "advisor", "ocr", "todo"].includes(p.id)) return;
+  if(!p || ["record", "advisor", "todo"].includes(p.id)) return;
   let ok = true;
   try { ok = confirm("⚠️ 確定要徹底刪除專案「" + p.name + "」及其所有雲端資料嗎？此操作無法還原！"); } catch(e) { ok = true; }
   if(!ok) return;
@@ -1850,8 +1835,9 @@ function renderTabs(){
   let projBox = document.getElementById("projTabs");
   fixedBox.innerHTML = "";
   projBox.innerHTML = "";
-  const shortLabels = {record: "📝 Record", advisor: "💬 Chat", ocr: "🖼️ To Txt"};
-  ["record", "advisor", "ocr"].forEach(fid => {
+
+  const shortLabels = {record: "📝 Record", advisor: "💬 Chat"};
+  ["record", "advisor"].forEach(fid => {
     let fp = getProj(fid);
     if(fp){
       let b = document.createElement("button");
@@ -1861,18 +1847,41 @@ function renderTabs(){
       fixedBox.appendChild(b);
     }
   });
+
   let tdTab = document.createElement("button");
   tdTab.className = "tab" + (curId === "todo" ? " active" : "");
   tdTab.innerText = "📌 To-Do";
   tdTab.onclick = () => { curId = "todo"; renderTabs(); renderChat(); };
   fixedBox.appendChild(tdTab);
 
+  let customProjs = Object.values(projects).filter(p => !["record", "advisor", "ocr", "todo"].includes(p.id) && !closedTabs.includes(p.id));
+  let isProjMode = !["record", "advisor", "todo"].includes(curId);
+
+  let projTab = document.createElement("button");
+  projTab.className = "tab" + (isProjMode ? " active" : "");
+  projTab.innerText = "📂 Proj";
+  projTab.onclick = () => {
+    if(customProjs.length){
+      curId = customProjs[0].id;
+      renderTabs(); renderChat();
+    } else {
+      openProjectManager();
+    }
+  };
+  fixedBox.appendChild(projTab);
+
+  if(!isProjMode){
+    projBox.style.display = "none";
+    return;
+  }
+
+  projBox.style.display = "flex";
   let add = document.createElement("button");
   add.className = "tab add";
   add.innerText = "➕ Project";
   add.onclick = openProjectManager;
   projBox.appendChild(add);
-  let customProjs = Object.values(projects).filter(p => !["record", "advisor", "ocr"].includes(p.id) && !closedTabs.includes(p.id));
+
   customProjs.forEach(p => {
     let b = document.createElement("button");
     b.className = "tab" + (p.id === curId ? " active" : "");
@@ -1921,7 +1930,6 @@ function renderChat(){
   c.innerHTML = ""; bar.innerHTML = ""; actBtns.innerHTML = "";
   let welcome = "";
   if(p.id === "record") welcome = "👋 Record 模式";
-  else if(p.id === "ocr") welcome = "🖼️ To Txt 極速模式";
   else if(p.id === "advisor") welcome = "💬 請講！";
   else welcome = "💬 專案「" + p.name + "」" + (p.core ? "\n🧠 Core：" + p.core : " 有咩幫到你");
 
@@ -1933,8 +1941,6 @@ function renderChat(){
     actBtns.appendChild(makeChip("🧰 Tools", toggleTagDrawer, ""));
     actBtns.appendChild(makeChip("✅ OK", () => quick("ok"), "ok"));
     actBtns.appendChild(makeChip("🗑️ Del", () => quick("取消"), ""));
-  } else if(p.id === "ocr"){
-    actBtns.appendChild(makeChip("🧹 清空", () => { p.msgs = []; renderChat(); }, ""));
   } else if(p.id !== "advisor"){
     actBtns.appendChild(makeChip("✨ Gemini", openBoundGemini, "ok"));
     actBtns.appendChild(makeChip("🧠 Core", openCoreModal, ""));
@@ -1945,6 +1951,7 @@ function renderChat(){
 }
 """
 # === [PART 7C/9] END ===
+
 
 
 
