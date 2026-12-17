@@ -1340,58 +1340,98 @@ button.send{flex-shrink:0;height:40px;background:#9a5b13;color:#fef3c7;border:1p
 
 
 
-
-
-
-
 # === [PART 6B/9] START ===
-# 【功能備註】彈窗樣式（+Project全屏Fit-to-Screen、To-Do卡片）與電腦白底黑字雙主題CSS（B段）
-HTML_CSS_MODAL_PC = """
-.modal-bg{position:fixed;inset:0;background:rgba(2,6,23,.75);z-index:50;display:none;align-items:center;justify-content:center;padding:12px}
-#projModal{padding:0}
-.modal{width:94vw;max-width:560px;max-height:86dvh;background:#1e293b;color:#f8fafc;border:1px solid #334155;border-radius:18px;display:flex;flex-direction:column;overflow:hidden}
-#projModal .modal{width:100vw;max-width:960px;height:100dvh;max-height:100dvh;border-radius:0;border:none;border-left:1px solid #334155;border-right:1px solid #334155}
-.modal-hd{padding:14px 16px;border-bottom:1px solid #334155;display:flex;justify-content:space-between;align-items:center;font-weight:700;font-size:16px;flex-shrink:0}
-.td-add-box{padding:10px 14px;border-bottom:1px solid #334155;display:flex;gap:8px;background:#0f172a;flex-shrink:0}
-.modal-bd{flex:1;padding:14px 16px calc(16px + env(safe-area-inset-bottom));overflow-y:auto;display:flex;flex-direction:column;gap:10px}
-.p-item{background:#0f172a;border:1px solid #334155;border-radius:12px;padding:13px 15px;display:flex;align-items:center;justify-content:space-between;gap:10px}
-.p-info{flex:1;min-width:0;cursor:pointer}
-.p-title{font-weight:600;font-size:15.5px;color:#f8fafc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.p-sub{font-size:13px;color:#94a3b8;margin-top:3px}
-.p-acts{display:flex;gap:8px;flex-shrink:0}
-.p-btn{background:#334155;color:#fff;border:none;border-radius:8px;padding:7px 11px;font-size:13px;cursor:pointer}
-.p-btn.del{background:#991b1b}
-.new-btn{background:#9a5b13;color:#fef3c7;border:1px solid #d97706;border-radius:12px;padding:14px;font-weight:700;font-size:15.5px;cursor:pointer;text-align:center;flex-shrink:0}
-.td-item{background:#0f172a;border:1px solid #334155;border-radius:12px;padding:11px 12px;display:flex;align-items:center;gap:10px;cursor:pointer;font-variant-numeric:tabular-nums}
-.td-item.today{background:#2a1808;border-color:#d97706}
-.td-chk{font-size:19px;line-height:1;flex-shrink:0}
-.td-prefix{width:96px;flex-shrink:0;font-size:15px;font-weight:600;color:#fbbf24;white-space:nowrap}
-.td-item.today .td-prefix{color:#fde68a}
-.td-title{flex:1;min-width:0;font-size:15px;font-weight:600;color:#f8fafc;word-break:break-word}
-.td-edit{background:transparent;border:1px solid #475569;color:#cbd5e1;border-radius:8px;padding:4px 8px;font-size:13px;cursor:pointer;flex-shrink:0}
-.td-item.done{opacity:.45;text-decoration:line-through}
-html.is-pc,html.is-pc body{background:#f1f5f9 !important;color:#0f172a !important}
-html.is-pc .app-shell{background:#ffffff !important;border-left:1px solid #e2e8f0;border-right:1px solid #e2e8f0}
-html.is-pc .tabs-wrap,html.is-pc .bar,html.is-pc .act-bar,html.is-pc .inp{background:#f8fafc !important;border-color:#e2e8f0 !important}
-html.is-pc #chat{background:#ffffff !important}
-html.is-pc .tab,html.is-pc .ico-btn,html.is-pc input[type=text]{background:#ffffff !important;color:#0f172a !important;border-color:#cbd5e1 !important}
-html.is-pc .tab.active{background:#9a5b13 !important;color:#fef3c7 !important;border-color:#d97706 !important}
-html.is-pc .tab.add,html.is-pc .chip{background:#e2e8f0 !important;color:#0f172a !important}
-html.is-pc .chip.ok{background:#9a5b13 !important;color:#fef3c7 !important}
-html.is-pc .chip.danger{background:#dc2626 !important;color:#ffffff !important}
-html.is-pc .u{background:#fef3c7 !important;color:#78350f !important;border-color:#f59e0b !important}
-html.is-pc .b{background:#f1f5f9 !important;color:#0f172a !important;border-color:#e2e8f0 !important}
-html.is-pc .modal{background:#ffffff !important;color:#0f172a !important;border-color:#cbd5e1 !important}
-html.is-pc .modal-hd,html.is-pc .td-add-box{background:#f8fafc !important;border-color:#e2e8f0 !important}
-html.is-pc .p-item,html.is-pc .td-item{background:#f8fafc !important;border-color:#cbd5e1 !important}
-html.is-pc .p-title,html.is-pc .td-title{color:#0f172a !important}
-html.is-pc .td-item.today{background:#fffbeb !important;border-color:#d97706 !important}
-html.is-pc .td-prefix{color:#b45309 !important}
-html.is-pc .td-item.today .td-prefix{color:#9a5b13 !important}
-html.is-pc .td-edit{border-color:#cbd5e1 !important;color:#334155 !important}
-</style></head>
-"""
+# 【功能備註】手機主畫面高清 App Icon 生成器（琥珀金漸層＋立體筆記簿與神燈星芒，內建零依賴 PNG 後備）
+import struct
+import zlib
+
+def _fallback_amber_png(size=180):
+    raw_rows = bytearray()
+    cx, cy = size / 2.0, size / 2.0
+    max_r = size * 0.48
+    for y in range(size):
+        raw_rows.append(0)
+        for x in range(size):
+            dx, dy = abs(x - cx), abs(y - cy)
+            # 圓角方形遮罩
+            corner_r = size * 0.22
+            in_box = True
+            if dx > max_r - corner_r and dy > max_r - corner_r:
+                if (dx - (max_r - corner_r))**2 + (dy - (max_r - corner_r))**2 > corner_r**2:
+                    in_box = False
+            if not in_box:
+                raw_rows.extend((250, 248, 245, 255))
+                continue
+            t = (x + y) / (2.0 * size)
+            r = int(245 * (1 - t) + 180 * t)
+            g = int(158 * (1 - t) + 83 * t)
+            b = int(11 * (1 - t) + 9 * t)
+            # 中央白色圓角卡片輪廓
+            if dx < size * 0.24 and dy < size * 0.28:
+                r, g, b = 255, 252, 245
+            raw_rows.extend((r, g, b, 255))
+    def _chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(bytes(raw_rows), 6)) + _chunk(b"IEND", b"")
+
+def make_app_icon_png(size=180):
+    try:
+        from PIL import Image, ImageDraw
+        img = Image.new("RGBA", (size, size), (250, 248, 245, 255))
+        draw = ImageDraw.Draw(img)
+        pad = int(size * 0.04)
+        rad = int(size * 0.22)
+        # 琥珀暖金漸層底色
+        for y in range(pad, size - pad):
+            t = (y - pad) / max(1, (size - 2 * pad))
+            r = int(245 * (1 - t) + 180 * t)
+            g = int(158 * (1 - t) + 83 * t)
+            b = int(11 * (1 - t) + 9 * t)
+            draw.line([(pad, y), (size - pad, y)], fill=(r, g, b, 255))
+        # 圓角遮罩裁切
+        mask = Image.new("L", (size, size), 0)
+        ImageDraw.Draw(mask).rounded_rectangle([pad, pad, size - pad, size - pad], radius=rad, fill=255)
+        bg = Image.new("RGBA", (size, size), (250, 248, 245, 255))
+        img = Image.composite(img, bg, mask)
+        draw = ImageDraw.Draw(img)
+
+        # 中央象牙白記事本卡片
+        cx, cy = size * 0.48, size * 0.52
+        cw, ch = size * 0.44, size * 0.52
+        x0, y0 = int(cx - cw / 2), int(cy - ch / 2)
+        x1, y1 = int(cx + cw / 2), int(cy + ch / 2)
+        draw.rounded_rectangle([x0, y0, x1, y1], radius=int(size * 0.07), fill=(255, 253, 248, 255))
+
+        # 卡片內三條暖棕橫線
+        lx0, lx1 = int(x0 + cw * 0.18), int(x1 - cw * 0.18)
+        lw = max(2, int(size * 0.028))
+        for i, frac in enumerate([0.32, 0.52, 0.72]):
+            ly = int(y0 + ch * frac)
+            end_x = int(lx0 + (lx1 - lx0) * (0.65 if i == 2 else 1.0))
+            draw.rounded_rectangle([lx0, ly - lw // 2, end_x, ly + lw // 2], radius=lw // 2, fill=(180, 110, 40, 255))
+
+        # 右上角金色星芒（Genie 魔法光點）
+        sx, sy = int(size * 0.72), int(size * 0.27)
+        sr = int(size * 0.13)
+        sr_in = int(sr * 0.32)
+        star_pts = [
+            (sx, sy - sr), (sx + sr_in, sy - sr_in),
+            (sx + sr, sy), (sx + sr_in, sy + sr_in),
+            (sx, sy + sr), (sx - sr_in, sy + sr_in),
+            (sx - sr, sy), (sx - sr_in, sy - sr_in),
+        ]
+        draw.polygon(star_pts, fill=(255, 250, 220, 255))
+
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue()
+    except Exception as e:
+        print(f"[ICON PIL FALLBACK] {e}")
+        return _fallback_amber_png(size)
 # === [PART 6B/9] END ===
+
+
 
 
 
@@ -2071,55 +2111,56 @@ def check_pin(req_pin):
 
 
 
-
 # === [PART 8B/9] START ===
-# 【功能備註】PWA純白啟動Manifest、首頁與掛載獨立To-Do、Tag及Proj模組藍圖（B段）
-from todo_module import todo_bp
-from tag_module import tag_bp
-from proj_module import proj_bp, load_cloud_projects
-app.register_blueprint(todo_bp)
-app.register_blueprint(tag_bp)
-app.register_blueprint(proj_bp)
-
-@app.route("/icon.png")
-def genie_icon():
-    from flask import Response
-    return Response(build_genie_png(), mimetype="image/png")
-
-@app.route("/blank.png")
-def genie_blank():
-    from flask import Response
-    return Response(build_blank_png(), mimetype="image/png")
-
+# 【功能備註】手機主畫面 PWA Manifest、全尺寸 Apple Touch Icon 與快捷查詢 API
 @app.route("/manifest.json")
-def genie_manifest():
+def manifest_json():
+    pin_q = request.args.get("pin", "").strip()
+    start_u = f"/?pin={pin_q}" if pin_q else "/"
     return jsonify({
-        "name": "Genie",
+        "name": "Genie 個人助理",
         "short_name": "Genie",
-        "start_url": "/app",
+        "start_url": start_u,
         "display": "standalone",
-        "background_color": "#ffffff",
-        "theme_color": "#ffffff",
+        "background_color": "#faf8f5",
+        "theme_color": "#d97706",
         "icons": [
-            {"src": "/blank.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
-            {"src": "/blank.png", "sizes": "512x512", "type": "image/png", "purpose": "any"}
+            {"src": "/icon-192.png?v=3", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+            {"src": "/icon-512.png?v=3", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}
         ]
     })
 
-@app.route("/")
-@app.route("/app")
-def index():
-    return HTML_APP
+@app.route("/apple-touch-icon.png")
+@app.route("/apple-touch-icon-precomposed.png")
+def apple_touch_icon():
+    return Response(make_app_icon_png(180), mimetype="image/png", headers={"Cache-Control": "public, max-age=86400"})
+
+@app.route("/icon-192.png")
+def icon_192():
+    return Response(make_app_icon_png(192), mimetype="image/png", headers={"Cache-Control": "public, max-age=86400"})
+
+@app.route("/icon-512.png")
+def icon_512():
+    return Response(make_app_icon_png(512), mimetype="image/png", headers={"Cache-Control": "public, max-age=86400"})
+
+@app.route("/favicon.ico")
+def favicon_ico():
+    return Response(make_app_icon_png(64), mimetype="image/png", headers={"Cache-Control": "public, max-age=86400"})
 
 @app.route("/api/dash")
 def api_dash():
     if not check_pin(request.args.get("pin")):
         return jsonify({"error": "Unauthorized"}), 401
     try:
-        return jsonify({"projects": load_cloud_projects()})
+        projs = load_cloud_projects()
+        return jsonify({"projects": projs})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 # === [PART 8B/9] END ===
+
+
+
+
 
 
 
