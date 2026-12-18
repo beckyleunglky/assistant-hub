@@ -1,366 +1,477 @@
 # === [PROJ_MODULE 1/5] START ===
-# 【功能備註】Genie 獨立專案與雙層記憶模組（第1段：chat_logs讀寫、Core、Gemini專屬網址與黃色星標持久化）
-import re
-from datetime import datetime
-import pytz
-from flask import Blueprint, request, jsonify
+# 功能：Project 專案看板模組 - 系統依賴、背景自動建表與列表查詢 API
+import os
+import threading
+from flask import request, jsonify
 
-proj_bp = Blueprint("proj_bp", __name__)
+def init_proj_module(app, check_pin_func, call_gas_func):
+    GAS_WEBAPP_URL = os.environ.get("GENIE_GAS_URL", "").strip()
 
-def _unpack_core_and_url(raw_col):
-    s = str(raw_col or "")
-    if "||URL||" in s:
-        c, u = s.split("||URL||", 1)
-        return c.strip(), u.strip()
-    return s.strip(), ""
+    def ensure_proj_sheet():
+        try:
+            call_gas_func({"action": "init_proj_sheet"}, method="POST")
+        except Exception as e:
+            print("Proj sheet init error:", e)
 
-def _pack_core_and_url(core_txt, url_txt):
-    c = str(core_txt or "").strip()
-    u = str(url_txt or "").strip()
-    return f"{c}||URL||{u}" if u else c
+    threading.Thread(target=ensure_proj_sheet, daemon=True).start()
 
-def load_cloud_projects(sh=None):
-    from main import get_sheet, get_chat_ws, col_val
-    projs = {
-        "record": {"id": "record", "name": "📝 Record", "mode": "record", "core": "", "url": "", "msgs": []},
-        "advisor": {"id": "advisor", "name": "💬 Chat", "mode": "consultant", "core": "", "url": "", "msgs": []}
-    }
-    sh = sh or get_sheet()
-    ws = get_chat_ws(sh)
-    rows = ws.get_all_values()
-    starred_set = set()
-    cleared_idx = {}
+    @app.route("/api/proj/list", methods=["POST"])
+    def proj_list():
+        data = request.json or {}
+        if not check_pin_func(data.get("pin", "")):
+            return jsonify({"status": "unauthorized"}), 401
+        sheet_name = data.get("sheet_name", "Projects")
+        res = call_gas_func({"action": "get_proj_list", "sheet_name": sheet_name}, method="GET")
+        return jsonify(res)
 
-    for idx, r in enumerate(rows[1:], start=2):
-        pid = col_val(r, 0)
-        role = col_val(r, 3)
-        txt = col_val(r, 4)
-        if not pid or pid in ("record", "ocr"):
-            continue
-        if role == "sys" and txt == "cleared":
-            cleared_idx[pid] = idx
-        elif role == "sys" and txt.startswith("star:"):
-            parts = txt.split(":", 2)
-            if len(parts) == 3:
-                key = (pid, parts[2])
-                if parts[1] == "1":
-                    starred_set.add(key)
-                else:
-                    starred_set.discard(key)
-
-    for idx, r in enumerate(rows[1:], start=2):
-        pid = col_val(r, 0)
-        pname = col_val(r, 1) or pid
-        c_txt, u_txt = _unpack_core_and_url(col_val(r, 2))
-        role = col_val(r, 3)
-        msg_txt = col_val(r, 4)
-        if not pid or pid in ("record", "ocr") or pname in ("Image to Txt", "To Txt"):
-            continue
-        if pid not in projs:
-            projs[pid] = {"id": pid, "name": pname, "mode": "custom", "core": c_txt, "url": u_txt, "msgs": []}
-        else:
-            if pname and pid != "advisor":
-                projs[pid]["name"] = pname
-            if c_txt or u_txt or (role == "sys" and msg_txt == "core_updated"):
-                projs[pid]["core"] = c_txt
-                projs[pid]["url"] = u_txt
-        if role in ("u", "b") and msg_txt and msg_txt not in ("created", "已建立專案"):
-            is_star = (pid, msg_txt) in starred_set
-            if idx <= cleared_idx.get(pid, 0) and not is_star:
-                continue
-            projs[pid]["msgs"].append({"role": role, "text": msg_txt, "star": is_star})
-
-    for pid in projs:
-        normals = [m for m in projs[pid]["msgs"] if not m.get("star")][-24:]
-        merged = [m for m in projs[pid]["msgs"] if m.get("star") or m in normals]
-        projs[pid]["msgs"] = merged[-35:]
-    return projs
+    @app.route("/api/proj/add", methods=["POST"])
+    def proj_add():
+        data = request.json or {}
+        if not check_pin_func(data.get("pin", "")):
+            return jsonify({"status": "unauthorized"}), 401
+        res = call_gas_func({
+            "action": "add_proj",
+            "sheet_name": data.get("sheet_name", "Projects"),
+            "name": data.get("name", ""),
+            "target": data.get("target", ""),
+            "progress": data.get("progress", ""),
+            "remark": data.get("remark", ""),
+            "status": data.get("status", "進行中")
+        }, method="POST")
+        return jsonify(res)
 # === [PROJ_MODULE 1/5] END ===
 
-
-
-
-
 # === [PROJ_MODULE 2/5] START ===
-# 【功能備註】Genie 獨立專案與雙層記憶模組（第2段：Core與Gemini專屬網址更新、星標切換與Clear）
-def _hk_ts():
-    return datetime.now(pytz.timezone("Asia/Hong_Kong")).strftime("%Y-%m-%d %H:%M")
+# 功能：Project 專案看板模組 - 項目更新、刪除與多專案分頁管理 API
+    @app.route("/api/proj/update", methods=["POST"])
+    def proj_update():
+        data = request.json or {}
+        if not check_pin_func(data.get("pin", "")):
+            return jsonify({"status": "unauthorized"}), 401
+        res = call_gas_func({
+            "action": "update_proj",
+            "sheet_name": data.get("sheet_name", "Projects"),
+            "row": data.get("row"),
+            "name": data.get("name", ""),
+            "target": data.get("target", ""),
+            "progress": data.get("progress", ""),
+            "remark": data.get("remark", ""),
+            "status": data.get("status", "進行中")
+        }, method="POST")
+        return jsonify(res)
 
-def update_project_core(pid, pname, core_txt, url_txt=""):
-    from main import save_chat_turn
-    if not pid or pid in ("record", "advisor", "ocr"):
-        return
-    packed = _pack_core_and_url(core_txt, url_txt)
-    save_chat_turn(pid, pname, packed, "sys", "core_updated", _hk_ts())
+    @app.route("/api/proj/delete", methods=["POST"])
+    def proj_delete():
+        data = request.json or {}
+        if not check_pin_func(data.get("pin", "")):
+            return jsonify({"status": "unauthorized"}), 401
+        res = call_gas_func({
+            "action": "delete_proj",
+            "sheet_name": data.get("sheet_name", "Projects"),
+            "row": data.get("row")
+        }, method="POST")
+        return jsonify(res)
 
-def toggle_msg_star(pid, pname, core_txt, msg_txt, is_star, url_txt=""):
-    from main import save_chat_turn
-    if not pid or not msg_txt or pid in ("record", "ocr"):
-        return
-    flag = "1" if is_star else "0"
-    packed = _pack_core_and_url(core_txt, url_txt)
-    save_chat_turn(pid, pname, packed, "sys", f"star:{flag}:{msg_txt}", _hk_ts())
+    @app.route("/api/proj/sheets", methods=["POST"])
+    def proj_sheets():
+        data = request.json or {}
+        if not check_pin_func(data.get("pin", "")):
+            return jsonify({"status": "unauthorized"}), 401
+        return jsonify(call_gas_func({"action": "get_proj_sheets"}, method="GET"))
 
-def clear_unstarred_project(pid, pname, core_txt, url_txt=""):
-    from main import save_chat_turn
-    if not pid or pid in ("record", "ocr"):
-        return
-    packed = _pack_core_and_url(core_txt, url_txt)
-    save_chat_turn(pid, pname, packed, "sys", "cleared", _hk_ts())
+    @app.route("/api/proj/create_sheet", methods=["POST"])
+    def proj_create_sheet():
+        data = request.json or {}
+        if not check_pin_func(data.get("pin", "")):
+            return jsonify({"status": "unauthorized"}), 401
+        return jsonify(call_gas_func({"action": "create_proj_sheet", "title": data.get("title", "")}, method="POST"))
 
-def rename_cloud_project(pid, new_name):
-    from main import get_sheet, get_chat_ws, col_val
-    if not pid or not new_name or pid in ("record", "advisor", "ocr"):
-        return
-    sh = get_sheet()
-    ws = get_chat_ws(sh)
-    rows = ws.get_all_values()
-    for idx, r in enumerate(rows[1:], start=2):
-        if col_val(r, 0) == pid:
-            ws.update_cell(idx, 2, new_name)
+    @app.route("/api/proj/rename_sheet", methods=["POST"])
+    def proj_rename_sheet():
+        data = request.json or {}
+        if not check_pin_func(data.get("pin", "")):
+            return jsonify({"status": "unauthorized"}), 401
+        return jsonify(call_gas_func({"action": "rename_proj_sheet", "old_title": data.get("old_title", ""), "new_title": data.get("new_title", "")}, method="POST"))
 
-def delete_cloud_project(pid):
-    from main import get_sheet, get_chat_ws, col_val
-    if not pid or pid in ("record", "advisor", "ocr"):
-        return
-    sh = get_sheet()
-    ws = get_chat_ws(sh)
-    rows = ws.get_all_values()
-    to_del = [idx for idx, r in enumerate(rows[1:], start=2) if col_val(r, 0) == pid]
-    for idx in reversed(to_del):
-        ws.delete_rows(idx)
+    @app.route("/api/proj/delete_sheet", methods=["POST"])
+    def proj_delete_sheet():
+        data = request.json or {}
+        if not check_pin_func(data.get("pin", "")):
+            return jsonify({"status": "unauthorized"}), 401
+        return jsonify(call_gas_func({"action": "delete_proj_sheet", "title": data.get("title", "")}, method="POST"))
 # === [PROJ_MODULE 2/5] END ===
 
 
-
-
 # === [PROJ_MODULE 3/5] START ===
-# 【功能備註】Genie 獨立專案與雙層記憶模組（第3段：三層精簡記憶Prompt組合與聯網思考引擎）
-def handle_project_chat(sh, text, imgs, proj, ts_str):
-    from main import save_chat_turn, build_sheets_context, _b64_to_part, call_gemini_smart
-    pid = proj.get("id", "advisor")
-    pname = proj.get("name", "💬 Chat")
-    sh.preload(["chat_logs", "intake", "accounting"] if pid == "advisor" else ["chat_logs"])
-    all_projs = load_cloud_projects(sh)
-    p_cloud = all_projs.get(pid, {})
-    core_txt = (proj.get("core") or p_cloud.get("core") or "").strip()
-    all_msgs = p_cloud.get("msgs", [])
+# 功能：Project 專案看板前端樣式 (PROJ_CSS) 與彈窗結構 (PROJ_HTML)
+PROJ_CSS = """
+.proj-modal-card { width: 95%; max-width: 720px; height: 86vh; max-height: 820px; display: flex; flex-direction: column; overflow: hidden; padding: 0 !important; background: #FFFBF0; border: 1px solid #FDE68A; }
+.proj-header { padding: 14px 18px 10px 18px; background: #FFF8E7; border-bottom: 1px solid #FDE68A; display: flex; justify-content: space-between; align-items: center; }
+.proj-title { font-size: 16px; font-weight: 800; color: #78350F; display: flex; align-items: center; gap: 6px; }
+.proj-tabs-bar { display: flex; align-items: center; gap: 6px; padding: 8px 16px; background: #FEF3C7; border-bottom: 1px solid #FDE68A; overflow-x: auto; white-space: nowrap; }
+.proj-tabs-bar::-webkit-scrollbar { height: 3px; }
+.proj-tab-btn { padding: 5px 12px; border-radius: 16px; border: 1px solid #FCD34D; background: #FFFFFF; color: #92400E; font-size: 12px; font-weight: 700; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; transition: all 0.15s; }
+.proj-tab-btn.active { background: #F59E0B; color: #FFFFFF; border-color: #D97706; box-shadow: 0 2px 6px rgba(245, 158, 11, 0.25); }
+.proj-tab-add { padding: 5px 10px; border-radius: 16px; border: 1px dashed #D97706; background: rgba(255,255,255,0.6); color: #B45309; font-size: 12px; font-weight: 700; cursor: pointer; }
+.proj-tab-add:hover { background: #FFFFFF; }
+.proj-toolbar { padding: 10px 16px; background: #FFFFFF; border-bottom: 1px solid #F3F4F6; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; justify-content: space-between; }
+.proj-body { flex: 1; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
+.proj-card { background: #FFFFFF; border: 1px solid #FDE68A; border-left: 4px solid #F59E0B; border-radius: 12px; padding: 12px 14px; box-shadow: 0 2px 6px rgba(120, 53, 15, 0.04); transition: transform 0.1s; }
+.proj-card.done { border-left-color: #10B981; opacity: 0.78; background: #F9FAFB; }
+.proj-card-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 6px; }
+.proj-name { font-size: 15px; font-weight: 800; color: #1F2937; word-break: break-word; }
+.proj-badge { font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 10px; white-space: nowrap; }
+.proj-badge.doing { background: #FEF3C7; color: #B45309; }
+.proj-badge.done { background: #D1FAE5; color: #065F46; }
+.proj-grid { display: grid; grid-template-columns: 1fr; gap: 5px; font-size: 13px; color: #4B5563; background: #FFFDF7; padding: 8px 10px; border-radius: 8px; border: 1px solid #FEF3C7; }
+.proj-field-label { font-weight: 700; color: #92400E; font-size: 11.5px; margin-right: 4px; }
+.proj-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 8px; }
+.proj-mini-btn { padding: 4px 10px; border-radius: 8px; border: 1px solid #E5E7EB; background: #F9FAFB; font-size: 12px; font-weight: 600; color: #374151; cursor: pointer; }
+.proj-mini-btn:hover { background: #F3F4F6; }
+.proj-form-box { background: #FFF8E7; border-bottom: 1px solid #FDE68A; padding: 12px 16px; display: none; flex-direction: column; gap: 8px; }
+.proj-form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+@media (max-width: 540px) { .proj-form-row { grid-template-columns: 1fr; } }
+.proj-input { width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid #FCD34D; font-size: 13px; background: #FFFFFF; box-sizing: border-box; font-family: inherit; }
+"""
 
-    star_msgs = [m["text"] for m in all_msgs if m.get("star")]
-    recent_msgs = all_msgs[-8:]
-    recent_set = {m["text"] for m in recent_msgs}
-    extra_stars = [s for s in star_msgs if s not in recent_set][-10:]
+PROJ_HTML = """
+<div id="projModal" class="modal-overlay" onclick="if(event.target===this) closeModal('projModal')">
+    <div class="modal-card proj-modal-card">
+        <div class="proj-header">
+            <div class="proj-title">📊 Project 專案進度看板</div>
+            <div style="display:flex; gap:6px; align-items:center;">
+                <button class="proj-mini-btn" onclick="openProjForm()" style="background:#F59E0B; color:white; border:none;">+ 新增項目</button>
+                <button class="proj-mini-btn" onclick="exportProjReport()" title="匯出文字進度報告">📤 匯出</button>
+                <button class="proj-mini-btn" onclick="loadProjList(true)" title="重新整理">🔄</button>
+                <button class="proj-mini-btn" onclick="closeModal('projModal')" style="background:#FEE2E2; color:#991B1B; border:none;">✕</button>
+            </div>
+        </div>
 
-    save_chat_turn(pid, pname, core_txt, "u", text or "📷 [圖片]", ts_str)
-    ctx = build_sheets_context(sh) if pid == "advisor" else ""
+        <div class="proj-tabs-bar" id="projTabsBar">
+            <button class="proj-tab-btn active" onclick="switchProjSheet('Projects')">📁 Projects</button>
+            <button class="proj-tab-add" onclick="createNewProjSheet()">+ 新建專案表</button>
+        </div>
 
-    sys_msg = (
-        f"專案名稱：{pname}。\n"
-        "請用自然、精準、簡潔的繁體中文直接回答問題。\n"
-        "【排版與語氣嚴格要求】：\n"
-        "1. 嚴禁使用「作為你的專屬 AI 顧問」、「你好！很高興為你解答」等客套開場白，開門見山直接答重點。\n"
-        "2. 嚴禁使用 ### 標題符號或大量 *** 星號框線，版面保持乾淨清爽（可用簡潔數字編號或 • 分點）。\n"
-        "3. 遇到產品型號、規格、最新資訊或專業知識時，善用 Google 搜尋核實真確資料。"
-    )
-    if core_txt:
-        sys_msg += f"\n\n【第一層：專案 CORE 核心設定與背景（最高優先級，必須嚴格遵守）】\n{core_txt}"
-    if extra_stars:
-        sys_msg += "\n\n【第二層：已加星標重點筆記】\n" + "\n".join(f"⭐ {s}" for s in extra_stars)
-    if ctx:
-        sys_msg += f"\n\n【用戶最新 Google Sheets 數據（僅供唯讀參考）】\n{ctx}"
-    if recent_msgs:
-        hist_txt = "\n".join([f"{'User' if m['role']=='u' else 'Assistant'}: {m['text']}" for m in recent_msgs])
-        sys_msg += f"\n\n【第三層：近期對話上下文】\n{hist_txt}"
+        <div id="projFormBox" class="proj-form-box">
+            <div style="font-size:13px; font-weight:800; color:#78350F; display:flex; justify-content:space-between;">
+                <span id="projFormTitle">➕ 新增專案進度項目</span>
+                <span style="font-size:11px; color:#B45309;" id="projFormSheetHint">工作表: Projects</span>
+            </div>
+            <input type="hidden" id="projEditRow" value="">
+            <div class="proj-form-row">
+                <input type="text" id="projNameInput" class="proj-input" placeholder="項目名稱 / 階段 (例: 網站前端改版)">
+                <select id="projStatusInput" class="proj-input">
+                    <option value="進行中">🟡 進行中</option>
+                    <option value="待開始">⚪ 待開始</option>
+                    <option value="已完成">🟢 已完成</option>
+                </select>
+            </div>
+            <input type="text" id="projTargetInput" class="proj-input" placeholder="🎯 Target 目標 (例: 5月底前完成上線)">
+            <input type="text" id="projProgressInput" class="proj-input" placeholder="📈 Progress 目前進度 (例: 已完成首頁設計 60%)">
+            <input type="text" id="projRemarkInput" class="proj-input" placeholder="📝 Remark 備註 / 卡點">
+            <div style="display:flex; justify-content:flex-end; gap:8px;">
+                <button class="proj-mini-btn" onclick="closeProjForm()">取消</button>
+                <button id="projSaveBtn" class="proj-mini-btn" onclick="saveProjItem()" style="background:#F59E0B; color:white; border:none;">💾 儲存項目</button>
+            </div>
+        </div>
 
-    parts = [f"{sys_msg}\n\n用戶最新訊息：{text}"] + [_b64_to_part(img_b64) for img_b64 in imgs]
-    rep = call_gemini_smart(parts, use_search=True, json_mode=False).strip()
-    rep = re.sub(r"^#{1,6}\s*", "", rep, flags=re.M).replace("***", "")
-    save_chat_turn(pid, pname, core_txt, "b", rep, ts_str)
-    return rep
+        <div class="proj-toolbar">
+            <div style="display:flex; align-items:center; gap:6px;">
+                <span id="projCurrentSheetTitle" style="font-size:13px; font-weight:800; color:#78350F;">當前專案：Projects</span>
+                <button id="projRenameSheetBtn" class="proj-mini-btn" onclick="renameCurrentProjSheet()" style="display:none; padding:2px 7px; font-size:11px;">✏️ 改名</button>
+                <button id="projDelSheetBtn" class="proj-mini-btn" onclick="deleteCurrentProjSheet()" style="display:none; padding:2px 7px; font-size:11px; color:#DC2626;">🗑️ 刪表</button>
+            </div>
+            <select id="projFilterStatus" class="proj-mini-btn" onchange="renderProjItems()">
+                <option value="ALL">全部狀態</option>
+                <option value="ACTIVE">未完成 (進行中/待開始)</option>
+                <option value="已完成">已完成</option>
+            </select>
+        </div>
+
+        <div id="projBody" class="proj-body">
+            <div style="text-align:center; color:#9CA3AF; padding:30px;">載入專案資料中...</div>
+        </div>
+    </div>
+</div>
+"""
 # === [PROJ_MODULE 3/5] END ===
 
-
-
 # === [PROJ_MODULE 4/5] START ===
-# 【功能備註】Genie 獨立專案與雙層記憶模組（第4段：/api/*_proj 專案管理、Gemini連結與星標API路由）
-@proj_bp.route("/api/new_proj", methods=["POST"])
-def api_new_proj():
-    from main import check_pin, save_chat_turn
-    data = request.get_json(silent=True) or {}
-    if not check_pin(data.get("pin")):
-        return jsonify({"error": "Unauthorized"}), 401
-    proj = data.get("proj") or {}
-    try:
-        packed = _pack_core_and_url(proj.get("core", ""), proj.get("url", ""))
-        save_chat_turn(proj.get("id", ""), proj.get("name", ""), packed, "sys", "created", _hk_ts())
-        return jsonify({"ok": True})
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 500
+# 功能：Project 專案看板前端邏輯 (前半：分頁切換、建表、改名、刪表與讀取列表)
+PROJ_JS = """
+let currentProjSheet = 'Projects';
+let projSheetsList = ['Projects'];
+let projItemsCache = [];
 
-@proj_bp.route("/api/proj_core", methods=["POST"])
-def api_proj_core():
-    from main import check_pin
-    data = request.get_json(silent=True) or {}
-    if not check_pin(data.get("pin")):
-        return jsonify({"error": "Unauthorized"}), 401
-    try:
-        update_project_core(data.get("id", ""), data.get("name", ""), data.get("core", ""), data.get("url", ""))
-        return jsonify({"ok": True})
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 500
+function openProjModal() {
+    document.getElementById('projModal').style.display = 'flex';
+    closeProjForm();
+    loadProjSheets().then(() => loadProjList(false));
+}
 
-@proj_bp.route("/api/proj_star", methods=["POST"])
-def api_proj_star():
-    from main import check_pin
-    data = request.get_json(silent=True) or {}
-    if not check_pin(data.get("pin")):
-        return jsonify({"error": "Unauthorized"}), 401
-    try:
-        toggle_msg_star(data.get("id", ""), data.get("name", ""), data.get("core", ""), data.get("text", ""), bool(data.get("star")), data.get("url", ""))
-        return jsonify({"ok": True})
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 500
+async function loadProjSheets() {
+    try {
+        const res = await fetch('/genie/api/proj/sheets', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pin: currentPin })
+        });
+        const data = await res.json();
+        if (data.status === 'success' && Array.isArray(data.sheets) && data.sheets.length > 0) {
+            projSheetsList = data.sheets;
+            if (!projSheetsList.includes(currentProjSheet)) {
+                currentProjSheet = projSheetsList[0];
+            }
+        }
+    } catch (e) { console.error('Load proj sheets error:', e); }
+    renderProjTabs();
+}
 
-@proj_bp.route("/api/proj_clear", methods=["POST"])
-def api_proj_clear():
-    from main import check_pin
-    data = request.get_json(silent=True) or {}
-    if not check_pin(data.get("pin")):
-        return jsonify({"error": "Unauthorized"}), 401
-    try:
-        clear_unstarred_project(data.get("id", ""), data.get("name", ""), data.get("core", ""), data.get("url", ""))
-        return jsonify({"ok": True})
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 500
+function renderProjTabs() {
+    const bar = document.getElementById('projTabsBar');
+    let html = '';
+    projSheetsList.forEach(name => {
+        const activeClass = (name === currentProjSheet) ? 'active' : '';
+        const safeName = name.replace(/'/g, "\\\\'");
+        html += `<button class="proj-tab-btn ${activeClass}" onclick="switchProjSheet('${safeName}')">📁 ${escapeHtml(name)}</button>`;
+    });
+    html += `<button class="proj-tab-add" onclick="createNewProjSheet()">+ 新建專案表</button>`;
+    bar.innerHTML = html;
 
-@proj_bp.route("/api/rename_proj", methods=["POST"])
-def api_rename_proj():
-    from main import check_pin
-    data = request.get_json(silent=True) or {}
-    if not check_pin(data.get("pin")):
-        return jsonify({"error": "Unauthorized"}), 401
-    try:
-        rename_cloud_project(data.get("id", ""), data.get("name", ""))
-        return jsonify({"ok": True})
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 500
+    document.getElementById('projCurrentSheetTitle').innerText = '當前專案：' + currentProjSheet;
+    document.getElementById('projFormSheetHint').innerText = '工作表: ' + currentProjSheet;
+    const isDefault = (currentProjSheet === 'Projects');
+    document.getElementById('projRenameSheetBtn').style.display = isDefault ? 'none' : 'inline-block';
+    document.getElementById('projDelSheetBtn').style.display = isDefault ? 'none' : 'inline-block';
+}
 
-@proj_bp.route("/api/delete_proj", methods=["POST"])
-def api_delete_proj():
-    from main import check_pin
-    data = request.get_json(silent=True) or {}
-    if not check_pin(data.get("pin")):
-        return jsonify({"error": "Unauthorized"}), 401
-    try:
-        delete_cloud_project(data.get("id", ""))
-        return jsonify({"ok": True})
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 500
+function switchProjSheet(sheetName) {
+    currentProjSheet = sheetName;
+    closeProjForm();
+    renderProjTabs();
+    loadProjList(false);
+}
+
+async function createNewProjSheet() {
+    const title = prompt('請輸入新專案工作表名稱（例如：AI轉型計畫、裝修工程）：');
+    if (!title || !title.trim()) return;
+    const cleanTitle = title.trim();
+    try {
+        const res = await fetch('/genie/api/proj/create_sheet', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pin: currentPin, title: cleanTitle })
+        });
+        const data = await res.json();
+        if (data.status === 'success') {
+            currentProjSheet = data.title || cleanTitle;
+            await loadProjSheets();
+            await loadProjList(true);
+        } else {
+            alert('建立失敗：' + (data.message || '未知錯誤'));
+        }
+    } catch (e) { alert('連線錯誤'); }
+}
+
+async function renameCurrentProjSheet() {
+    if (currentProjSheet === 'Projects') return;
+    const newTitle = prompt('請輸入新的專案名稱：', currentProjSheet);
+    if (!newTitle || !newTitle.trim() || newTitle.trim() === currentProjSheet) return;
+    try {
+        const res = await fetch('/genie/api/proj/rename_sheet', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pin: currentPin, old_title: currentProjSheet, new_title: newTitle.trim() })
+        });
+        const data = await res.json();
+        if (data.status === 'success') {
+            currentProjSheet = newTitle.trim();
+            await loadProjSheets();
+            await loadProjList(true);
+        } else {
+            alert('改名失敗：' + (data.message || '未知錯誤'));
+        }
+    } catch (e) { alert('連線錯誤'); }
+}
+
+async function deleteCurrentProjSheet() {
+    if (currentProjSheet === 'Projects') return;
+    if (!confirm(`確定要刪除整張專案表「${currentProjSheet}」嗎？此操作無法復原。`)) return;
+    try {
+        const res = await fetch('/genie/api/proj/delete_sheet', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pin: currentPin, title: currentProjSheet })
+        });
+        const data = await res.json();
+        if (data.status === 'success') {
+            currentProjSheet = 'Projects';
+            await loadProjSheets();
+            await loadProjList(true);
+        } else {
+            alert('刪除失敗：' + (data.message || '未知錯誤'));
+        }
+    } catch (e) { alert('連線錯誤'); }
+}
+
+async function loadProjList(forceRefresh) {
+    const body = document.getElementById('projBody');
+    body.innerHTML = '<div style="text-align:center; color:#9CA3AF; padding:30px;">⏳ 正在讀取專案進度...</div>';
+    try {
+        const res = await fetch('/genie/api/proj/list', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pin: currentPin, sheet_name: currentProjSheet, force: forceRefresh })
+        });
+        const data = await res.json();
+        if (data.status === 'success') {
+            projItemsCache = data.items || [];
+            renderProjItems();
+        } else {
+            body.innerHTML = `<div style="text-align:center; color:#EF4444; padding:20px;">讀取失敗：${escapeHtml(data.message || '')}</div>`;
+        }
+    } catch (e) {
+        body.innerHTML = '<div style="text-align:center; color:#EF4444; padding:20px;">網路連線異常</div>';
+    }
+}
 # === [PROJ_MODULE 4/5] END ===
 
-
-
 # === [PROJ_MODULE 5/5] START ===
-# 【功能備註】Genie 獨立專案與雙層記憶模組（第5段：前端 PROJ_JS 專屬Gemini直連、Core網址綁定與星標）
-PROJ_JS = r"""
-function closeCoreModal(){
-  let m = document.getElementById("coreModal");
-  if(m) m.style.display = "none";
+# 功能：Project 專案看板前端邏輯 (前半：分頁切換、建表、改名、刪表與讀取列表)
+PROJ_JS = """
+let currentProjSheet = 'Projects';
+let projSheetsList = ['Projects'];
+let projItemsCache = [];
+
+function openProjModal() {
+    document.getElementById('projModal').style.display = 'flex';
+    closeProjForm();
+    loadProjSheets().then(() => loadProjList(false));
 }
 
-function openCoreModal(){
-  let p = getProj(curId);
-  if(!p || ["record", "advisor", "ocr", "todo"].includes(p.id)) return;
-  let m = document.getElementById("coreModal");
-  let ta = document.getElementById("coreTextarea");
-  let uInp = document.getElementById("coreUrlInput");
-  let hd = document.getElementById("coreModalTitle");
-  if(!m || !ta) return;
-  if(hd) hd.innerText = "🧠 " + p.name + " — Core 與 Gemini 連結";
-  ta.value = p.core || "";
-  if(uInp) uInp.value = p.url || "";
-  m.style.display = "flex";
-}
-
-async function saveCoreModal(){
-  let p = getProj(curId);
-  let ta = document.getElementById("coreTextarea");
-  let uInp = document.getElementById("coreUrlInput");
-  if(!p || !ta) return;
-  let newCore = ta.value.trim();
-  let newUrl = uInp ? uInp.value.trim() : (p.url || "");
-  p.core = newCore;
-  p.url = newUrl;
-  closeCoreModal();
-  renderChat();
-  try {
-    await fetch("/api/proj_core", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({pin: pin, id: p.id, name: p.name, core: newCore, url: newUrl})
-    });
-  } catch(e) {}
-}
-
-async function openBoundGemini(){
-  let p = getProj(curId);
-  if(!p || ["record", "advisor", "ocr", "todo"].includes(p.id)) return;
-  let targetUrl = (p.url || "").trim();
-  if(!targetUrl){
-    let inp = prompt("請貼入此專案專屬的官方 Gemini 網址（留空則開首頁）：", "");
-    if(inp === null) return;
-    targetUrl = inp.trim() || "https://google.com";
-    p.url = targetUrl;
+async function loadProjSheets() {
     try {
-      await fetch("/api/proj_core", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({pin: pin, id: p.id, name: p.name, core: p.core || "", url: targetUrl})
-      });
-    } catch(e) {}
-  }
-  let stars = (p.msgs || []).filter(m => m.star).map(m => "⭐ " + m.text);
-  let clipParts = [];
-  if(p.core) clipParts.push("【Core 背景】\n" + p.core);
-  if(stars.length) clipParts.push("【重點筆記】\n" + stars.join("\n"));
-  if(clipParts.length) copyTextSilent(clipParts.join("\n\n"));
-  window.open(targetUrl, "_blank");
+        const res = await fetch('/genie/api/proj/sheets', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pin: currentPin })
+        });
+        const data = await res.json();
+        if (data.status === 'success' && Array.isArray(data.sheets) && data.sheets.length > 0) {
+            projSheetsList = data.sheets;
+            if (!projSheetsList.includes(currentProjSheet)) {
+                currentProjSheet = projSheetsList[0];
+            }
+        }
+    } catch (e) { console.error('Load proj sheets error:', e); }
+    renderProjTabs();
 }
 
-async function toggleBubbleStar(msgObj, starBtn, bubbleEl){
-  let p = getProj(curId);
-  if(!p || ["record", "ocr", "todo"].includes(p.id)) return;
-  let nextStar = !msgObj.star;
-  msgObj.star = nextStar;
-  starBtn.innerText = nextStar ? "⭐" : "☆";
-  starBtn.style.opacity = nextStar ? "1" : "0.55";
-  bubbleEl.style.borderColor = nextStar ? "#eab308" : "";
-  try {
-    await fetch("/api/proj_star", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({pin: pin, id: p.id, name: p.name, core: p.core || "", url: p.url || "", text: msgObj.text, star: nextStar})
+function renderProjTabs() {
+    const bar = document.getElementById('projTabsBar');
+    let html = '';
+    projSheetsList.forEach(name => {
+        const activeClass = (name === currentProjSheet) ? 'active' : '';
+        const safeName = name.replace(/'/g, "\\\\'");
+        html += `<button class="proj-tab-btn ${activeClass}" onclick="switchProjSheet('${safeName}')">📁 ${escapeHtml(name)}</button>`;
     });
-  } catch(e) {}
+    html += `<button class="proj-tab-add" onclick="createNewProjSheet()">+ 新建專案表</button>`;
+    bar.innerHTML = html;
+
+    document.getElementById('projCurrentSheetTitle').innerText = '當前專案：' + currentProjSheet;
+    document.getElementById('projFormSheetHint').innerText = '工作表: ' + currentProjSheet;
+    const isDefault = (currentProjSheet === 'Projects');
+    document.getElementById('projRenameSheetBtn').style.display = isDefault ? 'none' : 'inline-block';
+    document.getElementById('projDelSheetBtn').style.display = isDefault ? 'none' : 'inline-block';
 }
 
-async function clearProjectUnstarred(){
-  let p = getProj(curId);
-  if(!p || ["record", "advisor", "ocr", "todo"].includes(p.id)) return;
-  let ok = true;
-  try { ok = confirm("🧹 確定清空未加星的對話紀錄嗎？（⭐ 黃色星標重點與 🧠 Core 會完整保留）"); } catch(e) { ok = true; }
-  if(!ok) return;
-  p.msgs = (p.msgs || []).filter(m => m.star);
-  renderChat();
-  try {
-    await fetch("/api/proj_clear", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({pin: pin, id: p.id, name: p.name, core: p.core || "", url: p.url || ""})
-    });
-  } catch(e) {}
+function switchProjSheet(sheetName) {
+    currentProjSheet = sheetName;
+    closeProjForm();
+    renderProjTabs();
+    loadProjList(false);
 }
-"""
+
+async function createNewProjSheet() {
+    const title = prompt('請輸入新專案工作表名稱（例如：AI轉型計畫、裝修工程）：');
+    if (!title || !title.trim()) return;
+    const cleanTitle = title.trim();
+    try {
+        const res = await fetch('/genie/api/proj/create_sheet', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pin: currentPin, title: cleanTitle })
+        });
+        const data = await res.json();
+        if (data.status === 'success') {
+            currentProjSheet = data.title || cleanTitle;
+            await loadProjSheets();
+            await loadProjList(true);
+        } else {
+            alert('建立失敗：' + (data.message || '未知錯誤'));
+        }
+    } catch (e) { alert('連線錯誤'); }
+}
+
+async function renameCurrentProjSheet() {
+    if (currentProjSheet === 'Projects') return;
+    const newTitle = prompt('請輸入新的專案名稱：', currentProjSheet);
+    if (!newTitle || !newTitle.trim() || newTitle.trim() === currentProjSheet) return;
+    try {
+        const res = await fetch('/genie/api/proj/rename_sheet', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pin: currentPin, old_title: currentProjSheet, new_title: newTitle.trim() })
+        });
+        const data = await res.json();
+        if (data.status === 'success') {
+            currentProjSheet = newTitle.trim();
+            await loadProjSheets();
+            await loadProjList(true);
+        } else {
+            alert('改名失敗：' + (data.message || '未知錯誤'));
+        }
+    } catch (e) { alert('連線錯誤'); }
+}
+
+async function deleteCurrentProjSheet() {
+    if (currentProjSheet === 'Projects') return;
+    if (!confirm(`確定要刪除整張專案表「${currentProjSheet}」嗎？此操作無法復原。`)) return;
+    try {
+        const res = await fetch('/genie/api/proj/delete_sheet', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pin: currentPin, title: currentProjSheet })
+        });
+        const data = await res.json();
+        if (data.status === 'success') {
+            currentProjSheet = 'Projects';
+            await loadProjSheets();
+            await loadProjList(true);
+        } else {
+            alert('刪除失敗：' + (data.message || '未知錯誤'));
+        }
+    } catch (e) { alert('連線錯誤'); }
+}
+
+async function loadProjList(forceRefresh) {
+    const body = document.getElementById('projBody');
+    body.innerHTML = '<div style="text-align:center; color:#9CA3AF; padding:30px;">⏳ 正在讀取專案進度...</div>';
+    try {
+        const res = await fetch('/genie/api/proj/list', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pin: currentPin, sheet_name: currentProjSheet, force: forceRefresh })
+        });
+        const data = await res.json();
+        if (data.status === 'success') {
+            projItemsCache = data.items || [];
+            renderProjItems();
+        } else {
+            body.innerHTML = `<div style="text-align:center; color:#EF4444; padding:20px;">讀取失敗：${escapeHtml(data.message || '')}</div>`;
+        }
+    } catch (e) {
+        body.innerHTML = '<div style="text-align:center; color:#EF4444; padding:20px;">網路連線異常</div>';
+    }
+}
 # === [PROJ_MODULE 5/5] END ===
-
-
