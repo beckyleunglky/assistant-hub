@@ -1,5 +1,5 @@
 # === [PART 1/9] START ===
-# 【功能備註】基礎設定、20秒TTL快取、寫入失效與 GAS_WEBAPP_URL 並行試算表轉接引擎
+# 【功能備註】基礎設定、20秒TTL快取、寫入失效與 GENIE_GAS_URL 並行試算表轉接引擎
 import os
 import re
 import json
@@ -43,9 +43,9 @@ def safe_float(val, default=0.0):
         return default
 
 def _gas_url():
-    url = os.environ.get("GAS_WEBAPP_URL", "").strip()
+    url = os.environ.get("GENIE_GAS_URL", "").strip()
     if not url:
-        raise RuntimeError("Missing GAS_WEBAPP_URL")
+        raise RuntimeError("Missing GENIE_GAS_URL")
     return url
 
 def _gas_get(sheet_name, use_cache=True):
@@ -153,7 +153,7 @@ def get_daily_targets(sh):
         for r in ws.get_all_values():
             if len(r) < 2:
                 continue
-            k, v = str(r).lower(), safe_float(r, 0)
+            k, v = str(r[0]).lower(), safe_float(r[1], 0)
             if v <= 0:
                 continue
             if "protein" in k or "蛋白" in k:
@@ -801,9 +801,9 @@ def _fmt_search_row(s_title, idx, r, show_sheet=False):
     return (prefix, " | ".join(vals))
 
 def _gas_post_row(sheet_title, payload):
-    url = os.environ.get("GAS_WEBAPP_URL", "").strip()
+    url = os.environ.get("GENIE_GAS_URL", "").strip()
     if not url:
-        return False, "未設定 GAS_WEBAPP_URL"
+        return False, "未設定 GENIE_GAS_URL"
     try:
         invalidate_sheet_cache(sheet_title)
         body = {"sheet": sheet_title}
@@ -2054,7 +2054,7 @@ def build_genie_png():
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw))) + chunk(b"IEND", b"")
 
 def check_pin(req_pin):
-    expected = os.environ.get("APP_PIN", "").strip()
+    expected = os.environ.get("GENIE_PIN", "").strip()
     return (not expected) or (str(req_pin or "").strip() == expected)
 # === [PART 8A/9] END ===
 
