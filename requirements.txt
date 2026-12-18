@@ -1,7 +1,0 @@
-flask
-gunicorn
-requests
-google-genai
-pytz
-python-dotenv
-Pillow
