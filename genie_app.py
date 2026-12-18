@@ -1441,206 +1441,218 @@ HTML_HEAD = HTML_CSS_BASE + HTML_CSS_MODAL_PC + HTML_BODY
 # === [PART 6C/9] END ===
 
 
-
-
 # === [PART 7A/9] START ===
-# 【功能備註】前端核心JavaScript狀態管理、圖片壓縮、輸入發送與自動切換至紀錄對話視窗（A段）
-HTML_JS_CORE = """
+# 【功能備註】前端核心JavaScript狀態管理、圖片壓縮、輸入發送與自動切換至Record對話視窗（A段）
+HTML_JS_1A = r"""
 function sendCmd(c, p){
   if(!c) return;
   if(!p && isChatProj(curProj)){
     let oldTab=curProj;
-    curProj="紀錄";
+    curProj="record";
     localStorage.setItem("genie_cur_proj", curProj);
-    let idx=projs.indexOf("紀錄");
+    let idx=projs.findIndex(x=>x.id==="record");
     if(idx>-1) setActiveTab(idx);
     renderMsgs();
-    let act=$("actionBar"); if(act) act.style.display="flex";
-    let tgl=$("sumToggleBtn"); if(tgl){ tgl.style.display="inline-flex"; tgl.textContent=sumOpen?"▲":"▼"; }
-    let drw=$("sumDrawer"); if(drw) drw.style.display=sumOpen?"flex":"none";
+    let act=$("actBar"); if(act) act.style.display="flex";
     if(typeof renderQuickTags==="function") renderQuickTags(oldTab);
   }
   send(c, false);
 }
-function isChatProj(p){ return !p || p==="紀錄" || p==="Chat" || p==="純Chat"; }
-function isPureChat(){ return curProj==="純Chat" || curProj==="Chat"; }
-const LS_VER="v5";
-if(localStorage.getItem("genie_ls_ver")!==LS_VER){
-  ["genie_projs","genie_msgs","genie_cur_proj","genie_todos","genie_tags"].forEach(k=>localStorage.removeItem(k));
-  localStorage.setItem("genie_ls_ver",LS_VER);
-}
+function isChatProj(p){ return !p || p==="record" || p==="advisor"; }
+function isPureChat(){ return curProj==="advisor"; }
 const $=id=>document.getElementById(id);
-let PIN=new URLSearchParams(location.search).get("pin")||localStorage.getItem("genie_pin")||"";
-let projs=JSON.parse(localStorage.getItem("genie_projs")||'["紀錄","純Chat","To-Do","Tools"]');
-let curProj=localStorage.getItem("genie_cur_proj")||"紀錄";
-let msgs=JSON.parse(localStorage.getItem("genie_msgs")||'{}');
-let todos=JSON.parse(localStorage.getItem("genie_todos")||'[]');
-let tags=JSON.parse(localStorage.getItem("genie_tags")||'[]');
-let pendingImgs=[];
-let sumOpen=false;
+let pin=new URLSearchParams(location.search).get("pin")||localStorage.getItem("genie_pin")||"";
+let projs=JSON.parse(localStorage.getItem("genie_projs")||'[{"id":"record","name":"📝 Record","mode":"record","core":"","url":"","msgs":[]},{"id":"advisor","name":"💬 Chat","mode":"consultant","core":"","url":"","msgs":[]}]');
+let curProj=localStorage.getItem("genie_cur_proj")||"record";
+let camFiles=[];
+let sumOpen=false, tagOpen=false;
 
 function saveState(){
-  localStorage.setItem("genie_pin",PIN);
-  localStorage.setItem("genie_projs",JSON.stringify(projs));
+  localStorage.setItem("genie_pin",pin);
   localStorage.setItem("genie_cur_proj",curProj);
-  try{localStorage.setItem("genie_msgs",JSON.stringify(msgs));}catch(e){}
-  localStorage.setItem("genie_todos",JSON.stringify(todos));
-  localStorage.setItem("genie_tags",JSON.stringify(tags));
+  try{localStorage.setItem("genie_projs",JSON.stringify(projs));}catch(e){}
 }
-function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
+function esc(s){return String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
+function getProjObj(id){return projs.find(x=>x.id===id)||projs[0];}
 
 function toggleSumDrawer(){
   sumOpen=!sumOpen;
-  const drw=$("sumDrawer"), btn=$("sumToggleBtn");
+  if(sumOpen) tagOpen=false;
+  const drw=$("chips"), tdrw=$("tagDrawer");
   if(drw) drw.style.display=sumOpen?"flex":"none";
-  if(btn) btn.textContent=sumOpen?"▲":"▼";
+  if(tdrw) tdrw.style.display="none";
 }
 
-function handleImgs(files){
-  if(!files||!files.length) return;
-  Array.from(files).forEach(f=>{
+function updateImgBadge(){
+  const files=$("imgs")?$("imgs").files:[];
+  const total=(files?files.length:0)+camFiles.length;
+  const b=$("imgBadge");
+  if(b){b.style.display=total>0?"inline-block":"none";b.textContent=total;}
+}
+function handleCam(inp){
+  if(inp&&inp.files&&inp.files.length){camFiles.push(...Array.from(inp.files));inp.value="";updateImgBadge();}
+}
+function compressImg(file){
+  return new Promise(resolve=>{
     const r=new FileReader();
     r.onload=e=>{
       const img=new Image();
       img.onload=()=>{
         const c=document.createElement("canvas");
-        let w=img.width, h=img.height, max=1200;
+        let w=img.width,h=img.height,max=1200;
         if(w>max||h>max){if(w>h){h=Math.round(h*max/w);w=max;}else{w=Math.round(w*max/h);h=max;}}
-        c.width=w; c.height=h;
-        c.getContext("2d").drawImage(img,0,0,w,h);
-        pendingImgs.push(c.toDataURL("image/jpeg",0.82));
-        updateImgBadge();
+        c.width=w;c.height=h;c.getContext("2d").drawImage(img,0,0,w,h);
+        resolve(c.toDataURL("image/jpeg",0.82));
       };
       img.src=e.target.result;
     };
-    r.readAsDataURL(f);
+    r.readAsDataURL(file);
   });
-  $("imgInput").value="";
-}
-function updateImgBadge(){
-  const b=$("imgBadge");
-  if(pendingImgs.length>0){b.style.display="inline-block";b.textContent=pendingImgs.length;}
-  else{b.style.display="none";}
 }
 
+async function sendMsg(){ return send(); }
 async function send(overrideText, silent){
-  const inp=$("t");
+  const inp=$("txt");
   const txt=(overrideText!==undefined?overrideText:inp.value).trim();
-  const imgs=[...pendingImgs];
-  if(!txt && imgs.length===0) return;
-  if(!PIN){PIN=prompt("請輸入 PIN 碼：")||"";if(!PIN)return;saveState();}
+  const pickFiles=$("imgs")&&$("imgs").files?Array.from($("imgs").files):[];
+  const allFiles=[...camFiles,...pickFiles];
+  if(!txt && allFiles.length===0) return;
+  if(!pin){pin=prompt("請輸入 Genie PIN 碼：")||"";if(!pin)return;saveState();}
   if(overrideText===undefined) inp.value="";
-  pendingImgs=[]; updateImgBadge();
-  const targetProj=curProj;
-  if(!msgs[targetProj]) msgs[targetProj]=[];
+  camFiles=[]; if($("imgs"))$("imgs").value=""; updateImgBadge();
+  const imgB64s=await Promise.all(allFiles.map(compressImg));
+  const pObj=getProjObj(curProj);
+  if(!pObj.msgs) pObj.msgs=[];
   if(!silent){
-    let disp=txt||(imgs.length>1?`[傳送 ${imgs.length} 張圖片]`:"[傳送圖片]");
-    if(txt && imgs.length>0) disp+=` (+${imgs.length}圖)`;
-    msgs[targetProj].push({r:"u",t:disp});
+    let disp=txt||(imgB64s.length>1?`[傳送 ${imgB64s.length} 張圖片]`:"[傳送圖片]");
+    if(txt&&imgB64s.length>0) disp+=` (+${imgB64s.length}圖)`;
+    pObj.msgs.push({role:"u",text:disp});
   }
-  msgs[targetProj].push({r:"b",t:"⏳ 處理中...",tmp:true});
+  pObj.msgs.push({role:"b",text:"⏳ 處理中...",tmp:true});
   renderMsgs();
   try{
     const res=await fetch("/genie/api/chat",{
       method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({pin:PIN,text:txt,imgs:imgs,proj:targetProj})
+      body:JSON.stringify({pin:pin,text:txt,imgs:imgB64s,proj:pObj})
     });
     const d=await res.json();
-    msgs[targetProj]=msgs[targetProj].filter(m=>!m.tmp);
-    if(res.status===401){
-      PIN="";saveState();
-      msgs[targetProj].push({r:"b",t:"❌ PIN 碼錯誤，請重新發送並輸入正確 PIN。"});
-    }else{
-      msgs[targetProj].push({r:"b",t:d.reply||"⚠️ 無回應"});
-    }
-    saveState(); renderMsgs();
+    pObj.msgs=pObj.msgs.filter(m=>!m.tmp);
+    if(res.status===401){pin="";saveState();pObj.msgs.push({role:"b",text:"❌ PIN 碼錯誤，請重新發送。"});}
+    else{pObj.msgs.push({role:"b",text:d.reply||"⚠️ 無回應"});}
+    saveState();renderMsgs();
   }catch(e){
-    msgs[targetProj]=msgs[targetProj].filter(m=>!m.tmp);
-    msgs[targetProj].push({r:"b",t:"⚠️ 連線失敗："+e.message});
+    pObj.msgs=pObj.msgs.filter(m=>!m.tmp);
+    pObj.msgs.push({role:"b",text:"⚠️ 連線失敗："+e.message});
     renderMsgs();
   }
 }
 """
 # === [PART 7A/9] END ===
 
-
-
-
 # === [PART 7B/9] START ===
-# 【功能備註】前端雙排分頁與視窗渲染邏輯（固定分頁、Proj列、To-Do與Tools卡片介面）（B段）
-HTML_JS_TABS = """
+# 【功能備註】前端雙排分頁與視窗渲染邏輯（📝 Record、💬 Chat、✅ To-Do、Proj列與底部操作按鈕）（B段）
+HTML_JS_1B = r"""
 function renderTabs(){
   const fix=$("fixedTabs"), prj=$("projTabs");
   if(!fix||!prj) return;
   fix.innerHTML=""; prj.innerHTML="";
-  ["紀錄","純Chat","To-Do","Tools"].forEach(p=>{
-    const b=document.createElement("button");
-    b.className="tab"+(curProj===p?" active":"");
-    b.textContent=(p==="紀錄")?"📝 紀錄":(p==="純Chat")?"💬 Chat":(p==="To-Do")?"✅ To-Do":"🏷️ Tools";
-    b.onclick=()=>switchProj(p);
+  [
+    {id:"record",label:"📝 Record"},
+    {id:"advisor",label:"💬 Chat"},
+    {id:"todo_tab",label:"✅ To-Do"}
+  ].forEach(t=>{
+    const b=document.createElement("div");
+    b.className="tab"+(curProj===t.id?" active":"");
+    b.textContent=t.label;
+    b.onclick=()=>switchProj(t.id);
     fix.appendChild(b);
   });
-  const dyn=projs.filter(p=>!["紀錄","純Chat","To-Do","Tools"].includes(p));
-  if(dyn.length===0){
-    const hint=document.createElement("span");
-    hint.style.cssText="font-size:12px;color:#64748b;padding:0 6px;white-space:nowrap";
-    hint.textContent="Proj：按右方 + 新增";
-    prj.appendChild(hint);
-  }else{
-    dyn.forEach(p=>{
-      const b=document.createElement("button");
-      b.className="tab"+(curProj===p?" active":"");
-      b.textContent=p;
-      b.onclick=()=>switchProj(p);
-      prj.appendChild(b);
-    });
-  }
-  const add=document.createElement("button");
+  const dyn=projs.filter(x=>x.id!=="record" && x.id!=="advisor");
+  dyn.forEach(p=>{
+    const b=document.createElement("div");
+    b.className="tab"+(curProj===p.id?" active":"");
+    b.textContent=p.name;
+    b.onclick=()=>switchProj(p.id);
+    prj.appendChild(b);
+  });
+  const add=document.createElement("div");
   add.className="tab add";
   add.textContent="+ Proj";
-  add.onclick=addProj;
+  add.onclick=()=>newProject();
   prj.appendChild(add);
-  updateBars();
+  const mgr=document.createElement("div");
+  mgr.className="tab";
+  mgr.style.flex="0 0 auto";
+  mgr.textContent="📂";
+  mgr.onclick=()=>openModal();
+  prj.appendChild(mgr);
+  renderActBtns();
 }
-function updateBars(){
-  const isRec=(curProj==="紀錄");
-  const isTodo=(curProj==="To-Do");
-  const isTools=(curProj==="Tools");
-  const isDyn=!["紀錄","純Chat","To-Do","Tools"].includes(curProj);
-  const act=$("actBar"), inp=$("inpBar"), sum=$("sumDrawer"), tgl=$("sumToggleBtn");
-  const chat=$("chat"), tv=$("todoView"), gv=$("tagView");
-  if(act) act.style.display=isRec?"flex":"none";
-  if(tgl) tgl.style.display=isRec?"inline-flex":"none";
-  if(sum) sum.style.display=(isRec && sumOpen)?"flex":"none";
-  if(inp) inp.style.display=(isTodo||isTools)?"none":"flex";
-  if(chat) chat.style.display=(isTodo||isTools)?"none":"flex";
-  if(tv) tv.style.display=isTodo?"flex":"none";
-  if(gv) gv.style.display=isTools?"flex":"none";
-  const delBtn=$("delProjBtn");
-  if(delBtn) delBtn.style.display=isDyn?"inline-flex":"none";
-  const coreBtn=$("coreProjBtn");
-  if(coreBtn) coreBtn.style.display=isDyn?"inline-flex":"none";
-  if(isTodo && typeof renderTodos==="function") renderTodos();
-  if(isTools && typeof renderTags==="function") renderTags();
+
+function renderActBtns(){
+  const bar=$("actBtns"); if(!bar) return;
+  bar.innerHTML="";
+  if(curProj==="record"){
+    bar.innerHTML=`
+      <button class="chip" onclick="toggleSumDrawer()">📊 Stat</button>
+      <button class="chip" onclick="openTagModal()">🧰 Tools</button>
+      <button class="chip ok" onclick="sendCmd('確認')">✅ OK</button>
+      <button class="chip danger" onclick="sendCmd('取消')">✕ Del</button>`;
+  }else if(curProj==="advisor"){
+    bar.innerHTML=`
+      <button class="chip" onclick="openTagModal()">🧰 Tools</button>
+      <button class="chip danger" onclick="clearCurChat()">🧹 Clear</button>`;
+  }else{
+    const pObj=getProjObj(curProj);
+    const hasUrl=pObj&&pObj.url;
+    bar.innerHTML=`
+      <button class="chip" onclick="openCoreModal()">🧠 Core</button>
+      ${hasUrl?`<button class="chip ok" onclick="window.open('${esc(pObj.url)}','_blank')">✨ Gemini</button>`:""}
+      <button class="chip danger" onclick="clearCurChat()">🧹 Clear</button>`;
+  }
 }
+
+function setActiveTab(idx){
+  const p=projs[idx];
+  if(p) switchProj(p.id);
+}
+
+function switchProj(id){
+  curProj=id; saveState(); renderTabs();
+  const isTodo=(id==="todo_tab");
+  $("chat").style.display=isTodo?"none":"flex";
+  $("actBar").style.display=isTodo?"none":"flex";
+  $("inpBar").style.display=isTodo?"none":"flex";
+  $("chips").style.display="none";
+  $("tagDrawer").style.display="none";
+  sumOpen=false; tagOpen=false;
+  $("todoView").style.display=isTodo?"flex":"none";
+  if(isTodo){
+    if(typeof loadCloudTodos==="function") loadCloudTodos();
+  }else{
+    renderMsgs();
+  }
+}
+
 function renderMsgs(){
   const box=$("chat"); if(!box) return;
   box.innerHTML="";
-  const list=msgs[curProj]||[];
+  const pObj=getProjObj(curProj);
+  const list=(pObj&&pObj.msgs)?pObj.msgs:[];
   if(list.length===0){
-    const empty=document.createElement("div");
-    empty.className="msg b";
-    if(curProj==="紀錄") empty.textContent="👋 你好！可直接輸入飲食、支出、體脂、護膚或庫存，或點下方快捷鍵。";
-    else if(curProj==="純Chat") empty.textContent="💬 純對話模式（不會寫入生活紀錄表）。有任何問題隨時問我！";
-    else empty.textContent=`📂 專案「${curProj}」工作區\n• 點上方「🧠 Core」設定長期背景與專屬連結\n• 重要對話加入「⭐ 保留」即可自動同步至雲端記憶`;
-    box.appendChild(empty);
+    const d=document.createElement("div");
+    d.className="msg b";
+    if(curProj==="record") d.textContent="👋 你好！可直接輸入飲食、支出、體脂、護膚或庫存，或點下方 📊 Stat / 🧰 Tools。";
+    else if(curProj==="advisor") d.textContent="💬 純對話模式（不會寫入生活紀錄表）。有任何問題隨時問我！";
+    else d.textContent=`📂 專案「${pObj.name}」工作區\n• 點下方「🧠 Core」設定長期背景與專屬連結\n• 重要對話點「⭐ 保留」即可同步至雲端記憶`;
+    box.appendChild(d);
     return;
   }
   list.forEach((m,idx)=>{
     const d=document.createElement("div");
-    d.className="msg "+(m.r==="u"?"u":"b");
-    if(typeof formatMsgWithActions==="function") formatMsgWithActions(d,m,idx);
-    else d.textContent=m.t;
+    d.className="msg "+(m.role==="u"?"u":"b");
+    if(typeof renderMsgBody==="function") renderMsgBody(d,m,idx);
+    else d.textContent=m.text;
     box.appendChild(d);
   });
   box.scrollTop=box.scrollHeight;
@@ -1650,90 +1662,80 @@ function renderMsgs(){
 
 
 
+
 # === [PART 7C/9] START ===
-# 【功能備註】雲端專案同步與視窗切換（切換為純Cloud雲端模式：專案列表、Core與對話全由雲端載入）（C段）
-HTML_JS_SYNC = """
-function setActiveTab(idx){
-  const p=projs[idx];
-  if(p) switchProj(p);
-}
-async function syncDash(){
-  if(!PIN) return;
+# 【功能備註】雲端專案同步與視窗切換（純Cloud雲端模式：專案列表、Core、星標與歷史對話全由雲端載入）（C段）
+HTML_JS_1C = r"""
+async function syncCloudDash(){
+  if(!pin) return;
   try{
-    const res=await fetch("/genie/api/dash?pin="+encodeURIComponent(PIN));
+    const res=await fetch("/genie/api/dash?pin="+encodeURIComponent(pin));
     if(!res.ok) return;
     const d=await res.json();
-    if(Array.isArray(d.projects)){
-      const fixed=["紀錄","純Chat","To-Do","Tools"];
-      const dyn=d.projects.map(x=>typeof x==="string"?x:(x.name||"")).filter(x=>x && !fixed.includes(x));
-      projs=[...fixed, ...dyn];
-      if(!projs.includes(curProj)) curProj="紀錄";
-      if(typeof projMeta==="object"){
-        d.projects.forEach(x=>{
-          if(x && typeof x==="object" && x.name){
-            projMeta[x.name]={core:x.core||"",url:x.url||""};
-            if(Array.isArray(x.msgs)) msgs[x.name]=x.msgs;
-          }
-        });
+    if(d.projects && typeof d.projects==="object"){
+      const arr=Object.values(d.projects);
+      if(arr.length>0){
+        projs=arr;
+        if(!projs.some(x=>x.id===curProj) && curProj!=="todo_tab") curProj="record";
+        saveState(); renderTabs();
+        if(curProj!=="todo_tab") renderMsgs();
       }
-      saveState(); renderTabs(); renderMsgs();
     }
   }catch(e){}
-}
-function switchProj(p){
-  curProj=p; saveState(); renderTabs(); renderMsgs();
-  if(typeof renderQuickTags==="function") renderQuickTags(p);
 }
 """
 # === [PART 7C/9] END ===
 
-
 # === [PART 7D/9] START ===
-# 【功能備註】外部功能模組匯入（共用 todo_module、tag_module 與專屬 genie_proj_module）與核心組裝（D段）
-from todo_module import TODO_JS
-from tag_module import TAG_JS
+# 【功能備註】外部功能模組匯入（genie_proj_module、genie_tag_module、genie_todo_module）與核心組裝（D段）
 from genie_proj_module import PROJ_JS
+from genie_tag_module import TAG_JS
+from genie_todo_module import TODO_JS
 
-HTML_JS_MODULES = "<script>\n" + TODO_JS + "\n" + TAG_JS + "\n" + PROJ_JS + "\n" + HTML_JS_CORE + "\n" + HTML_JS_TABS + "\n" + HTML_JS_SYNC
+HTML_JS_MODULES = "<script>\n" + HTML_JS_1A + "\n" + HTML_JS_1B + "\n" + HTML_JS_1C + "\n" + PROJ_JS + "\n" + TAG_JS + "\n" + TODO_JS
 # === [PART 7D/9] END ===
 
-
-
-
 # === [PART 7E/9] START ===
-# 【功能備註】前端初始化boot()、雲端To-Do與Tools背景同步、ServiceWorker註冊及HTML_APP組合（E段）
-HTML_JS_BOOT = """
-async function syncTodos(){
-  if(!PIN) return;
-  try{
-    const res=await fetch("/genie/api/todos?pin="+encodeURIComponent(PIN));
-    if(res.ok){const d=await res.json();if(Array.isArray(d.todos)){todos=d.todos;saveState();if(curProj==="To-Do"&&typeof renderTodos==="function")renderTodos();}}
-  }catch(e){}
+# 【功能備註】前端初始化boot()、Stat抽屜快捷按鈕、ServiceWorker註冊及HTML_APP組合（E段）
+HTML_JS_1E = r"""
+function initStatChips(){
+  const box=$("chips"); if(!box) return;
+  box.innerHTML="";
+  [
+    {label:"🥗 Diet",cmd:"Diet"},
+    {label:"⚖️ Body",cmd:"Body"},
+    {label:"💰 Expense",cmd:"Expense"},
+    {label:"🧴 Skin",cmd:"Skin"},
+    {label:"📦 Stock",cmd:"Stock"}
+  ].forEach(x=>{
+    const b=document.createElement("button");
+    b.className="chip";
+    b.textContent=x.label;
+    b.onclick=()=>{ toggleSumDrawer(); sendCmd(x.cmd); };
+    box.appendChild(b);
+  });
 }
-async function syncTags(){
-  if(!PIN) return;
-  try{
-    const res=await fetch("/genie/api/tags?pin="+encodeURIComponent(PIN));
-    if(res.ok){const d=await res.json();if(Array.isArray(d.tags)){tags=d.tags;saveState();if(curProj==="Tools"&&typeof renderTags==="function")renderTags();if(typeof renderQuickTags==="function")renderQuickTags(curProj);}}
-  }catch(e){}
-}
-function clearMsgs(){
-  if(!confirm("確定清空目前分頁的畫面對話？")) return;
-  msgs[curProj]=[]; saveState(); renderMsgs();
-}
+
 function boot(){
-  if(!PIN){PIN=prompt("請輸入 Genie PIN 碼：")||"";if(PIN)saveState();}
-  renderTabs(); renderMsgs();
-  if(typeof renderQuickTags==="function") renderQuickTags(curProj);
-  syncDash(); syncTodos(); syncTags();
+  if(!pin){pin=prompt("請輸入 Genie PIN 碼：")||"";if(pin)saveState();}
+  initStatChips();
+  renderTabs();
+  if(curProj==="todo_tab"){
+    switchProj("todo_tab");
+  }else{
+    renderMsgs();
+  }
+  syncCloudDash();
+  if(typeof loadCloudTags==="function") loadCloudTags();
   if("serviceWorker" in navigator){navigator.serviceWorker.register("/genie/sw.js").catch(()=>{});}
 }
 boot();
-</script></div></body></html>
+</script></body></html>
 """
 
-HTML_APP = HTML_HEAD + HTML_JS_MODULES + HTML_JS_BOOT
+HTML_APP = HTML_HEAD + HTML_JS_MODULES + HTML_JS_1E
 # === [PART 7E/9] END ===
+
 
 
 # === [PART 8A/9] START ===
