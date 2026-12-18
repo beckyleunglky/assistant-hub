@@ -98,7 +98,7 @@ def _norm_todo_dt(val):
 # === [TODO_MODULE 3/6] START ===
 # 功能：Genie 獨立 To-Do 模組（第3段：to-do 多清單讀取、E欄LIST分類與四層智慧排序）
 def get_genie_todos(sh):
-    from main import get_ws_ci, col_val
+    from genie_app import get_ws_ci, col_val
     ws = get_ws_ci(sh, "to-do")
     if not ws:
         return {"todos": list(), "lists": ["一般"]}
@@ -151,7 +151,7 @@ def get_genie_todos(sh):
     return {"todos": (active + done_list[-12:])[:60], "lists": list_names}
 
 def append_genie_todos(sh, rows):
-    from main import get_ws_ci, invalidate_sheet_cache
+    from genie_app import get_ws_ci, invalidate_sheet_cache
     ws = get_ws_ci(sh, "to-do")
     if not ws:
         ws = sh.add_worksheet(title="to-do", rows=1000, cols=5)
@@ -164,7 +164,7 @@ def parse_todo_items(txt, hk_now):
     rule_hit = _rule_parse_todo(txt, hk_now)
     if rule_hit:
         return rule_hit
-    from main import call_gemini_smart
+    from genie_app import call_gemini_smart
     cal_map = [f"{(hk_now+timedelta(days=i)).strftime('%Y-%m-%d')} = {(hk_now+timedelta(days=i)).day:02d}號 {_WK_ZH[(hk_now+timedelta(days=i)).weekday()]}" for i in range(14)]
     sys_p = '你係待辦解析員。若用戶文字含日期/星期，對照日曆換算並輸出 {"todos":[{"due":"YYYY-MM-DD HH:MM","task":"XX號 星期幾 事項"}]}；若完全無提及日期星期，due 填 ""，task 原樣保留。只輸出純 JSON。'
     try:
@@ -183,7 +183,7 @@ def parse_todo_items(txt, hk_now):
 # 功能：Genie 獨立 To-Do 模組（第4段：/api/todos、新增、修改、勾選及多清單管理路由）
 @todo_bp.route("/api/todos")
 def api_todos():
-    from main import check_pin, get_sheet
+    from genie_app import check_pin, get_sheet
     if not check_pin(request.args.get("pin")):
         return jsonify({"error": "Unauthorized"}), 401
     try:
@@ -193,7 +193,7 @@ def api_todos():
 
 @todo_bp.route("/api/todo_add", methods=["POST"])
 def api_todo_add():
-    from main import check_pin, get_sheet
+    from genie_app import check_pin, get_sheet
     data = request.get_json(silent=True) or {}
     if not check_pin(data.get("pin")):
         return jsonify({"error": "Unauthorized"}), 401
@@ -214,7 +214,7 @@ def api_todo_add():
 
 @todo_bp.route("/api/todo_edit", methods=["POST"])
 def api_todo_edit():
-    from main import check_pin, get_sheet
+    from genie_app import check_pin, get_sheet
     data = request.get_json(silent=True) or {}
     if not check_pin(data.get("pin")):
         return jsonify({"error": "Unauthorized"}), 401
@@ -240,7 +240,7 @@ def api_todo_edit():
 
 @todo_bp.route("/api/todo_toggle", methods=["POST"])
 def api_todo_toggle():
-    from main import check_pin, get_sheet
+    from genie_app import check_pin, get_sheet
     data = request.get_json(silent=True) or {}
     if not check_pin(data.get("pin")):
         return jsonify({"error": "Unauthorized"}), 401
@@ -253,7 +253,7 @@ def api_todo_toggle():
 
 @todo_bp.route("/api/todo_list_manage", methods=["POST"])
 def api_todo_list_manage():
-    from main import check_pin, get_sheet
+    from genie_app import check_pin, get_sheet
     data = request.get_json(silent=True) or {}
     if not check_pin(data.get("pin")):
         return jsonify({"error": "Unauthorized"}), 401
@@ -372,7 +372,7 @@ function renderGenieTodoListBar(){
     if(!n || !n.trim()) return;
     n = n.trim();
     if(_gnTodoLists.includes(n)){ _gnCurTodoList = n; renderGenieTodoListBar(); renderTodoItems(_gnAllTodos); return; }
-    let r = await fetch("/api/todo_list_manage", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({pin:pin, action:"create", name:n})});
+    let r = await fetch("/genie/api/todo_list_manage", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({pin:pin, action:"create", name:n})});
     let d = await r.json();
     if(d.todos){ _gnAllTodos = d.todos; _gnTodoLists = d.lists || ["一般", n]; _gnCurTodoList = n; renderGenieTodoListBar(); renderTodoItems(_gnAllTodos); }
   };
@@ -387,7 +387,7 @@ function renderGenieTodoListBar(){
       let nn = prompt("將清單「" + _gnCurTodoList + "」改名為：", _gnCurTodoList);
       if(!nn || !nn.trim() || nn.trim() === _gnCurTodoList) return;
       nn = nn.trim();
-      let r = await fetch("/api/todo_list_manage", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({pin:pin, action:"rename", name:_gnCurTodoList, new_name:nn})});
+      let r = await fetch("/genie/api/todo_list_manage", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({pin:pin, action:"rename", name:_gnCurTodoList, new_name:nn})});
       let d = await r.json();
       if(d.todos){ _gnAllTodos = d.todos; _gnTodoLists = d.lists || ["一般"]; _gnCurTodoList = nn; renderGenieTodoListBar(); renderTodoItems(_gnAllTodos); }
     };
@@ -399,7 +399,7 @@ function renderGenieTodoListBar(){
     delBtn.style.cssText = "padding:4px 8px;border-radius:8px;font-size:12px;cursor:pointer;border:1px solid #991b1b;background:#991b1b;color:#fff;";
     delBtn.onclick = async () => {
       if(!confirm("確定刪除清單「" + _gnCurTodoList + "」及其內所有事項？")) return;
-      let r = await fetch("/api/todo_list_manage", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({pin:pin, action:"delete", name:_gnCurTodoList})});
+      let r = await fetch("/genie/api/todo_list_manage", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({pin:pin, action:"delete", name:_gnCurTodoList})});
       let d = await r.json();
       if(d.todos){ _gnAllTodos = d.todos; _gnTodoLists = d.lists || ["一般"]; _gnCurTodoList = "一般"; renderGenieTodoListBar(); renderTodoItems(_gnAllTodos); }
     };
@@ -510,7 +510,7 @@ function renderTodoItems(allList){
       if(!newTxt || newTxt === it.task) return;
       editBtn.innerText = "⏳";
       try {
-        let r = await fetch("/api/todo_edit", {
+        let r = await fetch("/genie/api/todo_edit", {
           method: "POST",
           headers: {"Content-Type": "application/json"},
           body: JSON.stringify({pin: pin, old_due: it.due, old_task: it.task, new_text: newTxt, status: isDone ? "done" : "todo", created: it.created, list_name: _gnCurTodoList})
@@ -528,7 +528,7 @@ function renderTodoItems(allList){
       row.classList.toggle("today", isToday && !isDone);
       row.querySelector(".td-chk").innerText = isDone ? "✅" : "⬜";
       renderGenieTodoListBar();
-      await fetch("/api/todo_toggle", {
+      await fetch("/genie/api/todo_toggle", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify({pin: pin, due: it.due, task: it.task, status: isDone ? "done" : "todo", created: it.created, list_name: _gnCurTodoList})
@@ -542,7 +542,7 @@ window.openTodoModal = async function(){
   let box = document.getElementById("todoList");
   if(box) box.innerHTML = "⏳ 載入中...";
   try {
-    let r = await fetch("/api/todos?pin=" + encodeURIComponent(pin || ""), {cache: "no-store"});
+    let r = await fetch("/genie/api/todos?pin=" + encodeURIComponent(pin || ""), {cache: "no-store"});
     let d = await r.json();
     _gnTodoLists = Array.isArray(d.lists) && d.lists.length ? d.lists : ["一般"];
     renderTodoItems(d.todos || new Array());
@@ -556,7 +556,7 @@ window.addTodoInModal = async function(){
   btn.disabled = true; let sec = 0; btn.innerText = "⏳ 0s";
   let iv = setInterval(() => { sec++; btn.innerText = "⏳ " + sec + "s"; }, 1000);
   try {
-    let r = await fetch("/api/todo_add", {
+    let r = await fetch("/genie/api/todo_add", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({pin: pin, text: val, list_name: _gnCurTodoList})
