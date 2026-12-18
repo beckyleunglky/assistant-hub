@@ -8,7 +8,7 @@ from flask import Blueprint, request, jsonify
 tag_bp = Blueprint("tag_bp", __name__)
 
 def _get_tags_ws(sh):
-    from main import get_ws_ci
+    from genie_app import get_ws_ci
     ws = get_ws_ci(sh, "tags")
     if not ws:
         ws = sh.add_worksheet(title="tags", rows=500, cols=5)
@@ -16,7 +16,7 @@ def _get_tags_ws(sh):
     return ws
 
 def get_cloud_tags(sh=None):
-    from main import get_sheet, col_val
+    from genie_app import get_sheet, col_val
     sh = sh or get_sheet()
     ws = _get_tags_ws(sh)
     rows = ws.get_all_values()
@@ -32,7 +32,7 @@ def get_cloud_tags(sh=None):
     return out
 
 def save_cloud_tag(tid, name, tpl, cat="一般"):
-    from main import get_sheet, col_val, invalidate_sheet_cache
+    from genie_app import get_sheet, col_val, invalidate_sheet_cache
     sh = get_sheet()
     ws = _get_tags_ws(sh)
     rows = ws.get_all_values()
@@ -51,7 +51,7 @@ def save_cloud_tag(tid, name, tpl, cat="一般"):
     return get_cloud_tags(sh)
 
 def delete_cloud_tag(tid):
-    from main import get_sheet, col_val, invalidate_sheet_cache
+    from genie_app import get_sheet, col_val, invalidate_sheet_cache
     sh = get_sheet()
     ws = _get_tags_ws(sh)
     rows = ws.get_all_values()
@@ -68,7 +68,7 @@ def delete_cloud_tag(tid):
 # 【功能備註】Genie 獨立自訂快捷 Tag 模組（第2段：/api/tags 讀取、含分類新增修改與刪除路由）
 @tag_bp.route("/api/tags")
 def api_tags():
-    from main import check_pin
+    from genie_app import check_pin
     if not check_pin(request.args.get("pin")):
         return jsonify({"error": "Unauthorized"}), 401
     try:
@@ -78,7 +78,7 @@ def api_tags():
 
 @tag_bp.route("/api/tag_save", methods=["POST"])
 def api_tag_save():
-    from main import check_pin
+    from genie_app import check_pin
     data = request.get_json(silent=True) or {}
     if not check_pin(data.get("pin")):
         return jsonify({"error": "Unauthorized"}), 401
@@ -95,7 +95,7 @@ def api_tag_save():
 
 @tag_bp.route("/api/tag_delete", methods=["POST"])
 def api_tag_delete():
-    from main import check_pin
+    from genie_app import check_pin
     data = request.get_json(silent=True) or {}
     if not check_pin(data.get("pin")):
         return jsonify({"error": "Unauthorized"}), 401
@@ -127,7 +127,7 @@ try { customTags = JSON.parse(localStorage.getItem("butler_custom_tags") || "[]"
 
 async function loadCloudTags(){
   try {
-    let r = await fetch("/api/tags?pin=" + encodeURIComponent(pin || ""), {cache: "no-store"});
+    let r = await fetch("/genie/api/tags?pin=" + encodeURIComponent(pin || ""), {cache: "no-store"});
     if(!r.ok) return;
     let d = await r.json();
     if(Array.isArray(d.tags)){
@@ -204,7 +204,7 @@ async function addOrEditTag(existing){
   let tpl = prompt("3/3 捷徑內容：", existing ? existing.template : "");
   if(tpl === null || !tpl.trim()) return;
   try {
-    let r = await fetch("/api/tag_save", {
+    let r = await fetch("/genie/api/tag_save", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({pin: pin, id: existing ? existing.id : "", name: name.trim(), category: cat.trim() || "一般", template: tpl.trim()})
@@ -222,7 +222,7 @@ async function deleteCustomTag(tg){
   try { ok = confirm("⚠️ 確定要刪除捷徑「" + tg.name + "」嗎？"); } catch(e) { ok = true; }
   if(!ok) return;
   try {
-    let r = await fetch("/api/tag_delete", {
+    let r = await fetch("/genie/api/tag_delete", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({pin: pin, id: tg.id})
