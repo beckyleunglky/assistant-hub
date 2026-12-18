@@ -1,9 +1,4 @@
 flask
-requests
-google-genai
-pytz
 gunicorn
-gspread
-google-auth
-python-dotenv
+requests
 Pillow
