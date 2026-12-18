@@ -1686,14 +1686,19 @@ async function syncCloudDash(){
 """
 # === [PART 7C/9] END ===
 
+
+
 # === [PART 7D/9] START ===
-# 【功能備註】外部功能模組匯入（genie_proj_module、genie_tag_module、genie_todo_module）與核心組裝（D段）
+# 【功能備註】外部功能模組匯入（genie_proj_module、共用 tag_module、共用 todo_module）與核心組裝（D段）
 from genie_proj_module import PROJ_JS
-from genie_tag_module import TAG_JS
-from genie_todo_module import TODO_JS
+from tag_module import TAG_JS
+from todo_module import TODO_JS
 
 HTML_JS_MODULES = "<script>\n" + HTML_JS_1A + "\n" + HTML_JS_1B + "\n" + HTML_JS_1C + "\n" + PROJ_JS + "\n" + TAG_JS + "\n" + TODO_JS
 # === [PART 7D/9] END ===
+
+
+
 
 # === [PART 7E/9] START ===
 # 【功能備註】前端初始化boot()、Stat抽屜快捷按鈕、ServiceWorker註冊及HTML_APP組合（E段）
