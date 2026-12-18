@@ -1,6 +1,7 @@
 # === [PART 1/9] START ===
-# 【功能備註】基礎設定、20秒TTL快取、寫入失效與 GAS_WEBAPP_URL 並行試算表轉接引擎
+# 【功能備註】基礎設定、20秒TTL快取、寫入失效與 GENIE_GAS_URL 並行試算表轉接引擎
 import os
+import io
 import re
 import json
 import time
@@ -12,12 +13,12 @@ import pytz
 import requests
 from google import genai
 from google.genai import types
-from flask import Flask, request, jsonify
+from flask import Blueprint, request, jsonify
 from dotenv import load_dotenv
 
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
-app = Flask(__name__)
+genie_bp = Blueprint("genie_bp", __name__)
 
 CACHE_TTL = 20.0
 _CACHE_LOCK = threading.Lock()
@@ -43,9 +44,9 @@ def safe_float(val, default=0.0):
         return default
 
 def _gas_url():
-    url = os.environ.get("GAS_WEBAPP_URL", "").strip()
+    url = os.environ.get("GENIE_GAS_URL", "").strip()
     if not url:
-        raise RuntimeError("Missing GAS_WEBAPP_URL")
+        raise RuntimeError("Missing GENIE_GAS_URL")
     return url
 
 def _gas_get(sheet_name, use_cache=True):
@@ -153,7 +154,7 @@ def get_daily_targets(sh):
         for r in ws.get_all_values():
             if len(r) < 2:
                 continue
-            k, v = str(r).lower(), safe_float(r, 0)
+            k, v = str(r[0]).lower(), safe_float(r[1], 0)
             if v <= 0:
                 continue
             if "protein" in k or "蛋白" in k:
@@ -166,6 +167,7 @@ def get_daily_targets(sh):
                 kcal_tgt = v
     return p_tgt, fe_tgt, w_tgt, kcal_tgt
 # === [PART 1/9] END ===
+
 
 
 
@@ -1301,9 +1303,9 @@ HTML_CSS_BASE = """<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="Genie">
-<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=4">
-<link rel="icon" type="image/png" href="/icon.png?v=4">
-<link rel="manifest" href="/manifest.json?v=4">
+<link rel="apple-touch-icon" sizes="180x180" href="/genie/apple-touch-icon.png?v=4">
+<link rel="icon" type="image/png" href="/genie/icon.png?v=4">
+<link rel="manifest" href="/genie/manifest.json?v=4">
 <script>if(window.matchMedia("(hover: hover) and (pointer: fine)").matches || navigator.maxTouchPoints===0){document.documentElement.classList.add("is-pc");}</script>
 <title>Genie</title><style>
 *{box-sizing:border-box;font-family:"Microsoft JhengHei UI","Microsoft JhengHei","PingFang HK",sans-serif}
@@ -1336,6 +1338,7 @@ input[type=text]{flex:1;min-width:0;height:40px;padding:0 12px;border-radius:10p
 button.send{flex-shrink:0;height:40px;background:#9a5b13;color:#fef3c7;border:1px solid #d97706;padding:0 14px;border-radius:10px;font-size:14.5px;font-weight:600;cursor:pointer}
 """
 # === [PART 6A/9] END ===
+
 
 
 
@@ -1439,186 +1442,121 @@ HTML_HEAD = HTML_CSS_BASE + HTML_CSS_MODAL_PC + HTML_BODY
 
 
 
-
 # === [PART 7A/9] START ===
-# 【功能備註】前端核心引擎（A段：點擊氣泡靜音複製、黃色星星收藏切換、Record本地記憶與即時跳秒計時）
-HTML_JS_1A = r"""<script>
-let pin = localStorage.getItem("butler_pin") || "";
-let projects = {}, curId = "record", isSending = false;
-let closedTabs = JSON.parse(localStorage.getItem("butler_closed_tabs") || "[]");
-
-function getProj(id){ return Object.prototype.hasOwnProperty.call(projects, id) ? Reflect.get(projects, id) : null; }
-
-function saveRecordLocal(msgs){
-  try { localStorage.setItem("butler_record_recent", JSON.stringify((msgs || []).slice(-10))); } catch(e) {}
-}
-
-function copyTextSilent(txt, onDone){
-  if(!txt) return;
-  if(navigator.clipboard && navigator.clipboard.writeText){
-    navigator.clipboard.writeText(txt).then(() => { if(onDone) onDone(); }).catch(() => {
-      let ta = document.createElement("textarea");
-      ta.value = txt; document.body.appendChild(ta); ta.select();
-      document.execCommand("copy"); document.body.removeChild(ta);
-      if(onDone) onDone();
-    });
-  } else {
-    let ta = document.createElement("textarea");
-    ta.value = txt; document.body.appendChild(ta); ta.select();
-    document.execCommand("copy"); document.body.removeChild(ta);
-    if(onDone) onDone();
+# 【功能備註】前端核心JavaScript狀態管理、圖片壓縮、輸入發送與自動切換至紀錄對話視窗（A段）
+HTML_JS_CORE = """
+function sendCmd(c, p){
+  if(!c) return;
+  if(!p && isChatProj(curProj)){
+    let oldTab=curProj;
+    curProj="紀錄";
+    localStorage.setItem("genie_cur_proj", curProj);
+    let idx=projs.indexOf("紀錄");
+    if(idx>-1) setActiveTab(idx);
+    renderMsgs();
+    let act=$("actionBar"); if(act) act.style.display="flex";
+    let tgl=$("sumToggleBtn"); if(tgl){ tgl.style.display="inline-flex"; tgl.textContent=sumOpen?"▲":"▼"; }
+    let drw=$("sumDrawer"); if(drw) drw.style.display=sumOpen?"flex":"none";
+    if(typeof renderQuickTags==="function") renderQuickTags(oldTab);
   }
+  send(c, false);
+}
+function isChatProj(p){ return !p || p==="紀錄" || p==="Chat" || p==="純Chat"; }
+function isPureChat(){ return curProj==="純Chat" || curProj==="Chat"; }
+const LS_VER="v5";
+if(localStorage.getItem("genie_ls_ver")!==LS_VER){
+  ["genie_projs","genie_msgs","genie_cur_proj","genie_todos","genie_tags"].forEach(k=>localStorage.removeItem(k));
+  localStorage.setItem("genie_ls_ver",LS_VER);
+}
+const $=id=>document.getElementById(id);
+let PIN=new URLSearchParams(location.search).get("pin")||localStorage.getItem("genie_pin")||"";
+let projs=JSON.parse(localStorage.getItem("genie_projs")||'["紀錄","純Chat","To-Do","Tools"]');
+let curProj=localStorage.getItem("genie_cur_proj")||"紀錄";
+let msgs=JSON.parse(localStorage.getItem("genie_msgs")||'{}');
+let todos=JSON.parse(localStorage.getItem("genie_todos")||'[]');
+let tags=JSON.parse(localStorage.getItem("genie_tags")||'[]');
+let pendingImgs=[];
+let sumOpen=false;
+
+function saveState(){
+  localStorage.setItem("genie_pin",PIN);
+  localStorage.setItem("genie_projs",JSON.stringify(projs));
+  localStorage.setItem("genie_cur_proj",curProj);
+  try{localStorage.setItem("genie_msgs",JSON.stringify(msgs));}catch(e){}
+  localStorage.setItem("genie_todos",JSON.stringify(todos));
+  localStorage.setItem("genie_tags",JSON.stringify(tags));
+}
+function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
+
+function toggleSumDrawer(){
+  sumOpen=!sumOpen;
+  const drw=$("sumDrawer"), btn=$("sumToggleBtn");
+  if(drw) drw.style.display=sumOpen?"flex":"none";
+  if(btn) btn.textContent=sumOpen?"▲":"▼";
 }
 
-function startTicker(el, prefix){
-  let sec = 0;
-  el.innerText = prefix + " (0s)";
-  let iv = setInterval(() => {
-    sec += 1;
-    el.innerText = prefix + " (" + sec + "s)";
-  }, 1000);
-  return () => clearInterval(iv);
-}
-
-function addMsg(t, cls, msgObj = null){
-  let c = document.getElementById("chat"), d = document.createElement("div");
-  d.className = "msg " + cls;
-  d.style.cursor = "pointer";
-  d.title = "輕點複製內容";
-  if(msgObj && msgObj.star) d.style.borderColor = "#eab308";
-
-  let body = document.createElement("div");
-  body.innerText = t;
-
-  let foot = document.createElement("div");
-  foot.style.cssText = "display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:4px";
-
-  let tm = document.createElement("span");
-  tm.style.cssText = "font-size:10.5px;opacity:0.65";
-  let origTime = new Date().toTimeString().slice(0, 5);
-  tm.innerText = origTime;
-  foot.appendChild(tm);
-
-  if(msgObj && !["record", "ocr", "todo"].includes(curId)){
-    let stBtn = document.createElement("span");
-    stBtn.title = "星標收藏重點（Clear 時保留）";
-    stBtn.style.cssText = "font-size:14px;line-height:1;padding:1px 3px;cursor:pointer;user-select:none;opacity:" + (msgObj.star ? "1" : "0.55");
-    stBtn.innerText = msgObj.star ? "⭐" : "☆";
-    stBtn.onclick = (e) => {
-      e.stopPropagation();
-      msgObj.text = body.innerText;
-      toggleBubbleStar(msgObj, stBtn, d);
-    };
-    foot.appendChild(stBtn);
-  }
-
-  d.onclick = () => {
-    let sel = window.getSelection ? window.getSelection().toString() : "";
-    if(sel) return;
-    copyTextSilent(body.innerText, () => {
-      tm.innerText = "✅ 已複製";
-      tm.style.opacity = "1";
-      setTimeout(() => { tm.innerText = origTime; tm.style.opacity = "0.65"; }, 1200);
-    });
-  };
-  d.appendChild(body); d.appendChild(foot);
-  c.appendChild(d); c.scrollTop = c.scrollHeight;
-  return body;
-}
-
-function updateImgBadge(){
-  let n = document.getElementById("imgs").files.length;
-  let b = document.getElementById("imgBadge");
-  b.innerText = n;
-  b.style.display = n > 0 ? "inline-block" : "none";
-}
-
-function compressImage(file, maxDim = 1280, quality = 0.82){
-  return new Promise((resolve) => {
-    let reader = new FileReader();
-    reader.onload = (e) => {
-      let img = new Image();
-      img.onload = () => {
-        let w = img.width, h = img.height;
-        if(w > maxDim || h > maxDim){
-          if(w > h){ h = Math.round(h * maxDim / w); w = maxDim; }
-          else { w = Math.round(w * maxDim / h); h = maxDim; }
-        }
-        let canvas = document.createElement("canvas");
-        canvas.width = w; canvas.height = h;
-        let ctx = canvas.getContext("2d");
-        ctx.drawImage(img, 0, 0, w, h);
-        resolve(canvas.toDataURL("image/jpeg", quality));
+function handleImgs(files){
+  if(!files||!files.length) return;
+  Array.from(files).forEach(f=>{
+    const r=new FileReader();
+    r.onload=e=>{
+      const img=new Image();
+      img.onload=()=>{
+        const c=document.createElement("canvas");
+        let w=img.width, h=img.height, max=1200;
+        if(w>max||h>max){if(w>h){h=Math.round(h*max/w);w=max;}else{w=Math.round(w*max/h);h=max;}}
+        c.width=w; c.height=h;
+        c.getContext("2d").drawImage(img,0,0,w,h);
+        pendingImgs.push(c.toDataURL("image/jpeg",0.82));
+        updateImgBadge();
       };
-      img.onerror = () => resolve(e.target.result);
-      img.src = e.target.result;
+      img.src=e.target.result;
     };
-    reader.readAsDataURL(file);
+    r.readAsDataURL(f);
   });
+  $("imgInput").value="";
+}
+function updateImgBadge(){
+  const b=$("imgBadge");
+  if(pendingImgs.length>0){b.style.display="inline-block";b.textContent=pendingImgs.length;}
+  else{b.style.display="none";}
 }
 
-async function handleCam(inp){
-  if(!inp.files || !inp.files.length) return;
-  let b64 = await compressImage(inp.files[0]);
-  inp.value = "";
-  await sendPayload(document.getElementById("txt").value.trim(), [b64]);
-}
-
-async function quick(cmd){ await sendPayload(cmd, []); }
-
-async function sendMsg(){
-  let inp = document.getElementById("txt"), fileInp = document.getElementById("imgs");
-  let t = inp.value.trim(), files = Array.from(fileInp.files || []);
-  if(!t && !files.length) return;
-  let b64s = [];
-  for(let f of files) b64s.push(await compressImage(f));
-  fileInp.value = ""; updateImgBadge();
-  await sendPayload(t, b64s);
-}
-
-async function sendPayload(t, b64s){
-  if(isSending) return;
-  let p = getProj(curId);
-  if(!p) return;
-  if(!t && !b64s.length) return;
-  isSending = true;
-  document.getElementById("sendBtn").disabled = true;
-  document.getElementById("txt").value = "";
-  let uShow = t || ("📷 [已傳送 " + b64s.length + " 張圖片]");
-  p.msgs = p.msgs || [];
-  let uObj = {role: "u", text: uShow, star: false};
-  p.msgs.push(uObj);
-  addMsg(uShow, "u", uObj);
-  if(p.id === "record") saveRecordLocal(p.msgs);
-
-  let bObj = {role: "b", text: "", star: false};
-  let waitBubble = addMsg("⏳ 處理中...", "b", bObj);
-  let stopTick = startTicker(waitBubble, "⏳ 處理中...");
-  let ctrl = new AbortController();
-  let timer = setTimeout(() => ctrl.abort(), 55000);
-  try {
-    let r = await fetch("/api/chat", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      signal: ctrl.signal,
-      body: JSON.stringify({pin: pin, text: t, imgs: b64s, proj: {id: p.id, name: p.name, mode: p.mode, core: p.core || ""}})
+async function send(overrideText, silent){
+  const inp=$("t");
+  const txt=(overrideText!==undefined?overrideText:inp.value).trim();
+  const imgs=[...pendingImgs];
+  if(!txt && imgs.length===0) return;
+  if(!PIN){PIN=prompt("請輸入 PIN 碼：")||"";if(!PIN)return;saveState();}
+  if(overrideText===undefined) inp.value="";
+  pendingImgs=[]; updateImgBadge();
+  const targetProj=curProj;
+  if(!msgs[targetProj]) msgs[targetProj]=[];
+  if(!silent){
+    let disp=txt||(imgs.length>1?`[傳送 ${imgs.length} 張圖片]`:"[傳送圖片]");
+    if(txt && imgs.length>0) disp+=` (+${imgs.length}圖)`;
+    msgs[targetProj].push({r:"u",t:disp});
+  }
+  msgs[targetProj].push({r:"b",t:"⏳ 處理中...",tmp:true});
+  renderMsgs();
+  try{
+    const res=await fetch("/genie/api/chat",{
+      method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({pin:PIN,text:txt,imgs:imgs,proj:targetProj})
     });
-    let d = await r.json();
-    stopTick();
-    let rep = d.reply || "⚠️ 無回應";
-    waitBubble.innerText = rep;
-    bObj.text = rep;
-    p.msgs.push(bObj);
-    if(p.id === "record") saveRecordLocal(p.msgs);
-  } catch(e) {
-    stopTick();
-    waitBubble.innerText = e.name === "AbortError" ? "⚠️ 回應超過 55 秒，請再試一次。" : ("⚠️ 網絡錯誤：" + e.message);
-  } finally {
-    clearTimeout(timer);
-    isSending = false;
-    document.getElementById("sendBtn").disabled = false;
-    let c = document.getElementById("chat");
-    c.scrollTop = c.scrollHeight;
+    const d=await res.json();
+    msgs[targetProj]=msgs[targetProj].filter(m=>!m.tmp);
+    if(res.status===401){
+      PIN="";saveState();
+      msgs[targetProj].push({r:"b",t:"❌ PIN 碼錯誤，請重新發送並輸入正確 PIN。"});
+    }else{
+      msgs[targetProj].push({r:"b",t:d.reply||"⚠️ 無回應"});
+    }
+    saveState(); renderMsgs();
+  }catch(e){
+    msgs[targetProj]=msgs[targetProj].filter(m=>!m.tmp);
+    msgs[targetProj].push({r:"b",t:"⚠️ 連線失敗："+e.message});
+    renderMsgs();
   }
 }
 """
@@ -1628,108 +1566,83 @@ async function sendPayload(t, b64s){
 
 
 # === [PART 7B/9] START ===
-# 【功能備註】前端核心引擎（B段：雲端數據同步、內建專案管理彈窗與建立/改名/刪除邏輯）
-HTML_JS_1B = r"""
-function closeModal(){
-  let m = document.getElementById("projModal");
-  if(m) m.style.display = "none";
-}
-
-async function createNewProject(){
-  let name = prompt("請輸入新專案名稱：");
-  if(!name || !name.trim()) return;
-  let newProj = {id: "proj_" + Date.now(), name: name.trim(), mode: "custom", core: "", msgs: []};
-  try {
-    let r = await fetch("/api/new_proj", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({pin: pin, proj: newProj})
-    });
-    let d = await r.json();
-    if(!r.ok || !d.ok) throw new Error(d.error || "建立失敗");
-    projects[newProj.id] = newProj;
-    closedTabs = closedTabs.filter(x => x !== newProj.id);
-    localStorage.setItem("butler_closed_tabs", JSON.stringify(closedTabs));
-    curId = newProj.id;
-    closeModal(); renderTabs(); renderChat();
-  } catch(e) {
-    alert("❌ 建立失敗：" + e.message);
-  }
-}
-
-async function renameProject(pid, oldName){
-  let newName = prompt("請輸入新的專案名稱：", oldName);
-  if(!newName || !newName.trim() || newName.trim() === oldName) return;
-  try {
-    let r = await fetch("/api/rename_proj", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({pin: pin, id: pid, name: newName.trim()})
-    });
-    let d = await r.json();
-    if(!r.ok || !d.ok) throw new Error(d.error || "改名失敗");
-    if(projects[pid]) projects[pid].name = newName.trim();
-    renderTabs();
-    if(curId === pid) renderChat();
-    openProjectManager();
-  } catch(e) {
-    alert("❌ 改名失敗：" + e.message);
-  }
-}
-
-function openProjectManager(){
-  let m = document.getElementById("projModal");
-  let list = document.getElementById("projList");
-  if(!m || !list){ createNewProject(); return; }
-  list.innerHTML = "";
-
-  let newBtn = document.createElement("button");
-  newBtn.className = "new-btn";
-  newBtn.innerText = "➕ 建立新專案 (New Project)";
-  newBtn.onclick = createNewProject;
-  list.appendChild(newBtn);
-
-  let customs = Object.values(projects).filter(p => !["record", "advisor", "ocr"].includes(p.id));
-  if(!customs.length){
-    let empty = document.createElement("div");
-    empty.style.cssText = "text-align:center;color:#94a3b8;font-size:13px;padding:12px 0";
-    empty.innerText = "目前尚未建立自訂專案";
-    list.appendChild(empty);
-  } else {
-    customs.forEach(p => {
-      let item = document.createElement("div");
-      item.className = "p-item";
-      let info = document.createElement("div");
-      info.className = "p-info";
-      info.onclick = () => {
-        closedTabs = closedTabs.filter(x => x !== p.id);
-        localStorage.setItem("butler_closed_tabs", JSON.stringify(closedTabs));
-        curId = p.id; closeModal(); renderTabs(); renderChat();
-      };
-      let title = document.createElement("div");
-      title.className = "p-title";
-      title.innerText = p.name + (closedTabs.includes(p.id) ? "（已收起）" : "");
-      let sub = document.createElement("div");
-      sub.className = "p-sub";
-      sub.innerText = p.core ? ("🧠 " + p.core.split("\n").join(" ").slice(0, 40)) : "一般自訂對話專案";
-      info.appendChild(title); info.appendChild(sub);
-
-      let acts = document.createElement("div");
-      acts.className = "p-acts";
-      let renBtn = document.createElement("button");
-      renBtn.className = "p-btn";
-      renBtn.innerText = "改名";
-      renBtn.onclick = () => renameProject(p.id, p.name);
-      let delBtn = document.createElement("button");
-      delBtn.className = "p-btn del";
-      delBtn.innerText = "刪除";
-      delBtn.onclick = async () => { curId = p.id; await deleteCurrentProject(); openProjectManager(); };
-      acts.appendChild(renBtn); acts.appendChild(delBtn);
-      item.appendChild(info); item.appendChild(acts);
-      list.appendChild(item);
+# 【功能備註】前端雙排分頁與視窗渲染邏輯（固定分頁、Proj列、To-Do與Tools卡片介面）（B段）
+HTML_JS_TABS = """
+function renderTabs(){
+  const fix=$("fixedTabs"), prj=$("projTabs");
+  if(!fix||!prj) return;
+  fix.innerHTML=""; prj.innerHTML="";
+  ["紀錄","純Chat","To-Do","Tools"].forEach(p=>{
+    const b=document.createElement("button");
+    b.className="tab"+(curProj===p?" active":"");
+    b.textContent=(p==="紀錄")?"📝 紀錄":(p==="純Chat")?"💬 Chat":(p==="To-Do")?"✅ To-Do":"🏷️ Tools";
+    b.onclick=()=>switchProj(p);
+    fix.appendChild(b);
+  });
+  const dyn=projs.filter(p=>!["紀錄","純Chat","To-Do","Tools"].includes(p));
+  if(dyn.length===0){
+    const hint=document.createElement("span");
+    hint.style.cssText="font-size:12px;color:#64748b;padding:0 6px;white-space:nowrap";
+    hint.textContent="Proj：按右方 + 新增";
+    prj.appendChild(hint);
+  }else{
+    dyn.forEach(p=>{
+      const b=document.createElement("button");
+      b.className="tab"+(curProj===p?" active":"");
+      b.textContent=p;
+      b.onclick=()=>switchProj(p);
+      prj.appendChild(b);
     });
   }
-  m.style.display = "flex";
+  const add=document.createElement("button");
+  add.className="tab add";
+  add.textContent="+ Proj";
+  add.onclick=addProj;
+  prj.appendChild(add);
+  updateBars();
+}
+function updateBars(){
+  const isRec=(curProj==="紀錄");
+  const isTodo=(curProj==="To-Do");
+  const isTools=(curProj==="Tools");
+  const isDyn=!["紀錄","純Chat","To-Do","Tools"].includes(curProj);
+  const act=$("actBar"), inp=$("inpBar"), sum=$("sumDrawer"), tgl=$("sumToggleBtn");
+  const chat=$("chat"), tv=$("todoView"), gv=$("tagView");
+  if(act) act.style.display=isRec?"flex":"none";
+  if(tgl) tgl.style.display=isRec?"inline-flex":"none";
+  if(sum) sum.style.display=(isRec && sumOpen)?"flex":"none";
+  if(inp) inp.style.display=(isTodo||isTools)?"none":"flex";
+  if(chat) chat.style.display=(isTodo||isTools)?"none":"flex";
+  if(tv) tv.style.display=isTodo?"flex":"none";
+  if(gv) gv.style.display=isTools?"flex":"none";
+  const delBtn=$("delProjBtn");
+  if(delBtn) delBtn.style.display=isDyn?"inline-flex":"none";
+  const coreBtn=$("coreProjBtn");
+  if(coreBtn) coreBtn.style.display=isDyn?"inline-flex":"none";
+  if(isTodo && typeof renderTodos==="function") renderTodos();
+  if(isTools && typeof renderTags==="function") renderTags();
+}
+function renderMsgs(){
+  const box=$("chat"); if(!box) return;
+  box.innerHTML="";
+  const list=msgs[curProj]||[];
+  if(list.length===0){
+    const empty=document.createElement("div");
+    empty.className="msg b";
+    if(curProj==="紀錄") empty.textContent="👋 你好！可直接輸入飲食、支出、體脂、護膚或庫存，或點下方快捷鍵。";
+    else if(curProj==="純Chat") empty.textContent="💬 純對話模式（不會寫入生活紀錄表）。有任何問題隨時問我！";
+    else empty.textContent=`📂 專案「${curProj}」工作區\n• 點上方「🧠 Core」設定長期背景與專屬連結\n• 重要對話加入「⭐ 保留」即可自動同步至雲端記憶`;
+    box.appendChild(empty);
+    return;
+  }
+  list.forEach((m,idx)=>{
+    const d=document.createElement("div");
+    d.className="msg "+(m.r==="u"?"u":"b");
+    if(typeof formatMsgWithActions==="function") formatMsgWithActions(d,m,idx);
+    else d.textContent=m.t;
+    box.appendChild(d);
+  });
+  box.scrollTop=box.scrollHeight;
 }
 """
 # === [PART 7B/9] END ===
@@ -1737,201 +1650,38 @@ function openProjectManager(){
 
 
 # === [PART 7C/9] START ===
-# 【功能備註】前端核心引擎（C段：頂部固定4鍵含Proj、點擊Proj才展開專案膠囊列、專案五掣含Gemini直連佈局）
-HTML_JS_1C = r"""
-async function closeCurrentProject(){
-  let p = getProj(curId);
-  if(!p || ["record", "advisor", "todo"].includes(p.id)) return;
-  if(!closedTabs.includes(p.id)){
-    closedTabs.push(p.id);
-    localStorage.setItem("butler_closed_tabs", JSON.stringify(closedTabs));
-  }
-  curId = "record";
-  renderTabs(); renderChat();
+# 【功能備註】雲端專案同步與視窗切換（切換為純Cloud雲端模式：專案列表、Core與對話全由雲端載入）（C段）
+HTML_JS_SYNC = """
+function setActiveTab(idx){
+  const p=projs[idx];
+  if(p) switchProj(p);
 }
-
-async function deleteCurrentProject(){
-  let p = getProj(curId);
-  if(!p || ["record", "advisor", "todo"].includes(p.id)) return;
-  let ok = true;
-  try { ok = confirm("⚠️ 確定要徹底刪除專案「" + p.name + "」及其所有雲端資料嗎？此操作無法還原！"); } catch(e) { ok = true; }
-  if(!ok) return;
-  try {
-    let r = await fetch("/api/delete_proj", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({pin: pin, id: p.id})
-    });
-    let d = await r.json();
-    if(!r.ok || !d.ok) throw new Error(d.error || "刪除失敗");
-    closedTabs = closedTabs.filter(x => x !== p.id);
-    localStorage.setItem("butler_closed_tabs", JSON.stringify(closedTabs));
-    delete projects[p.id];
-    curId = "record";
-    renderTabs(); renderChat();
-  } catch(e) {
-    alert("❌ 刪除失敗：" + e.message);
-  }
-}
-
-async function loadAll(keepCur = false){
-  let chatBox = document.getElementById("chat");
-  if(chatBox) chatBox.innerHTML = "";
-  let loadBubble = addMsg("⏳ 正在連線並同步雲端數據...", "b");
-  let stopLoadTick = startTicker(loadBubble, "⏳ 正在連線並同步雲端數據...");
-  let ctrl = new AbortController();
-  let timer = setTimeout(() => ctrl.abort(), 25000);
-  try {
-    let r = await fetch("/api/dash?pin=" + encodeURIComponent(pin), {signal: ctrl.signal, cache: "no-store"});
-    clearTimeout(timer);
-    stopLoadTick();
-    if(r.status === 401){
-      localStorage.removeItem("butler_pin");
-      let inputPin = prompt("請輸入專屬 PIN 密碼：");
-      if(inputPin){ pin = inputPin.trim(); localStorage.setItem("butler_pin", pin); return loadAll(keepCur); }
-      loadBubble.innerText = "🔒 需要輸入正確 PIN 密碼才能存取，請重新整理頁面。";
-      return;
+async function syncDash(){
+  if(!PIN) return;
+  try{
+    const res=await fetch("/genie/api/dash?pin="+encodeURIComponent(PIN));
+    if(!res.ok) return;
+    const d=await res.json();
+    if(Array.isArray(d.projects)){
+      const fixed=["紀錄","純Chat","To-Do","Tools"];
+      const dyn=d.projects.map(x=>typeof x==="string"?x:(x.name||"")).filter(x=>x && !fixed.includes(x));
+      projs=[...fixed, ...dyn];
+      if(!projs.includes(curProj)) curProj="紀錄";
+      if(typeof projMeta==="object"){
+        d.projects.forEach(x=>{
+          if(x && typeof x==="object" && x.name){
+            projMeta[x.name]={core:x.core||"",url:x.url||""};
+            if(Array.isArray(x.msgs)) msgs[x.name]=x.msgs;
+          }
+        });
+      }
+      saveState(); renderTabs(); renderMsgs();
     }
-    let d = await r.json();
-    if(!r.ok) throw new Error(d.error || ("HTTP " + r.status));
-    projects = d.projects || {};
-    if(projects.record){
-      try {
-        let savedRec = JSON.parse(localStorage.getItem("butler_record_recent") || "[]");
-        if(Array.isArray(savedRec) && savedRec.length) projects.record.msgs = savedRec.slice(-10);
-      } catch(e) {}
-    }
-    if(!keepCur || (curId !== "todo" && !getProj(curId))) curId = "record";
-    renderTabs(); renderChat(); loadCloudTags();
-  } catch(e) {
-    clearTimeout(timer);
-    stopLoadTick();
-    let reason = e.name === "AbortError" ? "連線超過 25 秒（後端或 Google Sheets 喚醒中）" : e.message;
-    loadBubble.innerText = "⚠️ 載入失敗：" + reason;
-    let bar = document.getElementById("chips"), actBar = document.getElementById("actBar");
-    if(bar){ bar.style.display = "flex"; bar.innerHTML = ""; bar.appendChild(makeChip("🔄 重連", () => loadAll(false), "ok")); }
-    if(actBar) actBar.classList.remove("top-bd");
-  }
+  }catch(e){}
 }
-
-function renderTabs(){
-  let fixedBox = document.getElementById("fixedTabs");
-  let projBox = document.getElementById("projTabs");
-  fixedBox.innerHTML = "";
-  projBox.innerHTML = "";
-
-  const shortLabels = {record: "📝 Record", advisor: "💬 Chat"};
-  ["record", "advisor"].forEach(fid => {
-    let fp = getProj(fid);
-    if(fp){
-      let b = document.createElement("button");
-      b.className = "tab" + (fp.id === curId ? " active" : "");
-      b.innerText = shortLabels[fp.id] || fp.name;
-      b.onclick = () => { curId = fp.id; renderTabs(); renderChat(); };
-      fixedBox.appendChild(b);
-    }
-  });
-
-  let tdTab = document.createElement("button");
-  tdTab.className = "tab" + (curId === "todo" ? " active" : "");
-  tdTab.innerText = "📌 To-Do";
-  tdTab.onclick = () => { curId = "todo"; renderTabs(); renderChat(); };
-  fixedBox.appendChild(tdTab);
-
-  let customProjs = Object.values(projects).filter(p => !["record", "advisor", "ocr", "todo"].includes(p.id) && !closedTabs.includes(p.id));
-  let isProjMode = !["record", "advisor", "todo"].includes(curId);
-
-  let projTab = document.createElement("button");
-  projTab.className = "tab" + (isProjMode ? " active" : "");
-  projTab.innerText = "📂 Proj";
-  projTab.onclick = () => {
-    if(customProjs.length){
-      curId = customProjs[0].id;
-      renderTabs(); renderChat();
-    } else {
-      openProjectManager();
-    }
-  };
-  fixedBox.appendChild(projTab);
-
-  if(!isProjMode){
-    projBox.style.display = "none";
-    return;
-  }
-
-  projBox.style.display = "flex";
-  let add = document.createElement("button");
-  add.className = "tab add";
-  add.innerText = "➕ Project";
-  add.onclick = openProjectManager;
-  projBox.appendChild(add);
-
-  customProjs.forEach(p => {
-    let b = document.createElement("button");
-    b.className = "tab" + (p.id === curId ? " active" : "");
-    b.innerText = p.name;
-    b.onclick = () => { curId = p.id; renderTabs(); renderChat(); };
-    projBox.appendChild(b);
-  });
-}
-
-function makeChip(label, onclickFn, extraClass){
-  let btn = document.createElement("button");
-  btn.className = "chip" + (extraClass ? " " + extraClass : "");
-  btn.innerText = label;
-  btn.onclick = (e) => onclickFn(e.currentTarget);
-  return btn;
-}
-
-function runSummary(cmd){
-  let bar = document.getElementById("chips"), actBar = document.getElementById("actBar");
-  bar.style.display = "none";
-  if(actBar) actBar.classList.add("top-bd");
-  quick(cmd);
-}
-
-function renderChat(){
-  let c = document.getElementById("chat"), tdView = document.getElementById("todoView");
-  let bar = document.getElementById("chips"), td = document.getElementById("tagDrawer"), actBar = document.getElementById("actBar"), actBtns = document.getElementById("actBtns"), inpBar = document.getElementById("inpBar");
-  bar.style.display = "none";
-  if(td) td.style.display = "none";
-  if(curId === "todo"){
-    c.style.display = "none";
-    actBar.style.display = "none";
-    if(inpBar) inpBar.style.display = "none";
-    tdView.style.display = "flex";
-    openTodoModal();
-    return;
-  }
-  tdView.style.display = "none";
-  c.style.display = "flex";
-  actBar.style.display = "flex";
-  actBar.classList.add("top-bd");
-  if(inpBar) inpBar.style.display = "flex";
-
-  let p = getProj(curId) || getProj("record");
-  if(!p) return;
-  c.innerHTML = ""; bar.innerHTML = ""; actBtns.innerHTML = "";
-  let welcome = "";
-  if(p.id === "record") welcome = "👋 Record 模式";
-  else if(p.id === "advisor") welcome = "💬 請講！";
-  else welcome = "💬 專案「" + p.name + "」" + (p.core ? "\n🧠 Core：" + p.core : " 有咩幫到你");
-
-  addMsg(welcome, "b");
-  (p.msgs || []).forEach(m => addMsg(m.text, m.role, m));
-
-  if(p.id === "record"){
-    renderTagDrawer();
-    actBtns.appendChild(makeChip("🧰 Tools", toggleTagDrawer, ""));
-    actBtns.appendChild(makeChip("✅ OK", () => quick("ok"), "ok"));
-    actBtns.appendChild(makeChip("🗑️ Del", () => quick("取消"), ""));
-  } else if(p.id !== "advisor"){
-    actBtns.appendChild(makeChip("✨ Gemini", openBoundGemini, "ok"));
-    actBtns.appendChild(makeChip("🧠 Core", openCoreModal, ""));
-    actBtns.appendChild(makeChip("🧹 Clear", clearProjectUnstarred, ""));
-    actBtns.appendChild(makeChip("📁 Close", closeCurrentProject, ""));
-    actBtns.appendChild(makeChip("🗑️ Delete", deleteCurrentProject, "danger"));
-  }
+function switchProj(p){
+  curProj=p; saveState(); renderTabs(); renderMsgs();
+  if(typeof renderQuickTags==="function") renderQuickTags(p);
 }
 """
 # === [PART 7C/9] END ===
@@ -1940,66 +1690,49 @@ function renderChat(){
 
 
 
+
 # === [PART 7D/9] START ===
-# 【功能備註】前端核心引擎（D1段：由獨立模組 todo_module、tag_module 與 proj_module 安全注入前端引擎）
+# 【功能備註】外部功能模組匯入（共用 todo_module、tag_module 與專屬 genie_proj_module）與核心組裝（D段）
 from todo_module import TODO_JS
 from tag_module import TAG_JS
-from proj_module import PROJ_JS
-HTML_JS_1D1 = f"\nwindow.eval({json.dumps(TODO_JS + chr(10) + TAG_JS + chr(10) + PROJ_JS)});\n"
+from genie_proj_module import PROJ_JS
+
+HTML_JS_MODULES = TODO_JS + "\n" + TAG_JS + "\n" + PROJ_JS + "\n" + HTML_JS_CORE + "\n" + HTML_JS_TABS + "\n" + HTML_JS_SYNC
 # === [PART 7D/9] END ===
 
-
-
-
 # === [PART 7E/9] START ===
-# 【功能備註】前端核心引擎（E段：To-Do雲端載入與新增、Android PWA Service Worker註冊與啟動loadAll）
-HTML_JS_1E = r"""
-async function openTodoModal(){
-  let box = document.getElementById("todoList"), hd = document.getElementById("todoHdTitle");
-  let now = new Date();
-  let wks = ["星期日","星期一","星期二","星期三","星期四","星期五","星期六"];
-  let ymd = now.getFullYear() + "-" + String(now.getMonth() + 1).padStart(2, "0") + "-" + String(now.getDate()).padStart(2, "0");
-  if(hd) hd.innerText = "📌 To-Do " + ymd + " " + wks[now.getDay()];
-  box.innerHTML = "⏳ 載入中...";
-  try {
-    let r = await fetch("/api/todos?pin=" + encodeURIComponent(pin || ""));
-    let d = await r.json();
-    renderTodoItems(d.todos || []);
-  } catch(e) { box.innerHTML = "⚠️ 載入失敗：" + e.message; }
+# 【功能備註】前端初始化boot()、雲端To-Do與Tools背景同步、ServiceWorker註冊及HTML_APP組合（E段）
+HTML_JS_BOOT = """
+async function syncTodos(){
+  if(!PIN) return;
+  try{
+    const res=await fetch("/genie/api/todos?pin="+encodeURIComponent(PIN));
+    if(res.ok){const d=await res.json();if(Array.isArray(d.todos)){todos=d.todos;saveState();if(curProj==="To-Do"&&typeof renderTodos==="function")renderTodos();}}
+  }catch(e){}
 }
-async function addTodoInModal(){
-  let inp = document.getElementById("tdInp"), btn = document.getElementById("tdAddBtn"), val = inp.value.trim();
-  if(!val || btn.disabled) return;
-  btn.disabled = true; let sec = 0; btn.innerText = "⏳ 0s";
-  let iv = setInterval(() => { sec++; btn.innerText = "⏳ " + sec + "s"; }, 1000);
-  try {
-    let r = await fetch("/api/todo_add", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({pin: pin, text: val})
-    });
-    let d = await r.json();
-    clearInterval(iv); btn.disabled = false; btn.innerText = "➕ 新增";
-    if(!r.ok || d.error) throw new Error(d.error || "新增失敗");
-    inp.value = "";
-    renderTodoItems(d.todos || []);
-  } catch(e) { clearInterval(iv); btn.disabled = false; btn.innerText = "➕ 新增"; alert("⚠️ " + e.message); }
+async function syncTags(){
+  if(!PIN) return;
+  try{
+    const res=await fetch("/genie/api/tags?pin="+encodeURIComponent(PIN));
+    if(res.ok){const d=await res.json();if(Array.isArray(d.tags)){tags=d.tags;saveState();if(curProj==="Tools"&&typeof renderTags==="function")renderTags();if(typeof renderQuickTags==="function")renderQuickTags(curProj);}}
+  }catch(e){}
 }
-
-if("serviceWorker" in navigator){
-  window.addEventListener("load", () => {
-    navigator.serviceWorker.register("/sw.js").catch(() => {});
-  });
+function clearMsgs(){
+  if(!confirm("確定清空目前分頁的畫面對話？")) return;
+  msgs[curProj]=[]; saveState(); renderMsgs();
 }
-
-loadAll(false);
-</script>
-</body>
-</html>
+function boot(){
+  if(!PIN){PIN=prompt("請輸入 Genie PIN 碼：")||"";if(PIN)saveState();}
+  renderTabs(); renderMsgs();
+  if(typeof renderQuickTags==="function") renderQuickTags(curProj);
+  syncDash(); syncTodos(); syncTags();
+  if("serviceWorker" in navigator){navigator.serviceWorker.register("/genie/sw.js").catch(()=>{});}
+}
+boot();
+</script></div></body></html>
 """
 
-HTML_JS_1 = HTML_JS_1A + HTML_JS_1B + HTML_JS_1C + HTML_JS_1D1 + HTML_JS_1E
-HTML_APP = HTML_HEAD + HTML_JS_1
+HTML_APP = HTML_CSS_BASE + HTML_CSS_PC + HTML_BODY + HTML_JS_MODULES + HTML_JS_BOOT
 # === [PART 7E/9] END ===
 
 
