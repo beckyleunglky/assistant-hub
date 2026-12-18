@@ -1,0 +1,7 @@
+flask
+requests
+google-genai
+pytz
+gunicorn
+gspread
+python-dotenv
