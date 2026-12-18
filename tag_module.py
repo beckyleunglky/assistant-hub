@@ -1,358 +1,176 @@
-# === [TAG_MODULE 1/4] START ===
-# 【功能備註】Genie 獨立自訂快捷 Tag 模組（第1段：Google Sheets tags 5欄雲端讀寫與分類支援）
-import time
-from datetime import datetime
-import pytz
-from flask import Blueprint, request, jsonify
+# === [TAG_MODULE 1/2] START ===
+# 功能：Tag 常用指令捷徑模組 - 後端 API、樣式 (TAG_CSS) 與管理彈窗 (TAG_HTML)
+import threading
+from flask import request, jsonify
 
-tag_bp = Blueprint("tag_bp", __name__)
+def init_tag_module(app, check_pin_func, call_gas_func):
+    def ensure_tag_sheet():
+        try:
+            call_gas_func({"action": "init_tag_sheet"}, method="POST")
+        except Exception as e:
+            print("Tag sheet init error:", e)
 
-def _get_tags_ws(sh):
-    from main import get_ws_ci
-    ws = get_ws_ci(sh, "tags")
-    if not ws:
-        ws = sh.add_worksheet(title="tags", rows=500, cols=5)
-        ws.append_row(["TagID", "Tag名稱", "預設欄位模板", "建立時間", "分類"], value_input_option="USER_ENTERED")
-    return ws
+    threading.Thread(target=ensure_tag_sheet, daemon=True).start()
 
-def get_cloud_tags(sh=None):
-    from main import get_sheet, col_val
-    sh = sh or get_sheet()
-    ws = _get_tags_ws(sh)
-    rows = ws.get_all_values()
-    out = list()
-    for idx, r in enumerate(rows[1:], start=2):
-        tid = col_val(r, 0)
-        name = col_val(r, 1)
-        tpl = col_val(r, 2)
-        cat = col_val(r, 4) or "一般"
-        if not tid or not name or tid.startswith("TagID"):
-            continue
-        out.append({"row_index": idx, "id": tid, "name": name, "template": tpl, "category": cat})
-    return out
+    @app.route("/api/tags/list", methods=["POST"])
+    def tags_list():
+        data = request.json or {}
+        if not check_pin_func(data.get("pin", "")):
+            return jsonify({"status": "unauthorized"}), 401
+        return jsonify(call_gas_func({"action": "get_tags"}, method="GET"))
 
-def save_cloud_tag(tid, name, tpl, cat="一般"):
-    from main import get_sheet, col_val, invalidate_sheet_cache
-    sh = get_sheet()
-    ws = _get_tags_ws(sh)
-    rows = ws.get_all_values()
-    hk_now = datetime.now(pytz.timezone("Asia/Hong_Kong")).strftime("%Y-%m-%d %H:%M")
-    cat_clean = str(cat or "一般").strip() or "一般"
-    for idx, r in enumerate(rows[1:], start=2):
-        if col_val(r, 0) == tid:
-            ws.update_cell(idx, 2, name)
-            ws.update_cell(idx, 3, tpl)
-            ws.update_cell(idx, 5, cat_clean)
-            invalidate_sheet_cache("tags")
-            return get_cloud_tags(sh)
-    new_id = tid or f"tag_{int(time.time() * 1000)}"
-    ws.append_row([new_id, name, tpl, hk_now, cat_clean], value_input_option="USER_ENTERED")
-    invalidate_sheet_cache("tags")
-    return get_cloud_tags(sh)
+    @app.route("/api/tags/add", methods=["POST"])
+    def tags_add():
+        data = request.json or {}
+        if not check_pin_func(data.get("pin", "")):
+            return jsonify({"status": "unauthorized"}), 401
+        return jsonify(call_gas_func({"action": "add_tag", "label": data.get("label", ""), "prompt": data.get("prompt", "")}, method="POST"))
 
-def delete_cloud_tag(tid):
-    from main import get_sheet, col_val, invalidate_sheet_cache
-    sh = get_sheet()
-    ws = _get_tags_ws(sh)
-    rows = ws.get_all_values()
-    to_del = [idx for idx, r in enumerate(rows[1:], start=2) if col_val(r, 0) == tid]
-    for idx in reversed(to_del):
-        ws.delete_rows(idx)
-    invalidate_sheet_cache("tags")
-    return get_cloud_tags(sh)
-# === [TAG_MODULE 1/4] END ===
+    @app.route("/api/tags/delete", methods=["POST"])
+    def tags_delete():
+        data = request.json or {}
+        if not check_pin_func(data.get("pin", "")):
+            return jsonify({"status": "unauthorized"}), 401
+        return jsonify(call_gas_func({"action": "delete_tag", "row": data.get("row")}, method="POST"))
 
+TAG_CSS = """
+.quick-tags-bar { display: flex; gap: 6px; padding: 6px 12px 2px 12px; overflow-x: auto; white-space: nowrap; align-items: center; max-width: 820px; margin: 0 auto; width: 100%; box-sizing: border-box; }
+.quick-tags-bar::-webkit-scrollbar { height: 2px; }
+.q-tag-chip { padding: 4px 11px; border-radius: 14px; border: 1px solid #FDE68A; background: #FFFBEB; color: #92400E; font-size: 12px; font-weight: 600; cursor: pointer; transition: all 0.15s; flex-shrink: 0; }
+.q-tag-chip:hover { background: #FEF3C7; border-color: #F59E0B; }
+.q-tag-manage { padding: 4px 9px; border-radius: 14px; border: 1px dashed #D97706; background: transparent; color: #B45309; font-size: 11.5px; font-weight: 700; cursor: pointer; flex-shrink: 0; }
+.tag-list-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid #FDE68A; border-radius: 8px; background: #FFFDF7; margin-bottom: 6px; }
+"""
 
+TAG_HTML = """
+<div id="tagManageModal" class="modal-overlay" onclick="if(event.target===this) closeModal('tagManageModal')">
+    <div class="modal-card" style="max-width:480px; width:92%; background:#FFFBF0; border:1px solid #FDE68A;">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+            <h3 style="margin:0; font-size:16px; color:#78350F;">🏷️ 管理快捷指令標籤</h3>
+            <button class="proj-mini-btn" onclick="closeModal('tagManageModal')" style="background:#FEE2E2; color:#991B1B; border:none;">✕</button>
+        </div>
+        <div style="display:flex; flex-direction:column; gap:8px; margin-bottom:14px; background:#FFF8E7; padding:10px; border-radius:10px; border:1px solid #FDE68A;">
+            <input type="text" id="newTagLabel" class="proj-input" placeholder="按鈕顯示名稱 (例: 📅 今日行程)">
+            <input type="text" id="newTagPrompt" class="proj-input" placeholder="點擊後帶入的指令 (例: 幫我查詢今天的所有行事曆與待辦)">
+            <button onclick="addQuickTag()" style="padding:8px; border-radius:8px; border:none; background:#F59E0B; color:white; font-weight:700; cursor:pointer;">+ 新增快捷標籤</button>
+        </div>
+        <div id="tagManageList" style="max-height:260px; overflow-y:auto;"></div>
+    </div>
+</div>
+"""
+# === [TAG_MODULE 1/2] END ===
 
-# === [TAG_MODULE 2/4] START ===
-# 【功能備註】Genie 獨立自訂快捷 Tag 模組（第2段：/api/tags 讀取、含分類新增修改與刪除路由）
-@tag_bp.route("/api/tags")
-def api_tags():
-    from main import check_pin
-    if not check_pin(request.args.get("pin")):
-        return jsonify({"error": "Unauthorized"}), 401
-    try:
-        return jsonify({"tags": get_cloud_tags()})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-@tag_bp.route("/api/tag_save", methods=["POST"])
-def api_tag_save():
-    from main import check_pin
-    data = request.get_json(silent=True) or {}
-    if not check_pin(data.get("pin")):
-        return jsonify({"error": "Unauthorized"}), 401
-    tid = str(data.get("id", "")).strip()
-    name = str(data.get("name", "")).strip()
-    tpl = str(data.get("template", "")).strip()
-    cat = str(data.get("category", "一般")).strip() or "一般"
-    if not name or not tpl:
-        return jsonify({"error": "請填寫 Tag 名稱及預設模板"}), 400
-    try:
-        return jsonify({"tags": save_cloud_tag(tid, name, tpl, cat)})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-@tag_bp.route("/api/tag_delete", methods=["POST"])
-def api_tag_delete():
-    from main import check_pin
-    data = request.get_json(silent=True) or {}
-    if not check_pin(data.get("pin")):
-        return jsonify({"error": "Unauthorized"}), 401
-    tid = str(data.get("id", "")).strip()
-    if not tid:
-        return jsonify({"error": "缺少 Tag ID"}), 400
-    try:
-        return jsonify({"tags": delete_cloud_tag(tid)})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-# === [TAG_MODULE 2/4] END ===
-
-
-
-# === [TAG_MODULE 3/4] START ===
-# 【功能備註】Genie 獨立快捷工具模組（第3段：前端 TAG_JS 雲端同步、Stat融入分類列與光標填入）
+# === [TAG_MODULE 2/2] START ===
+# 功能：Tag 常用指令捷徑模組 - 前端互動邏輯 (TAG_JS，已對齊 /genie API 前綴)
 TAG_JS = """
-let customTags = new Array();
-let tagManageMode = false;
-let selectedTagCat = "全部";
-const STAT_TOOLS = [
-  {name: "🥗 Diet", cmd: "Diet"},
-  {name: "🩺 Body", cmd: "Body"},
-  {name: "💸 Expense", cmd: "Expense"},
-  {name: "✨ Skin", cmd: "Skin"},
-  {name: "📦 Stock", cmd: "Inventory"}
+let quickTagsCache = [
+    { row: null, label: '📅 今日行程', prompt: '幫我列出今天的行事曆與待辦事項' },
+    { row: null, label: '📊 專案總覽', prompt: '幫我總結目前所有進行中專案的進度' },
+    { row: null, label: '💡 靈感整理', prompt: '幫我把剛才的想法整理成結構化筆記並存入 Google Docs' }
 ];
-try { customTags = JSON.parse(localStorage.getItem("butler_custom_tags") || "[]"); } catch(e) { customTags = new Array(); }
 
-async function loadCloudTags(){
-  try {
-    let r = await fetch("/api/tags?pin=" + encodeURIComponent(pin || ""), {cache: "no-store"});
-    if(!r.ok) return;
-    let d = await r.json();
-    if(Array.isArray(d.tags)){
-      customTags = d.tags;
-      try { localStorage.setItem("butler_custom_tags", JSON.stringify(customTags)); } catch(e) {}
-      let m = document.getElementById("tagModal");
-      if(m && m.style.display === "flex") renderTagGrid();
+async function loadQuickTags() {
+    renderQuickTagsBar();
+    try {
+        const res = await fetch('/genie/api/tags/list', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pin: currentPin })
+        });
+        const data = await res.json();
+        if (data.status === 'success' && Array.isArray(data.tags)) {
+            if (data.tags.length > 0) {
+                quickTagsCache = data.tags;
+            }
+            renderQuickTagsBar();
+            renderTagManageList();
+        }
+    } catch (e) { console.error('Load tags error:', e); }
+}
+
+function renderQuickTagsBar() {
+    const bar = document.getElementById('quickTagsBar');
+    if (!bar) return;
+    let html = '';
+    quickTagsCache.forEach((t, idx) => {
+        html += `<button class="q-tag-chip" onclick="applyQuickTag(${idx})">${escapeHtml(t.label)}</button>`;
+    });
+    html += `<button class="q-tag-manage" onclick="openTagManageModal()">⚙️ 標籤</button>`;
+    bar.innerHTML = html;
+}
+
+function applyQuickTag(idx) {
+    const t = quickTagsCache[idx];
+    if (!t) return;
+    const input = document.getElementById('userInput');
+    if (input) {
+        input.value = t.prompt;
+        input.focus();
     }
-  } catch(e) {}
 }
 
-function toggleTagDrawer(){
-  let m = document.getElementById("tagModal");
-  if(!m) return;
-  if(m.style.display === "flex"){ closeTagModal(); return; }
-  tagManageMode = false;
-  openTagManager();
+function openTagManageModal() {
+    document.getElementById('tagManageModal').style.display = 'flex';
+    renderTagManageList();
 }
 
-function applyCustomTag(tpl){
-  closeTagModal();
-  let inp = document.getElementById("txt");
-  if(!inp) return;
-  inp.value = tpl;
-  inp.focus();
-  let pos = tpl.indexOf("：");
-  if(pos === -1) pos = tpl.indexOf(":");
-  if(pos !== -1) inp.setSelectionRange(pos + 1, pos + 1);
+function renderTagManageList() {
+    const listEl = document.getElementById('tagManageList');
+    if (!listEl) return;
+    const customTags = quickTagsCache.filter(t => t.row !== null && t.row !== undefined);
+    if (customTags.length === 0) {
+        listEl.innerHTML = '<div style="text-align:center; color:#9CA3AF; font-size:12px; padding:16px;">目前顯示預設標籤，新增自訂標籤後將同步至 Google Sheets</div>';
+        return;
+    }
+    let html = '';
+    customTags.forEach(t => {
+        html += `<div class="tag-list-item">
+            <div style="min-width:0; flex:1;">
+                <div style="font-weight:700; font-size:13px; color:#78350F;">${escapeHtml(t.label)}</div>
+                <div style="font-size:11.5px; color:#6B7280; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(t.prompt)}</div>
+            </div>
+            <button class="proj-mini-btn" onclick="deleteQuickTag(${t.row})" style="color:#DC2626;">🗑️</button>
+        </div>`;
+    });
+    listEl.innerHTML = html;
 }
 
-function renderTagDrawer(){
-  let td = document.getElementById("tagDrawer");
-  if(td) td.style.display = "none";
+async function addQuickTag() {
+    const label = document.getElementById('newTagLabel').value.trim();
+    const promptText = document.getElementById('newTagPrompt').value.trim();
+    if (!label || !promptText) { alert('請填寫名稱與指令內容'); return; }
+    try {
+        const res = await fetch('/genie/api/tags/add', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pin: currentPin, label: label, prompt: promptText })
+        });
+        const data = await res.json();
+        if (data.status === 'success') {
+            document.getElementById('newTagLabel').value = '';
+            document.getElementById('newTagPrompt').value = '';
+            await loadQuickTags();
+        } else {
+            alert('新增失敗：' + (data.message || '未知錯誤'));
+        }
+    } catch (e) { alert('連線錯誤'); }
 }
 
-function renderTagCatBar(){
-  let bar = document.getElementById("tagCatBar");
-  if(!bar) return;
-  let cats = ["全部", "📊 Stat"];
-  customTags.forEach(t => { let c = (t.category || "一般").trim(); if(c && !cats.includes(c)) cats.push(c); });
-  if(!cats.includes(selectedTagCat)) selectedTagCat = "全部";
-  bar.innerHTML = "";
-  cats.forEach(c => {
-    let b = document.createElement("button");
-    b.className = "chip" + (selectedTagCat === c ? " ok" : "");
-    b.style.cssText = "padding:4px 10px;font-size:12px;flex:0 0 auto";
-    b.innerText = c;
-    b.onclick = () => { selectedTagCat = c; renderTagGrid(); };
-    bar.appendChild(b);
-  });
+async function deleteQuickTag(row) {
+    if (!confirm('確定要刪除此快捷標籤嗎？')) return;
+    try {
+        const res = await fetch('/genie/api/tags/delete', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pin: currentPin, row: row })
+        });
+        const data = await res.json();
+        if (data.status === 'success') {
+            await loadQuickTags();
+        }
+    } catch (e) { alert('連線錯誤'); }
 }
 """
-# === [TAG_MODULE 3/4] END ===
+# === [TAG_MODULE 2/2] END ===
 
 
-
-
-
-
-# === [TAG_MODULE 4/4] START ===
-# 【功能備註】Genie 獨立快捷工具模組（第4段：前端 TAG_JS Tools網格視窗與精簡捷徑管理）
-TAG_JS += """
-function closeTagModal(){
-  let m = document.getElementById("tagModal");
-  if(m) m.style.display = "none";
-}
-
-async function addOrEditTag(existing){
-  let name = prompt("1/3 捷徑名稱：", existing ? existing.name : "");
-  if(name === null || !name.trim()) return;
-  let defCat = existing ? (existing.category || "一般") : (selectedTagCat !== "全部" && selectedTagCat !== "📊 Stat" ? selectedTagCat : "一般");
-  let cat = prompt("2/3 捷徑分類：", defCat);
-  if(cat === null) return;
-  let tpl = prompt("3/3 捷徑內容：", existing ? existing.template : "");
-  if(tpl === null || !tpl.trim()) return;
-  try {
-    let r = await fetch("/api/tag_save", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({pin: pin, id: existing ? existing.id : "", name: name.trim(), category: cat.trim() || "一般", template: tpl.trim()})
-    });
-    let d = await r.json();
-    if(!r.ok || d.error) throw new Error(d.error || "儲存失敗");
-    customTags = d.tags || new Array();
-    try { localStorage.setItem("butler_custom_tags", JSON.stringify(customTags)); } catch(e) {}
-    renderTagGrid();
-  } catch(e) { alert("❌ " + e.message); }
-}
-
-async function deleteCustomTag(tg){
-  let ok = true;
-  try { ok = confirm("⚠️ 確定要刪除捷徑「" + tg.name + "」嗎？"); } catch(e) { ok = true; }
-  if(!ok) return;
-  try {
-    let r = await fetch("/api/tag_delete", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({pin: pin, id: tg.id})
-    });
-    let d = await r.json();
-    if(!r.ok || d.error) throw new Error(d.error || "刪除失敗");
-    customTags = d.tags || new Array();
-    try { localStorage.setItem("butler_custom_tags", JSON.stringify(customTags)); } catch(e) {}
-    renderTagGrid();
-  } catch(e) { alert("❌ " + e.message); }
-}
-
-function renderTagGrid(){
-  renderTagCatBar();
-  let list = document.getElementById("tagList");
-  let kwInp = document.getElementById("tagSearchInp");
-  if(!list) return;
-  let kw = kwInp ? kwInp.value.trim().toLowerCase() : "";
-  list.innerHTML = "";
-  let grid = document.createElement("div");
-  grid.style.cssText = "display:grid;grid-template-columns:repeat(auto-fill,minmax(108px,1fr));gap:8px;margin-top:4px";
-
-  if(tagManageMode){
-    let addBtn = document.createElement("button");
-    addBtn.className = "chip ok";
-    addBtn.style.cssText = "width:100%;padding:10px 6px;font-weight:bold;white-space:nowrap;overflow:hidden;text-overflow:ellipsis";
-    addBtn.innerText = "➕ 新增捷徑";
-    addBtn.onclick = () => addOrEditTag(null);
-    grid.appendChild(addBtn);
-  }
-
-  let hasAny = false;
-  if(!tagManageMode && (selectedTagCat === "全部" || selectedTagCat === "📊 Stat")){
-    STAT_TOOLS.forEach(st => {
-      if(kw && !st.name.toLowerCase().includes(kw) && !st.cmd.toLowerCase().includes(kw)) return;
-      hasAny = true;
-      let btn = document.createElement("button");
-      btn.className = "chip";
-      btn.style.cssText = "width:100%;padding:10px 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis";
-      btn.innerText = st.name;
-      btn.onclick = () => { closeTagModal(); runSummary(st.cmd); };
-      grid.appendChild(btn);
-    });
-  }
-
-  if(selectedTagCat !== "📊 Stat"){
-    let filtered = customTags.filter(t => {
-      let catOk = selectedTagCat === "全部" || (t.category || "一般") === selectedTagCat;
-      let kwOk = !kw || t.name.toLowerCase().includes(kw) || t.template.toLowerCase().includes(kw) || (t.category || "").toLowerCase().includes(kw);
-      return catOk && kwOk;
-    });
-    filtered.forEach(tg => {
-      hasAny = true;
-      if(!tagManageMode){
-        let btn = document.createElement("button");
-        btn.className = "chip";
-        btn.style.cssText = "width:100%;padding:10px 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis";
-        btn.title = "[" + (tg.category || "一般") + "] " + tg.name + " → " + tg.template;
-        btn.innerText = tg.name;
-        btn.onclick = () => applyCustomTag(tg.template);
-        grid.appendChild(btn);
-      } else {
-        let card = document.createElement("div");
-        card.style.cssText = "display:flex;flex-direction:column;gap:4px;padding:6px;border:1px solid #475569;border-radius:10px";
-        let nm = document.createElement("div");
-        nm.style.cssText = "font-size:13px;font-weight:bold;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center";
-        nm.innerText = tg.name;
-        let sub = document.createElement("div");
-        sub.style.cssText = "font-size:11px;color:#94a3b8;text-align:center";
-        sub.innerText = tg.category || "一般";
-        let act = document.createElement("div");
-        act.style.cssText = "display:flex;gap:4px";
-        let eb = document.createElement("button");
-        eb.className = "p-btn"; eb.style.flex = "1"; eb.innerText = "✏️";
-        eb.onclick = () => addOrEditTag(tg);
-        let db = document.createElement("button");
-        db.className = "p-btn del"; db.style.flex = "1"; db.innerText = "🗑️";
-        db.onclick = () => deleteCustomTag(tg);
-        act.appendChild(eb); act.appendChild(db);
-        card.appendChild(nm); card.appendChild(sub); card.appendChild(act);
-        grid.appendChild(card);
-      }
-    });
-  }
-
-  if(!hasAny && !tagManageMode){
-    let empty = document.createElement("div");
-    empty.style.cssText = "text-align:center;color:#94a3b8;font-size:13px;padding:18px 0";
-    empty.innerText = kw ? "找不到符合的捷徑" : "此分類暫無捷徑，按右上角「⚙️ 管理」新增";
-    list.appendChild(empty);
-  } else {
-    list.appendChild(grid);
-  }
-}
-
-function openTagManager(){
-  let m = document.getElementById("tagModal");
-  if(!m) return;
-  let hd = m.querySelector(".modal-hd");
-  if(hd){
-    let titleSpan = hd.querySelector("span");
-    if(titleSpan) titleSpan.innerText = "🧰 Tools";
-    if(!document.getElementById("tagModeBtn")){
-      let mBtn = document.createElement("button");
-      mBtn.id = "tagModeBtn"; mBtn.className = "p-btn"; mBtn.style.marginLeft = "auto"; mBtn.style.marginRight = "6px";
-      mBtn.onclick = () => { tagManageMode = !tagManageMode; mBtn.innerText = tagManageMode ? "✅ 完成" : "⚙️ 管理"; renderTagGrid(); };
-      hd.insertBefore(mBtn, hd.lastElementChild);
-    }
-  }
-  let mBtn = document.getElementById("tagModeBtn");
-  if(mBtn) mBtn.innerText = tagManageMode ? "✅ 完成" : "⚙️ 管理";
-
-  let bd = document.getElementById("tagList");
-  if(bd && !document.getElementById("tagSearchInp")){
-    let topBox = document.createElement("div");
-    topBox.style.cssText = "display:flex;flex-direction:column;gap:6px;margin-bottom:8px";
-    let sInp = document.createElement("input");
-    sInp.id = "tagSearchInp"; sInp.type = "text"; sInp.placeholder = "🔍 Search Tools...";
-    sInp.style.cssText = "width:100%;box-sizing:border-box;padding:8px 10px;border-radius:10px;border:1px solid #475569;background:transparent;color:inherit;font-size:14px";
-    sInp.oninput = renderTagGrid;
-    let cBar = document.createElement("div");
-    cBar.id = "tagCatBar";
-    cBar.style.cssText = "display:flex;gap:6px;overflow-x:auto;padding-bottom:2px";
-    topBox.appendChild(sInp); topBox.appendChild(cBar);
-    bd.parentNode.insertBefore(topBox, bd);
-  }
-  let sInp = document.getElementById("tagSearchInp");
-  if(sInp) sInp.value = "";
-  renderTagGrid();
-  m.style.display = "flex";
-}
-"""
-# === [TAG_MODULE 4/4] END ===
