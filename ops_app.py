@@ -1,380 +1,484 @@
-# === [OPS_APP 1/4] START ===
-# 功能：Ops 公司行政助理 Blueprint - 依賴、環境變數、OPS GAS 連線與三大共用模組掛載
+# === [OPS_APP.PY PART 1/4 開始：基礎設定、PIN 驗證與 PWA 路由] ===
 import os
-import base64
-import requests
+import json
+import re
+from datetime import datetime, timezone, timedelta
 from flask import Blueprint, request, jsonify, Response
-from google import genai
-from google.genai import types
-from genie_app import get_gemini_model_candidates
+from core_db import gas_call
+from core_ai import call_ai
+from shared_todo import get_todos, add_todo, update_todo_status
+from shared_tag import get_tags, save_tag, delete_tag
 
 ops_bp = Blueprint("ops", __name__)
+HKT = timezone(timedelta(hours=8))
 
-OPS_PIN = os.environ.get("OPS_PIN", "").strip()
-OPS_GAS_URL = os.environ.get("OPS_GAS_URL", "").strip()
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+def _now_str():
+    return datetime.now(HKT).strftime("%Y-%m-%d %H:%M:%S")
 
-def check_ops_pin(pin_val):
-    if not OPS_PIN:
+def _today_str():
+    return datetime.now(HKT).strftime("%Y-%m-%d")
+
+def _check_pin(req):
+    expected = os.environ.get("OPS_PIN", "").strip()
+    if not expected:
         return True
-    return str(pin_val).strip() == OPS_PIN
-
-def call_ops_gas(payload, method="POST"):
-    if not OPS_GAS_URL:
-        return {"status": "error", "message": "未設定 OPS_GAS_URL"}
-    try:
-        if method.upper() == "GET":
-            r = requests.get(OPS_GAS_URL, params=payload, timeout=25)
-        else:
-            r = requests.post(OPS_GAS_URL, json=payload, timeout=25)
-        return r.json()
-    except Exception as e:
-        return {"status": "error", "message": f"OPS GAS 連線異常: {str(e)}"}
-
-from proj_module import init_proj_module, PROJ_CSS, PROJ_HTML, PROJ_JS
-from todo_module import init_todo_module, TODO_CSS, TODO_HTML, TODO_JS
-from tag_module import init_tag_module, TAG_CSS, TAG_HTML, TAG_JS
-
-init_proj_module(ops_bp, check_ops_pin, call_ops_gas)
-init_todo_module(ops_bp, check_ops_pin, call_ops_gas)
-init_tag_module(ops_bp, check_ops_pin, call_ops_gas)
-
-def ask_ops_ai(system_prompt, user_prompt, image_b64=None, image_mime="image/jpeg"):
-    if GEMINI_API_KEY:
-        client = genai.Client(api_key=GEMINI_API_KEY, http_options={"timeout": 12000})
-        for model_name in get_gemini_model_candidates():
-            try:
-                contents = [user_prompt]
-                if image_b64:
-                    raw_bytes = base64.b64decode(image_b64)
-                    contents.append(types.Part.from_bytes(data=raw_bytes, mime_type=image_mime))
-                resp = client.models.generate_content(
-                    model=model_name,
-                    contents=contents,
-                    config=types.GenerateContentConfig(system_instruction=system_prompt)
-                )
-                if resp and resp.text:
-                    return resp.text.strip()
-            except Exception as e:
-                print(f"Ops Gemini ({model_name}) failed:", e)
-                continue
-
-    if GROQ_API_KEY:
-        try:
-            r = requests.post(
-                "https://groq.com",
-                headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
-                json={
-                    "model": "llama-3.3-70b-versatile",
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt}
-                    ],
-                    "temperature": 0.3
-                },
-                timeout=15
-            )
-            data = r.json()
-            if "choices" in data and data["choices"]:
-                return data["choices"][0]["message"]["content"].strip()
-        except Exception as e:
-            print("Ops Groq fallback failed:", e)
-
-    return "⚠️ 目前 Ops AI 服務暫時繁忙，請稍後再試。"
-# === [OPS_APP 1/4] END ===
-
-# === [OPS_APP 2/4] START ===
-# 功能：Ops 商務圖示 SVG、独立 PWA Manifest、PIN 驗證與 /api/chat 行政對話路由
-OPS_ICON_SVG = """<svg xmlns="http://w3.org" viewBox="0 0 512 512"><rect width="512" height="512" rx="112" fill="#2563EB"/><rect x="130" y="140" width="252" height="64" rx="14" fill="#DBEAFE"/><rect x="130" y="224" width="252" height="64" rx="14" fill="#93C5FD"/><rect x="130" y="308" width="252" height="64" rx="14" fill="#FFFFFF"/></svg>"""
-
-@ops_bp.route("/icon.png")
-def ops_icon():
-    return Response(OPS_ICON_SVG, mimetype="image/svg+xml")
+    pin = req.headers.get("X-Pin") or req.args.get("pin") or ""
+    if not pin and req.is_json:
+        pin = (req.get_json(silent=True) or {}).get("pin", "")
+    return str(pin).strip() == expected
 
 @ops_bp.route("/manifest.json")
-def ops_manifest():
-    return jsonify({
-        "name": "Ops 公司行政助理",
+def manifest():
+    data = {
+        "name": "Ops 公司行政助手",
         "short_name": "Ops",
-        "start_url": "/ops",
+        "start_url": "/ops/app",
+        "scope": "/ops/",
         "display": "standalone",
-        "background_color": "#F8FAFC",
-        "theme_color": "#2563EB",
-        "icons": [{"src": "/ops/icon.png", "sizes": "512x512", "type": "image/svg+xml"}]
-    })
+        "background_color": "#141210",
+        "theme_color": "#D97706",
+        "icons": [
+            {
+                "src": "data:image/svg+xml,%3Csvg xmlns='http://w3.org' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%231c1917'/%3E%3Crect x='22' y='24' width='56' height='14' rx='4' fill='%23D97706'/%3E%3Crect x='22' y='43' width='56' height='14' rx='4' fill='%23F59E0B'/%3E%3Crect x='22' y='62' width='56' height='14' rx='4' fill='%23B45309'/%3E%3C/svg%3E",
+                "sizes": "192x192",
+                "type": "image/svg+xml"
+            }
+        ]
+    }
+    return jsonify(data)
 
-@ops_bp.route("/api/verify_pin", methods=["POST"])
-def ops_verify_pin():
-    data = request.json or {}
-    if check_ops_pin(data.get("pin", "")):
-        return jsonify({"status": "success"})
-    return jsonify({"status": "unauthorized"}), 401
+@ops_bp.route("/sw.js")
+def sw():
+    js = "self.addEventListener('install',e=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(clients.claim()));self.addEventListener('fetch',e=>e.respondWith(fetch(e.request).catch(()=>caches.match(e.request))));"
+    return Response(js, mimetype="application/javascript")
 
+@ops_bp.route("/app")
+def app_page():
+    return Response(HTML_TEMPLATE, mimetype="text/html")
+
+@ops_bp.route("/api/verify", methods=["POST"])
+def api_verify():
+    if not _check_pin(request):
+        return jsonify({"ok": False, "error": "Ops PIN 碼錯誤"}), 401
+    return jsonify({"ok": True})
+# === [OPS_APP.PY PART 1/4 結束：基礎設定、PIN 驗證與 PWA 路由] ===
+
+
+# === [OPS_APP.PY PART 2/4 開始：Bootstrap、To-Do 與 Tools 標籤 API] ===
+@ops_bp.route("/api/bootstrap", methods=["GET"])
+def api_bootstrap():
+    if not _check_pin(request):
+        return jsonify({"ok": False, "error": "未授權"}), 401
+    try:
+        todos = get_todos("OPS")
+        tags = get_tags("OPS")
+        return jsonify({"ok": True, "todos": todos, "tags": tags})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+@ops_bp.route("/api/todo", methods=["POST"])
+def api_todo():
+    if not _check_pin(request):
+        return jsonify({"ok": False, "error": "未授權"}), 401
+    data = request.get_json(silent=True) or {}
+    op = data.get("op", "")
+    try:
+        if op == "add":
+            add_todo("OPS", data.get("task", ""), data.get("list_name", "General"), data.get("note", ""))
+        elif op == "status":
+            update_todo_status("OPS", data.get("task", ""), data.get("status", "DONE"), data.get("list_name", "General"), data.get("note", ""))
+        return jsonify({"ok": True, "todos": get_todos("OPS")})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+@ops_bp.route("/api/tag", methods=["POST"])
+def api_tag():
+    if not _check_pin(request):
+        return jsonify({"ok": False, "error": "未授權"}), 401
+    data = request.get_json(silent=True) or {}
+    op = data.get("op", "")
+    try:
+        if op == "save":
+            save_tag("OPS", data.get("label", ""), data.get("command", ""), data.get("category", "General"))
+        elif op == "delete":
+            delete_tag("OPS", data.get("label", ""))
+        return jsonify({"ok": True, "tags": get_tags("OPS")})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+# === [OPS_APP.PY PART 2/4 結束：Bootstrap、To-Do 與 Tools 標籤 API] ===
+
+# === [OPS_APP.PY PART 3/4 開始：公司行政解析與共用日曆 /api/chat 路由] ===
 @ops_bp.route("/api/chat", methods=["POST"])
-def ops_chat():
-    data = request.json or {}
-    if not check_ops_pin(data.get("pin", "")):
-        return jsonify({"status": "unauthorized"}), 401
+def api_chat():
+    if not _check_pin(request):
+        return jsonify({"ok": False, "error": "未授權"}), 401
 
-    user_msg = (data.get("message") or "").strip()
-    image_b64 = data.get("image_b64")
-    image_mime = data.get("image_mime", "image/jpeg")
-    history = data.get("history", [])
+    mode = request.form.get("mode", "record")
+    text = (request.form.get("text") or "").strip()
+    img_file = request.files.get("image")
+    img_bytes = img_file.read() if img_file else None
+    mime_type = img_file.mimetype if img_file else "image/jpeg"
 
-    sys_prompt = (
-        "你是 Ops，專業的公司行政與營運總管。請以精煉、條理分明的繁體中文回覆。"
-        "擅長處理公司行政流程、合約與文件摘要、部門專案追蹤、會議紀要與待辦任務拆解。"
-    )
-    hist_text = ""
-    for h in history[-6:]:
-        role = "同事" if h.get("role") == "user" else "Ops"
-        hist_text += f"{role}: {h.get('text', '')}\n"
+    if not text and not img_bytes:
+        return jsonify({"ok": False, "error": "請輸入內容或上傳圖片"}), 400
 
-    full_prompt = f"{hist_text}同事: {user_msg}" if hist_text else user_msg
-    reply = ask_ops_ai(sys_prompt, full_prompt, image_b64=image_b64, image_mime=image_mime)
-    return jsonify({"status": "success", "reply": reply})
-# === [OPS_APP 2/4] END ===
+    try:
+        if mode == "chat":
+            sys_prompt = f"你是 Ops，專業精準的香港公司行政與物業營運助手（繁體中文回覆）。目前香港時間：{_now_str()}。"
+            reply = call_ai(text or "請分析這張現場/單據圖片", system_instruction=sys_prompt, image_bytes=img_bytes, mime_type=mime_type)
+            gas_call("OPS", {"action": "append", "sheet": "ops_logs", "row": [_now_str(), "CHAT", text, reply[:500]]})
+            return jsonify({"ok": True, "reply": reply})
+
+        sys_prompt = f"""你是 Ops 公司行政數據解析器。目前香港日期：{_today_str()}，時間：{_now_str()}。
+請分析用戶輸入（文字或報價單/發票/現場維修照片），回傳純 JSON（不要 markdown 標記）：
+{{
+  "type": "sheet" | "calendar",
+  "category": "Maintenance" | "Purchasing" | "Inventory" | "Todo" | "Calendar",
+  "sheet": "Maintenance / Purchasing / Inventory / TO-DO",
+  "row": ["依分類填入對應欄位陣列"],
+  "cal": {{"title": "行程標題", "start": "YYYY-MM-DDTHH:MM:00", "end": "YYYY-MM-DDTHH:MM:00", "desc": "備註"}},
+  "reply": "簡短專業的繁體中文確認回覆，列出關鍵明細"
+}}
+規則：
+- Maintenance: [Date, Location, Issue, Vendor, Cost_HKD, Status, Note]
+- Purchasing: [Date, Item, Qty, UnitPrice_HKD, Total_HKD, Supplier, Status]
+- Inventory: [Timestamp, Item, Qty, Unit, Location, Status]
+- Todo: [Timestamp, Task, "OPEN", "General", Note]
+- 若涉及預約師傅、保養排程、會議行程，設 type="calendar" 並填寫 cal 物件（預設時長 1 小時）。
+"""
+        raw = call_ai(text or "請解析圖片中的單據或維修項目", system_instruction=sys_prompt, image_bytes=img_bytes, mime_type=mime_type, json_mode=True)
+        clean_json = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
+        parsed = json.loads(clean_json)
+
+        rec_type = parsed.get("type", "sheet")
+        reply_msg = parsed.get("reply", "已成功登記！")
+
+        if rec_type == "calendar" and parsed.get("cal"):
+            cal = parsed["cal"]
+            gas_call("OPS", {
+                "action": "cal_add",
+                "title": cal.get("title", text[:40]),
+                "start": cal.get("start"),
+                "end": cal.get("end"),
+                "description": cal.get("desc", "")
+            })
+            return jsonify({"ok": True, "reply": reply_msg, "category": "Calendar"})
+
+        target_sheet = parsed.get("sheet", "Maintenance")
+        row_data = parsed.get("row", [])
+        if row_data:
+            gas_call("OPS", {"action": "append", "sheet": target_sheet, "row": row_data})
+
+        return jsonify({
+            "ok": True,
+            "reply": reply_msg,
+            "category": parsed.get("category"),
+            "todos": get_todos("OPS") if target_sheet == "TO-DO" else None
+        })
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+# === [OPS_APP.PY PART 3/4 結束：公司行政解析與共用日曆 /api/chat 路由] ===
 
 
-# === [OPS_APP 3/4] START ===
-# 功能：Ops 主頁面路由、商務藍主題覆寫樣式與 HTML 結構
-@ops_bp.route("/")
-@ops_bp.route("")
-def ops_index():
-    html = f"""<!DOCTYPE html>
-<html lang="zh-Hant">
+
+# === [OPS_APP.PY PART 4A/4 開始：暖焦糖 PWA 前端 HTML 與 CSS] ===
+HTML_TEMPLATE = """<!DOCTYPE html>
+<html lang="zh-HK">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>Ops 公司行政助理</title>
+<meta name="theme-color" content="#D97706">
+<title>Ops 公司行政助手</title>
 <link rel="manifest" href="/ops/manifest.json">
-<link rel="icon" href="/ops/icon.png">
-<meta name="theme-color" content="#2563EB">
 <style>
-:root {{
-    --bg-main: #F8FAFC;
-    --bg-header: #EFF6FF;
-    --accent: #2563EB;
-    --accent-dark: #1D4ED8;
-    --text-main: #0F172A;
-    --border-soft: #BFDBFE;
-}}
-* {{ box-sizing: border-box; }}
-body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg-main); color: var(--text-main); height: 100dvh; display: flex; flex-direction: column; overflow: hidden; }}
-.topbar {{ background: var(--bg-header); border-bottom: 1px solid var(--border-soft); padding: 10px 14px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-shrink: 0; }}
-.brand {{ font-size: 16px; font-weight: 800; color: #1E3A8A; display: flex; align-items: center; gap: 6px; }}
-.nav-btns {{ display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }}
-.nav-btn {{ padding: 6px 10px; border-radius: 10px; border: 1px solid #93C5FD; background: #FFFFFF; color: #1E40AF; font-size: 12px; font-weight: 700; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; text-decoration: none; }}
-.nav-btn:hover {{ background: #DBEAFE; }}
-.chat-wrap {{ flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 10px; max-width: 820px; width: 100%; margin: 0 auto; }}
-.msg {{ max-width: 84%; padding: 10px 14px; border-radius: 16px; font-size: 14px; line-height: 1.55; word-break: break-word; white-space: pre-wrap; }}
-.msg.user {{ align-self: flex-end; background: var(--accent); color: #FFFFFF; border-bottom-right-radius: 4px; box-shadow: 0 2px 6px rgba(37, 99, 235, 0.25); }}
-.msg.bot {{ align-self: flex-start; background: #FFFFFF; border: 1px solid #E2E8F0; color: #0F172A; border-bottom-left-radius: 4px; box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04); }}
-.msg img {{ max-width: 220px; border-radius: 10px; display: block; margin-bottom: 6px; }}
-.bottom-dock {{ background: #FFFFFF; border-top: 1px solid var(--border-soft); padding-bottom: env(safe-area-inset-bottom, 6px); flex-shrink: 0; }}
-.input-area {{ max-width: 820px; margin: 0 auto; padding: 8px 12px; display: flex; gap: 8px; align-items: flex-end; }}
-.input-box {{ flex: 1; border: 1px solid #93C5FD; border-radius: 14px; padding: 9px 12px; font-size: 14px; font-family: inherit; resize: none; max-height: 110px; background: #F8FAFC; outline: none; }}
-.icon-btn {{ width: 38px; height: 38px; border-radius: 12px; border: 1px solid #BFDBFE; background: #EFF6FF; color: #1D4ED8; font-size: 16px; cursor: pointer; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }}
-.send-btn {{ height: 38px; padding: 0 16px; border-radius: 12px; border: none; background: var(--accent); color: #FFFFFF; font-weight: 700; font-size: 14px; cursor: pointer; flex-shrink: 0; }}
-.send-btn:disabled {{ opacity: 0.5; }}
-.modal-overlay {{ display: none; position: fixed; inset: 0; background: rgba(15, 23, 42, 0.55); z-index: 999; align-items: center; justify-content: center; padding: 12px; }}
-.modal-card {{ background: #FFFFFF; border-radius: 16px; padding: 18px; box-shadow: 0 10px 30px rgba(0,0,0,0.18); }}
-.pin-overlay {{ position: fixed; inset: 0; background: #F8FAFC; z-index: 2000; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 20px; }}
-.pin-card {{ background: #FFFFFF; border: 1px solid #BFDBFE; border-radius: 18px; padding: 26px 22px; width: 100%; max-width: 340px; text-align: center; box-shadow: 0 8px 24px rgba(37, 99, 235, 0.08); }}
-.img-preview-bar {{ max-width: 820px; margin: 0 auto; padding: 6px 14px 0 14px; display: none; align-items: center; gap: 8px; font-size: 12px; color: #1E40AF; }}
-{PROJ_CSS}
-{TODO_CSS}
-{TAG_CSS}
-/* Ops 商務藍覆寫共用彈窗色系 */
-.proj-modal-card, .todo-modal-card {{ background: #F8FAFC !important; border-color: #CBD5E1 !important; }}
-.proj-header, .todo-header {{ background: #EFF6FF !important; border-bottom-color: #BFDBFE !important; }}
-.proj-title, .todo-title {{ color: #1E3A8A !important; }}
-.proj-tabs-bar, .todo-tabs-bar {{ background: #DBEAFE !important; border-bottom-color: #BFDBFE !important; }}
-.proj-tab-btn, .todo-tab-btn, .q-tag-chip {{ border-color: #93C5FD !important; color: #1E40AF !important; background: #FFFFFF !important; }}
-.proj-tab-btn.active, .todo-tab-btn.active {{ background: #2563EB !important; color: #FFFFFF !important; border-color: #1D4ED8 !important; }}
-.proj-card, .todo-item {{ border-color: #CBD5E1 !important; border-left-color: #2563EB !important; }}
+  :root {
+    --bg: #141210; --card: #1f1b18; --border: #362f2a;
+    --amber: #D97706; --amber-dim: rgba(217, 119, 6, 0.18);
+    --text: #fafaf9; --muted: #a8a29e;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: var(--bg); color: var(--text); display: flex; flex-direction: column; height: 100dvh; }
+  header { padding: 14px 16px; background: var(--card); border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
+  .brand { font-weight: 700; font-size: 17px; color: var(--amber); letter-spacing: 0.5px; }
+  .tabs { display: flex; gap: 6px; }
+  .tab-btn { background: transparent; border: 1px solid var(--border); color: var(--muted); padding: 6px 12px; border-radius: 18px; font-size: 13px; cursor: pointer; }
+  .tab-btn.active { background: var(--amber-dim); border-color: var(--amber); color: var(--amber); font-weight: 600; }
+  main { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+  .panel { display: none; flex-direction: column; gap: 12px; }
+  .panel.active { display: flex; }
+  .msg { max-width: 85%; padding: 10px 14px; border-radius: 14px; font-size: 14px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+  .msg.user { align-self: flex-end; background: var(--amber); color: #141210; font-weight: 600; }
+  .msg.bot { align-self: flex-start; background: var(--card); border: 1px solid var(--border); }
+  .tag-bar { display: flex; flex-wrap: wrap; gap: 6px; }
+  .tag-chip { background: var(--card); border: 1px solid var(--border); color: var(--text); padding: 6px 11px; border-radius: 16px; font-size: 12px; cursor: pointer; }
+  .todo-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; background: var(--card); border: 1px solid var(--border); padding: 10px 12px; border-radius: 12px; }
+  .todo-item.done { opacity: 0.5; text-decoration: line-through; }
+  .todo-badge { font-size: 11px; color: var(--amber); background: var(--amber-dim); padding: 2px 7px; border-radius: 8px; }
+  footer { padding: 10px 12px; background: var(--card); border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+  .mode-row, .input-row { display: flex; gap: 8px; align-items: center; }
+  .mode-pill { font-size: 12px; padding: 4px 10px; border-radius: 12px; border: 1px solid var(--border); color: var(--muted); background: transparent; cursor: pointer; }
+  .mode-pill.active { border-color: var(--amber); color: var(--amber); background: var(--amber-dim); }
+  input[type="text"], input[type="password"] { flex: 1; background: #141210; border: 1px solid var(--border); color: var(--text); padding: 10px 12px; border-radius: 12px; font-size: 15px; outline: none; }
+  input[type="text"]:focus { border-color: var(--amber); }
+  .btn-amber { background: var(--amber); color: #141210; border: none; padding: 10px 16px; border-radius: 12px; font-weight: 700; font-size: 14px; cursor: pointer; }
+  .btn-icon { background: #292524; color: var(--text); border: 1px solid var(--border); padding: 10px 12px; border-radius: 12px; cursor: pointer; font-size: 15px; }
+  #pinOverlay { position: fixed; inset: 0; background: var(--bg); z-index: 99; display: flex; flex-direction: column; justify-content: center; align-items: center; padding: 24px; gap: 14px; }
 </style>
 </head>
 <body>
-<div id="pinOverlay" class="pin-overlay">
-    <div class="pin-card">
-        <div style="font-size:36px; margin-bottom:8px;">💼</div>
-        <h2 style="margin:0 0 6px 0; color:#1E3A8A; font-size:18px;">Ops 公司行政助理</h2>
-        <p style="margin:0 0 14px 0; font-size:12.5px; color:#1E40AF;">請輸入部門存取 PIN 碼解鎖</p>
-        <input type="password" id="pinInput" placeholder="輸入 PIN 碼" style="width:100%; padding:10px; border-radius:10px; border:1px solid #93C5FD; font-size:15px; text-align:center; margin-bottom:10px;" onkeydown="if(event.key==='Enter') verifyPin()">
-        <button onclick="verifyPin()" style="width:100%; padding:10px; border-radius:10px; border:none; background:#2563EB; color:white; font-weight:700; font-size:14px; cursor:pointer;">解鎖進入</button>
-        <div id="pinErr" style="color:#DC2626; font-size:12px; margin-top:8px;"></div>
-    </div>
+<div id="pinOverlay">
+  <div style="font-size:22px;font-weight:700;color:var(--amber);">🗂️ Ops 公司行政助手</div>
+  <div style="font-size:13px;color:var(--muted);">請輸入 Ops 專屬 PIN 碼解鎖</div>
+  <input type="password" id="pinInput" placeholder="輸入 PIN 碼" style="max-width:240px;text-align:center;">
+  <button class="btn-amber" onclick="verifyPin()" style="width:240px;">解鎖進入</button>
+  <div id="pinErr" style="color:#f87171;font-size:13px;"></div>
 </div>
-
-<div class="topbar">
-    <div class="brand">💼 Ops</div>
-    <div class="nav-btns">
-        <button class="nav-btn" onclick="openTodoModal()">✅ To-Do</button>
-        <button class="nav-btn" onclick="openProjModal()">📊 Project</button>
-        <a class="nav-btn" href="/genie" style="background:#FFFBEB; border-color:#FCD34D; color:#92400E;">✨ 切換 Genie</a>
+<header>
+  <div class="brand">🗂️ OPS HUB</div>
+  <div class="tabs">
+    <button class="tab-btn active" onclick="switchTab('main', this)">行政登記</button>
+    <button class="tab-btn" onclick="switchTab('todo', this)">To-Do</button>
+    <button class="tab-btn" onclick="switchTab('tools', this)">Tools</button>
+  </div>
+</header>
+<main>
+  <div id="panel-main" class="panel active">
+    <div id="quickTags" class="tag-bar"></div>
+    <div id="chatBox" style="display:flex;flex-direction:column;gap:10px;">
+      <div class="msg bot">你好！傳送維修通報、採購報價單、庫存盤點或師傅預約排程，系統將自動寫入公司試算表或共用日曆。</div>
     </div>
-</div>
-
-<div id="chatWrap" class="chat-wrap">
-    <div class="msg bot">你好！我係 **Ops** 💼\n請指示需要跟進的行政任務、會議紀要或部門專案。</div>
-</div>
-
-<div class="bottom-dock">
-    <div id="quickTagsBar" class="quick-tags-bar"></div>
-    <div id="imgPreviewBar" class="img-preview-bar">
-        <span id="imgFileName">已附加文件/圖片</span>
-        <button onclick="clearImage()" style="border:none; background:#FEE2E2; color:#991B1B; border-radius:6px; padding:2px 6px; cursor:pointer; font-size:11px;">移除</button>
+  </div>
+  <div id="panel-todo" class="panel">
+    <div style="display:flex;gap:8px;">
+      <input type="text" id="newTodoTask" placeholder="新增公司待辦事項...">
+      <input type="text" id="newTodoList" placeholder="部門/分類" value="General" style="max-width:95px;">
+      <button class="btn-amber" onclick="createTodo()">新增</button>
     </div>
-    <div class="input-area">
-        <input type="file" id="imgInput" accept="image/*" style="display:none" onchange="handleImageSelect(event)">
-        <button class="icon-btn" onclick="document.getElementById('imgInput').click()" title="上傳圖片/單據">📷</button>
-        <textarea id="userInput" class="input-box" rows="1" placeholder="輸入行政指令或貼上文件內容..." onkeydown="if(event.key==='Enter' && !event.shiftKey){{ event.preventDefault(); sendMsg(); }}"></textarea>
-        <button id="sendBtn" class="send-btn" onclick="sendMsg()">發送</button>
+    <div id="todoList" style="display:flex;flex-direction:column;gap:8px;"></div>
+  </div>
+  <div id="panel-tools" class="panel">
+    <div style="font-size:13px;color:var(--muted);">新增常用行政快捷指令（點擊一鍵送出）：</div>
+    <div style="display:flex;flex-direction:column;gap:8px;background:var(--card);padding:12px;border-radius:12px;border:1px solid var(--border);">
+      <input type="text" id="tagLabel" placeholder="標籤名稱（例：冷氣保養）">
+      <input type="text" id="tagCmd" placeholder="指令內容（例：維修 辦公室冷氣滴水 聯絡承辦商）">
+      <button class="btn-amber" onclick="createTag()">儲存快捷標籤</button>
     </div>
-</div>
-{PROJ_HTML}
-{TODO_HTML}
-{TAG_HTML}
-# === [OPS_APP 3/4] END ===
+    <div id="manageTags" style="display:flex;flex-direction:column;gap:8px;"></div>
+  </div>
+</main>
+<footer>
+  <div class="mode-row">
+    <button class="mode-pill active" id="modeRecord" onclick="setMode('record')">📋 行政/日曆登記</button>
+    <button class="mode-pill" id="modeChat" onclick="setMode('chat')">💬 行政諮詢</button>
+    <span id="imgBadge" style="font-size:12px;color:var(--amber);display:none;">📎 已選圖片</span>
+  </div>
+  <div class="input-row">
+    <input type="file" id="imgInput" accept="image/*" style="display:none;" onchange="onPickImg()">
+    <button class="btn-icon" onclick="document.getElementById('imgInput').click()">📷</button>
+    <input type="text" id="msgInput" placeholder="輸入維修、採購或排程..." onkeydown="if(event.key==='Enter')sendMsg()">
+    <button class="btn-amber" onclick="sendMsg()">傳送</button>
+  </div>
+</footer>
+# === [OPS_APP.PY PART 4A/4 END：暖焦糖 PWA 前端 HTML 與 CSS] ===
 
 
-# === [OPS_APP 4/4] START ===
-# 功能：Ops 前端核心 JS (含 /genie/api -> /ops/api 自動轉發攔截器與三大共用模組腳本)
+
+# === [OPS_APP.PY PART 4B/4 START：JavaScript 互動邏輯與檔案結尾] ===
+
 <script>
-const _origFetch = window.fetch;
-window.fetch = function(url, options) {{
-    if (typeof url === 'string' && url.startsWith('/genie/api/')) {{
-        url = url.replace('/genie/api/', '/ops/api/');
-    }}
-    return _origFetch.call(this, url, options);
-}};
+let PIN = localStorage.getItem('ops_pin') || new URLSearchParams(location.search).get('pin') || '';
+let MODE = 'record';
 
-let currentPin = localStorage.getItem('ops_pin') || '';
-let chatHistory = [];
-let selectedImgB64 = null;
-let selectedImgMime = 'image/jpeg';
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/ops/sw.js').catch(()=>{});
+}
 
-function escapeHtml(str) {{
-    if (str === null || str === undefined) return '';
-    return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-}}
+async function verifyPin(auto=false) {
+  const val = auto ? PIN : document.getElementById('pinInput').value.trim();
+  if (!val) return;
+  const r = await fetch('/ops/api/verify', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', 'X-Pin': val},
+    body: JSON.stringify({pin: val})
+  });
+  if (r.ok) {
+    PIN = val;
+    localStorage.setItem('ops_pin', PIN);
+    document.getElementById('pinOverlay').style.display = 'none';
+    loadBootstrap();
+  } else if (!auto) {
+    document.getElementById('pinErr').textContent = 'Ops PIN 碼錯誤，請重試';
+  }
+}
 
-function closeModal(id) {{
-    const el = document.getElementById(id);
-    if (el) el.style.display = 'none';
-}}
+if (PIN) verifyPin(true);
 
-async function verifyPin(autoPin) {{
-    const pinToTry = autoPin !== undefined ? autoPin : document.getElementById('pinInput').value.trim();
-    try {{
-        const res = await fetch('/ops/api/verify_pin', {{
-            method: 'POST',
-            headers: {{ 'Content-Type': 'application/json' }},
-            body: JSON.stringify({{ pin: pinToTry }})
-        }});
-        if (res.ok) {{
-            currentPin = pinToTry;
-            localStorage.setItem('ops_pin', currentPin);
-            document.getElementById('pinOverlay').style.display = 'none';
-            loadQuickTags();
-        }} else {{
-            document.getElementById('pinOverlay').style.display = 'flex';
-            if (autoPin === undefined) {{
-                document.getElementById('pinErr').innerText = '部門 PIN 碼不正確，請重試';
-            }}
-        }}
-    }} catch (e) {{
-        document.getElementById('pinErr').innerText = '伺服器連線中，請稍候再試';
-    }}
-}}
+function switchTab(name, btn) {
+  document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.getElementById('panel-' + name).classList.add('active');
+  btn.classList.add('active');
+}
 
-function handleImageSelect(e) {{
-    const file = e.target.files[0];
-    if (!file) return;
-    selectedImgMime = file.type || 'image/jpeg';
-    const reader = new FileReader();
-    reader.onload = function(ev) {{
-        const dataUrl = ev.target.result;
-        selectedImgB64 = dataUrl.split(',')[1];
-        document.getElementById('imgFileName').innerText = '📄 ' + file.name;
-        document.getElementById('imgPreviewBar').style.display = 'flex';
-    }};
-    reader.readAsDataURL(file);
-}}
+function setMode(m) {
+  MODE = m;
+  document.getElementById('modeRecord').classList.toggle('active', m === 'record');
+  document.getElementById('modeChat').classList.toggle('active', m === 'chat');
+}
 
-function clearImage() {{
-    selectedImgB64 = null;
-    document.getElementById('imgInput').value = '';
-    document.getElementById('imgPreviewBar').style.display = 'none';
-}}
+function onPickImg() {
+  const f = document.getElementById('imgInput').files[0];
+  document.getElementById('imgBadge').style.display = f ? 'inline' : 'none';
+}
 
-function appendMessage(role, text, imgUrl) {{
-    const wrap = document.getElementById('chatWrap');
-    const div = document.createElement('div');
-    div.className = 'msg ' + role;
-    let html = '';
-    if (imgUrl) html += `<img src="${{imgUrl}}">`;
-    html += escapeHtml(text);
-    div.innerHTML = html;
-    wrap.appendChild(div);
-    wrap.scrollTop = wrap.scrollHeight;
-    return div;
-}}
+function appendMsg(text, who) {
+  const box = document.getElementById('chatBox');
+  const div = document.createElement('div');
+  div.className = 'msg ' + who;
+  div.textContent = text;
+  box.appendChild(div);
+  box.parentElement.scrollTop = box.parentElement.scrollHeight;
+  return div;
+}
 
-async function sendMsg() {{
-    const input = document.getElementById('userInput');
-    const text = input.value.trim();
-    if (!text && !selectedImgB64) return;
-    const btn = document.getElementById('sendBtn');
-    btn.disabled = true;
+async function loadBootstrap() {
+  const r = await fetch('/ops/api/bootstrap', {headers: {'X-Pin': PIN}});
+  const d = await r.json();
+  if (d.ok) {
+    renderTodos(d.todos || []);
+    renderTags(d.tags || []);
+  }
+}
 
-    const previewUrl = selectedImgB64 ? `data:${{selectedImgMime}};base64,${{selectedImgB64}}` : null;
-    appendMessage('user', text || '（傳送了一張文件圖片）', previewUrl);
-    input.value = '';
+function renderTodos(list) {
+  const el = document.getElementById('todoList');
+  el.innerHTML = '';
+  list.forEach(item => {
+    const row = document.createElement('div');
+    row.className = 'todo-item' + (item.status === 'DONE' ? ' done' : '');
+    row.innerHTML = `
+      <div style="flex:1;cursor:pointer;" onclick="toggleTodo('${item.task.replace(/'/g,"\\'")}', '${item.status}', '${item.list_name.replace(/'/g,"\\'")}')">
+        <span class="todo-badge">${item.list_name}</span> ${item.task}
+      </div>
+      <button class="btn-icon" style="padding:4px 8px;font-size:12px;" onclick="delTodo('${item.task.replace(/'/g,"\\'")}', '${item.list_name.replace(/'/g,"\\'")}')">✕</button>
+    `;
+    el.appendChild(row);
+  });
+}
 
-    const payload = {{
-        pin: currentPin,
-        message: text,
-        image_b64: selectedImgB64,
-        image_mime: selectedImgMime,
-        history: chatHistory
-    }};
-    clearImage();
-    const loadingDiv = appendMessage('bot', '⏳ Ops 處理中...');
+async function createTodo() {
+  const task = document.getElementById('newTodoTask').value.trim();
+  const list_name = document.getElementById('newTodoList').value.trim() || 'General';
+  if (!task) return;
+  document.getElementById('newTodoTask').value = '';
+  const r = await fetch('/ops/api/todo', {
+    method: 'POST', headers: {'Content-Type': 'application/json', 'X-Pin': PIN},
+    body: JSON.stringify({op: 'add', task, list_name})
+  });
+  const d = await r.json();
+  if (d.ok) renderTodos(d.todos);
+}
 
-    try {{
-        const res = await fetch('/ops/api/chat', {{
-            method: 'POST',
-            headers: {{ 'Content-Type': 'application/json' }},
-            body: JSON.stringify(payload)
-        }});
-        const data = await res.json();
-        if (data.status === 'success') {{
-            loadingDiv.innerText = data.reply;
-            chatHistory.push({{ role: 'user', text: text }});
-            chatHistory.push({{ role: 'bot', text: data.reply }});
-        }} else {{
-            loadingDiv.innerText = '⚠️ 錯誤：' + (data.message || '未授權或伺服器異常');
-        }}
-    }} catch (e) {{
-        loadingDiv.innerText = '⚠️ 網路連線異常，請重試';
-    }} finally {{
-        btn.disabled = false;
-        document.getElementById('chatWrap').scrollTop = document.getElementById('chatWrap').scrollHeight;
-    }}
-}}
+async function toggleTodo(task, curStatus, list_name) {
+  const nextStatus = curStatus === 'DONE' ? 'OPEN' : 'DONE';
+  const r = await fetch('/ops/api/todo', {
+    method: 'POST', headers: {'Content-Type': 'application/json', 'X-Pin': PIN},
+    body: JSON.stringify({op: 'status', task, status: nextStatus, list_name})
+  });
+  const d = await r.json();
+  if (d.ok) renderTodos(d.todos);
+}
 
-{PROJ_JS}
-{TODO_JS}
-{TAG_JS}
+async function delTodo(task, list_name) {
+  const r = await fetch('/ops/api/todo', {
+    method: 'POST', headers: {'Content-Type': 'application/json', 'X-Pin': PIN},
+    body: JSON.stringify({op: 'status', task, status: 'DELETED', list_name})
+  });
+  const d = await r.json();
+  if (d.ok) renderTodos(d.todos);
+}
 
-window.addEventListener('DOMContentLoaded', () => {{
-    verifyPin(currentPin);
-}});
+function renderTags(tags) {
+  const quick = document.getElementById('quickTags');
+  const manage = document.getElementById('manageTags');
+  quick.innerHTML = '';
+  manage.innerHTML = '';
+  tags.forEach(t => {
+    const chip = document.createElement('button');
+    chip.className = 'tag-chip';
+    chip.textContent = t.label;
+    chip.onclick = () => {
+      document.getElementById('msgInput').value = t.command;
+      sendMsg();
+    };
+    quick.appendChild(chip);
+
+    const row = document.createElement('div');
+    row.className = 'todo-item';
+    row.innerHTML = `
+      <div><b>${t.label}</b><div style="font-size:12px;color:var(--muted);">${t.command}</div></div>
+      <button class="btn-icon" style="padding:4px 8px;font-size:12px;" onclick="removeTag('${t.label.replace(/'/g,"\\'")}')">刪除</button>
+    `;
+    manage.appendChild(row);
+  });
+}
+
+async function createTag() {
+  const label = document.getElementById('tagLabel').value.trim();
+  const command = document.getElementById('tagCmd').value.trim();
+  if (!label || !command) return;
+  document.getElementById('tagLabel').value = '';
+  document.getElementById('tagCmd').value = '';
+  const r = await fetch('/ops/api/tag', {
+    method: 'POST', headers: {'Content-Type': 'application/json', 'X-Pin': PIN},
+    body: JSON.stringify({op: 'save', label, command})
+  });
+  const d = await r.json();
+  if (d.ok) renderTags(d.tags);
+}
+
+async function removeTag(label) {
+  const r = await fetch('/ops/api/tag', {
+    method: 'POST', headers: {'Content-Type': 'application/json', 'X-Pin': PIN},
+    body: JSON.stringify({op: 'delete', label})
+  });
+  const d = await r.json();
+  if (d.ok) renderTags(d.tags);
+}
+
+async function sendMsg() {
+  const inp = document.getElementById('msgInput');
+  const fileInp = document.getElementById('imgInput');
+  const text = inp.value.trim();
+  const file = fileInp.files[0];
+  if (!text && !file) return;
+
+  appendMsg(text || '[傳送圖片]', 'user');
+  inp.value = '';
+  fileInp.value = '';
+  document.getElementById('imgBadge').style.display = 'none';
+
+  const loading = appendMsg('處理中...', 'bot');
+  const fd = new FormData();
+  fd.append('mode', MODE);
+  fd.append('text', text);
+  if (file) fd.append('image', file);
+
+  try {
+    const r = await fetch('/ops/api/chat', {
+      method: 'POST',
+      headers: {'X-Pin': PIN},
+      body: fd
+    });
+    const d = await r.json();
+    loading.textContent = d.ok ? d.reply : ('錯誤：' + (d.error || '未知錯誤'));
+    if (d.todos) renderTodos(d.todos);
+  } catch (e) {
+    loading.textContent = '連線失敗：' + e.message;
+  }
+}
 </script>
 </body>
-</html>"""
-    return html
-# === [OPS_APP 4/4] END ===
+</html>
+"""
+# === [OPS_APP.PY PART 4B/4 結束：JavaScript 互動邏輯與檔案結尾] ===
