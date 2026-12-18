@@ -1688,18 +1688,15 @@ function switchProj(p){
 # === [PART 7C/9] END ===
 
 
-
-
-
-
 # === [PART 7D/9] START ===
 # 【功能備註】外部功能模組匯入（共用 todo_module、tag_module 與專屬 genie_proj_module）與核心組裝（D段）
 from todo_module import TODO_JS
 from tag_module import TAG_JS
 from genie_proj_module import PROJ_JS
 
-HTML_JS_MODULES = TODO_JS + "\n" + TAG_JS + "\n" + PROJ_JS + "\n" + HTML_JS_CORE + "\n" + HTML_JS_TABS + "\n" + HTML_JS_SYNC
+HTML_JS_MODULES = "<script>\n" + TODO_JS + "\n" + TAG_JS + "\n" + PROJ_JS + "\n" + HTML_JS_CORE + "\n" + HTML_JS_TABS + "\n" + HTML_JS_SYNC
 # === [PART 7D/9] END ===
+
 
 
 
