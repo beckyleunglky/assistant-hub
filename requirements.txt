@@ -1,7 +1,6 @@
 flask
 requests
-google-genai
 pytz
 gunicorn
-gspread
+google-genai
 python-dotenv
