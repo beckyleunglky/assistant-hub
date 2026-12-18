@@ -450,11 +450,12 @@ def handle_daily_analysis(sh):
 
 
 # === [PART 4C/9] START ===
-# 【功能備註】Chat/Project 三層記憶聯網問答（委託 proj_module 執行）
+# 【功能備註】Chat/Project 三層記憶聯網問答（委託 genie_proj_module 執行）
 def handle_consultant_mode(sh, text, imgs, proj, ts_str):
-    from proj_module import handle_project_chat
+    from genie_proj_module import handle_project_chat
     return handle_project_chat(sh, text, imgs, proj, ts_str)
 # === [PART 4C/9] END ===
+
 
 
 
@@ -803,9 +804,9 @@ def _fmt_search_row(s_title, idx, r, show_sheet=False):
     return (prefix, " | ".join(vals))
 
 def _gas_post_row(sheet_title, payload):
-    url = os.environ.get("GAS_WEBAPP_URL", "").strip()
+    url = os.environ.get("GENIE_GAS_URL", "").strip()
     if not url:
-        return False, "未設定 GAS_WEBAPP_URL"
+        return False, "未設定 GENIE_GAS_URL"
     try:
         invalidate_sheet_cache(sheet_title)
         body = {"sheet": sheet_title}
@@ -1700,6 +1701,8 @@ from genie_proj_module import PROJ_JS
 HTML_JS_MODULES = TODO_JS + "\n" + TAG_JS + "\n" + PROJ_JS + "\n" + HTML_JS_CORE + "\n" + HTML_JS_TABS + "\n" + HTML_JS_SYNC
 # === [PART 7D/9] END ===
 
+
+
 # === [PART 7E/9] START ===
 # 【功能備註】前端初始化boot()、雲端To-Do與Tools背景同步、ServiceWorker註冊及HTML_APP組合（E段）
 HTML_JS_BOOT = """
@@ -1732,12 +1735,8 @@ boot();
 </script></div></body></html>
 """
 
-HTML_APP = HTML_CSS_BASE + HTML_CSS_PC + HTML_BODY + HTML_JS_MODULES + HTML_JS_BOOT
+HTML_APP = HTML_HEAD + HTML_JS_MODULES + HTML_JS_BOOT
 # === [PART 7E/9] END ===
-
-
-
-
 
 
 # === [PART 8A/9] START ===
@@ -1787,22 +1786,15 @@ def build_genie_png():
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw))) + chunk(b"IEND", b"")
 
 def check_pin(req_pin):
-    expected = os.environ.get("APP_PIN", "").strip()
+    expected = os.environ.get("GENIE_PIN", "").strip()
     return (not expected) or (str(req_pin or "").strip() == expected)
 # === [PART 8A/9] END ===
 
 
-
 # === [PART 8B/9] START ===
-# 【功能備註】主畫面 /app 路由、Android WebAPK 完整 Manifest、Service Worker 與全尺寸 PNG 圖示（B段）
+# 【功能備註】主畫面 /genie/app 路由、Android WebAPK 完整 Manifest、Service Worker 與全尺寸 PNG 圖示（B段）
 from flask import Response
-from todo_module import todo_bp
-from tag_module import tag_bp
-from proj_module import proj_bp, load_cloud_projects
-
-app.register_blueprint(todo_bp)
-app.register_blueprint(tag_bp)
-app.register_blueprint(proj_bp)
+from genie_proj_module import load_cloud_projects
 
 def _get_sized_genie_png(target_size):
     raw_png = build_genie_png()
@@ -1817,12 +1809,12 @@ def _get_sized_genie_png(target_size):
     except Exception:
         return raw_png
 
-@app.route("/")
-@app.route("/app")
+@genie_bp.route("/")
+@genie_bp.route("/app")
 def index_app():
     return Response(HTML_APP, mimetype="text/html")
 
-@app.route("/sw.js")
+@genie_bp.route("/sw.js")
 def service_worker_js():
     sw_code = (
         "self.addEventListener('install', e => self.skipWaiting());\n"
@@ -1831,44 +1823,44 @@ def service_worker_js():
     )
     return Response(sw_code, mimetype="application/javascript", headers={"Cache-Control": "no-cache"})
 
-@app.route("/manifest.json")
+@genie_bp.route("/manifest.json")
 def manifest_json():
     return jsonify({
-        "id": "/app",
+        "id": "/genie/app",
         "name": "Genie 個人助理",
         "short_name": "Genie",
         "description": "Genie 個人生活總管與智慧助理",
-        "start_url": "/app",
-        "scope": "/",
+        "start_url": "/genie/app",
+        "scope": "/genie/",
         "display": "standalone",
         "orientation": "portrait",
         "background_color": "#ffffff",
         "theme_color": "#d97706",
         "icons": [
-            {"src": "/icon-192.png?v=6", "sizes": "192x192", "type": "image/png", "purpose": "any"},
-            {"src": "/icon-192.png?v=6", "sizes": "192x192", "type": "image/png", "purpose": "maskable"},
-            {"src": "/icon-512.png?v=6", "sizes": "512x512", "type": "image/png", "purpose": "any"},
-            {"src": "/icon-512.png?v=6", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}
+            {"src": "/genie/icon-192.png?v=6", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+            {"src": "/genie/icon-192.png?v=6", "sizes": "192x192", "type": "image/png", "purpose": "maskable"},
+            {"src": "/genie/icon-512.png?v=6", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+            {"src": "/genie/icon-512.png?v=6", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}
         ]
     })
 
-@app.route("/icon.png")
-@app.route("/icon-192.png")
-@app.route("/apple-touch-icon.png")
-@app.route("/apple-touch-icon-precomposed.png")
-@app.route("/favicon.ico")
+@genie_bp.route("/icon.png")
+@genie_bp.route("/icon-192.png")
+@genie_bp.route("/apple-touch-icon.png")
+@genie_bp.route("/apple-touch-icon-precomposed.png")
+@genie_bp.route("/favicon.ico")
 def genie_icon_192():
     return Response(_get_sized_genie_png(192), mimetype="image/png", headers={"Cache-Control": "public, max-age=86400"})
 
-@app.route("/icon-512.png")
+@genie_bp.route("/icon-512.png")
 def genie_icon_512():
     return Response(_get_sized_genie_png(512), mimetype="image/png", headers={"Cache-Control": "public, max-age=86400"})
 
-@app.route("/blank.png")
+@genie_bp.route("/blank.png")
 def blank_png():
     return Response(build_blank_png(), mimetype="image/png", headers={"Cache-Control": "public, max-age=86400"})
 
-@app.route("/api/dash")
+@genie_bp.route("/api/dash")
 def api_dash():
     if not check_pin(request.args.get("pin")):
         return jsonify({"error": "Unauthorized"}), 401
@@ -1880,10 +1872,9 @@ def api_dash():
 # === [PART 8B/9] END ===
 
 
-
 # === [PART 9/9] START ===
-# 【功能備註】對話主路由與伺服器啟動入口（專案管理路由已抽離至 proj_module.py）
-@app.route("/api/chat", methods=["POST"])
+# 【功能備註】對話主路由（總入口由 app.py 啟動）
+@genie_bp.route("/api/chat", methods=["POST"])
 def api_chat():
     data = request.get_json(silent=True) or {}
     if not check_pin(data.get("pin")):
@@ -1893,10 +1884,7 @@ def api_chat():
         return jsonify({"reply": rep})
     except Exception as e:
         return jsonify({"reply": f"⚠️ 系統錯誤：{str(e)}"})
-
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port)
 # === [PART 9/9] END ===
+
 
 
