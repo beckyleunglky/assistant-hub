@@ -170,7 +170,7 @@ def genie_chat():
 # === [GENIE_APP 2/5] END ===
 
 # === [GENIE_APP 3/5] START ===
-# 功能：Genie 主頁面路由與暖金主題 CSS 樣式 (整合 PROJ_CSS, TODO_CSS, TAG_CSS)
+# 功能：Genie 主頁面路由、暖金主題 CSS 與 HTML 結構
 @genie_bp.route("/")
 @genie_bp.route("")
 def genie_index():
@@ -220,7 +220,46 @@ body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", R
 {TAG_CSS}
 </style>
 </head>
+<body>
+<div id="pinOverlay" class="pin-overlay">
+    <div class="pin-card">
+        <div style="font-size:36px; margin-bottom:8px;">✨</div>
+        <h2 style="margin:0 0 6px 0; color:#78350F; font-size:18px;">Genie 個人生活總管</h2>
+        <p style="margin:0 0 14px 0; font-size:12.5px; color:#92400E;">請輸入存取 PIN 碼解鎖</p>
+        <input type="password" id="pinInput" placeholder="輸入 PIN 碼" style="width:100%; padding:10px; border-radius:10px; border:1px solid #FCD34D; font-size:15px; text-align:center; margin-bottom:10px;" onkeydown="if(event.key==='Enter') verifyPin()">
+        <button onclick="verifyPin()" style="width:100%; padding:10px; border-radius:10px; border:none; background:#F59E0B; color:white; font-weight:700; font-size:14px; cursor:pointer;">解鎖進入</button>
+        <div id="pinErr" style="color:#DC2626; font-size:12px; margin-top:8px;"></div>
+    </div>
+</div>
+<div class="topbar">
+    <div class="brand">✨ Genie</div>
+    <div class="nav-btns">
+        <button class="nav-btn" onclick="openTodoModal()">✅ To-Do</button>
+        <button class="nav-btn" onclick="openProjModal()">📊 Project</button>
+        <a class="nav-btn" href="/ops" style="background:#EFF6FF; border-color:#BFDBFE; color:#1E40AF;">💼 切換 Ops</a>
+    </div>
+</div>
+<div id="chatWrap" class="chat-wrap">
+    <div class="msg bot">你好！我係 **Genie** ✨\n有咩行程、待辦事項或者專案想我幫你跟進？</div>
+</div>
+<div class="bottom-dock">
+    <div id="quickTagsBar" class="quick-tags-bar"></div>
+    <div id="imgPreviewBar" class="img-preview-bar">
+        <span id="imgFileName">已附加圖片</span>
+        <button onclick="clearImage()" style="border:none; background:#FEE2E2; color:#991B1B; border-radius:6px; padding:2px 6px; cursor:pointer; font-size:11px;">移除</button>
+    </div>
+    <div class="input-area">
+        <input type="file" id="imgInput" accept="image/*" style="display:none" onchange="handleImageSelect(event)">
+        <button class="icon-btn" onclick="document.getElementById('imgInput').click()" title="上傳圖片">📷</button>
+        <textarea id="userInput" class="input-box" rows="1" placeholder="輸入訊息或指令..." onkeydown="if(event.key==='Enter' && !event.shiftKey){{ event.preventDefault(); sendMsg(); }}"></textarea>
+        <button id="sendBtn" class="send-btn" onclick="sendMsg()">發送</button>
+    </div>
+</div>
+{PROJ_HTML}
+{TODO_HTML}
+{TAG_HTML}
 # === [GENIE_APP 3/5] END ===
+
 
 # === [GENIE_APP 4/5] START ===
 # 功能：Genie 主頁面 HTML 結構 (頂部導航列、對話區、輸入框與 PROJ/TODO/TAG 彈窗)
