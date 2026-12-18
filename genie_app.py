@@ -654,3 +654,174 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   </div>
 </footer>
 # === [GENIE_APP.PY PART 5A/5 END] ===
+
+
+# === [GENIE_APP.PY PART 5B/5 START] ===
+<script>
+let PIN = localStorage.getItem('genie_pin') || new URLSearchParams(location.search).get('pin') || '';
+let MODE = 'record';
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/genie/sw.js').catch(()=>{});
+}
+
+async function verifyPin(auto=false) {
+  const val = auto ? PIN : document.getElementById('pinInput').value.trim();
+  if (!val) return;
+  const r = await fetch('/genie/api/verify', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', 'X-Pin': val},
+    body: JSON.stringify({pin: val})
+  });
+  if (r.ok) {
+    PIN = val;
+    localStorage.setItem('genie_pin', PIN);
+    document.getElementById('pinOverlay').style.display = 'none';
+    loadBootstrap();
+    mountSubModule('proj', '/genie/proj/ui');
+    mountSubModule('todo', '/genie/todo/ui');
+    mountSubModule('tools', '/genie/tag/ui');
+  } else if (!auto) {
+    document.getElementById('pinErr').textContent = 'PIN 碼錯誤，請重試';
+  }
+}
+
+if (PIN) verifyPin(true);
+
+async function mountSubModule(panelId, url) {
+  try {
+    const r = await fetch(url, {headers: {'X-Pin': PIN}});
+    if (!r.ok) return;
+    const html = await r.text();
+    const box = document.getElementById('panel-' + panelId);
+    box.innerHTML = html;
+    box.querySelectorAll('script').forEach(oldScript => {
+      const s = document.createElement('script');
+      s.textContent = oldScript.textContent;
+      document.body.appendChild(s);
+    });
+  } catch (e) {}
+}
+
+function switchTab(name, btn) {
+  document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.getElementById('panel-' + name).classList.add('active');
+  btn.classList.add('active');
+  document.getElementById('mainFooter').style.display = (name === 'main') ? 'flex' : 'none';
+}
+
+function setMode(m) {
+  MODE = m;
+  document.getElementById('modeRecord').classList.toggle('active', m === 'record');
+  document.getElementById('modeAuto').classList.toggle('active', m === 'auto');
+  document.getElementById('modeChat').classList.toggle('active', m === 'chat');
+}
+
+function onPickImg() {
+  const f = document.getElementById('imgInput').files[0];
+  document.getElementById('imgBadge').style.display = f ? 'inline' : 'none';
+}
+
+function appendMsg(text, who, previewObj=null) {
+  const box = document.getElementById('chatBox');
+  const div = document.createElement('div');
+  div.className = 'msg ' + who;
+  div.textContent = text;
+  if (previewObj) {
+    const act = document.createElement('div');
+    act.className = 'preview-actions';
+    const okBtn = document.createElement('button');
+    okBtn.className = 'btn-gold';
+    okBtn.textContent = '✅ 確認寫入 ' + previewObj.sheet;
+    okBtn.onclick = async () => {
+      okBtn.disabled = true;
+      okBtn.textContent = '寫入中...';
+      const r = await fetch('/genie/api/commit', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json', 'X-Pin': PIN},
+        body: JSON.stringify(previewObj)
+      });
+      const d = await r.json();
+      if (d.ok) {
+        act.remove();
+        appendMsg(d.reply, 'bot');
+        if (d.summary) document.getElementById('summaryBar').textContent = d.summary;
+      } else {
+        okBtn.disabled = false;
+        okBtn.textContent = '❌ 失敗，重試';
+      }
+    };
+    const cancelBtn = document.createElement('button');
+    cancelBtn.className = 'btn-icon';
+    cancelBtn.textContent = '取消';
+    cancelBtn.onclick = () => act.remove();
+    act.appendChild(okBtn);
+    act.appendChild(cancelBtn);
+    div.appendChild(act);
+  }
+  box.appendChild(div);
+  box.parentElement.scrollTop = box.parentElement.scrollHeight;
+  return div;
+}
+
+async function loadBootstrap() {
+  const r = await fetch('/genie/api/bootstrap', {headers: {'X-Pin': PIN}});
+  const d = await r.json();
+  if (d.ok) {
+    if (d.summary) document.getElementById('summaryBar').textContent = d.summary;
+    const box = document.getElementById('chatBox');
+    box.innerHTML = '';
+    if (d.history && d.history.length > 0) {
+      d.history.forEach(h => {
+        appendMsg(h.text, h.role === 'user' ? 'user' : 'bot');
+      });
+    } else {
+      appendMsg('你好！支援文字或拍照自動解析：記帳、飲食營養、體脂、護膚、庫存，或輸入「查詢 Food 5」查看紀錄。', 'bot');
+    }
+  }
+}
+
+async function sendMsg() {
+  const inp = document.getElementById('msgInput');
+  const fileInp = document.getElementById('imgInput');
+  const text = inp.value.trim();
+  const file = fileInp.files[0];
+  if (!text && !file) return;
+
+  appendMsg(text || '[傳送圖片]', 'user');
+  inp.value = '';
+  fileInp.value = '';
+  document.getElementById('imgBadge').style.display = 'none';
+
+  const loading = appendMsg('處理中...', 'bot');
+  const fd = new FormData();
+  fd.append('mode', MODE === 'chat' ? 'chat' : 'record');
+  fd.append('auto_save', MODE === 'auto' ? '1' : '0');
+  fd.append('text', text);
+  if (file) fd.append('image', file);
+
+  try {
+    const r = await fetch('/genie/api/chat', {
+      method: 'POST',
+      headers: {'X-Pin': PIN},
+      body: fd
+    });
+    const d = await r.json();
+    loading.remove();
+    if (d.ok) {
+      appendMsg(d.reply, 'bot', d.preview || null);
+      if (d.summary) document.getElementById('summaryBar').textContent = d.summary;
+    } else {
+      appendMsg('錯誤：' + (d.error || '未知錯誤'), 'bot');
+    }
+  } catch (e) {
+    loading.textContent = '連線失敗：' + e.message;
+  }
+}
+</script>
+</body>
+</html>
+"""
+# === [GENIE_APP.PY PART 5B/5 END] ===
+
