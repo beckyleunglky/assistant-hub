@@ -20,7 +20,7 @@ def _pack_core_and_url(core_txt, url_txt):
     return f"{c}||URL||{u}" if u else c
 
 def load_cloud_projects(sh=None):
-    from main import get_sheet, get_chat_ws, col_val
+    from genie_app import get_sheet, get_chat_ws, col_val
     projs = {
         "record": {"id": "record", "name": "📝 Record", "mode": "record", "core": "", "url": "", "msgs": []},
         "advisor": {"id": "advisor", "name": "💬 Chat", "mode": "consultant", "core": "", "url": "", "msgs": []}
@@ -87,14 +87,14 @@ def _hk_ts():
     return datetime.now(pytz.timezone("Asia/Hong_Kong")).strftime("%Y-%m-%d %H:%M")
 
 def update_project_core(pid, pname, core_txt, url_txt=""):
-    from main import save_chat_turn
+    from genie_app import save_chat_turn
     if not pid or pid in ("record", "advisor", "ocr"):
         return
     packed = _pack_core_and_url(core_txt, url_txt)
     save_chat_turn(pid, pname, packed, "sys", "core_updated", _hk_ts())
 
 def toggle_msg_star(pid, pname, core_txt, msg_txt, is_star, url_txt=""):
-    from main import save_chat_turn
+    from genie_app import save_chat_turn
     if not pid or not msg_txt or pid in ("record", "ocr"):
         return
     flag = "1" if is_star else "0"
@@ -102,14 +102,14 @@ def toggle_msg_star(pid, pname, core_txt, msg_txt, is_star, url_txt=""):
     save_chat_turn(pid, pname, packed, "sys", f"star:{flag}:{msg_txt}", _hk_ts())
 
 def clear_unstarred_project(pid, pname, core_txt, url_txt=""):
-    from main import save_chat_turn
+    from genie_app import save_chat_turn
     if not pid or pid in ("record", "ocr"):
         return
     packed = _pack_core_and_url(core_txt, url_txt)
     save_chat_turn(pid, pname, packed, "sys", "cleared", _hk_ts())
 
 def rename_cloud_project(pid, new_name):
-    from main import get_sheet, get_chat_ws, col_val
+    from genie_app import get_sheet, get_chat_ws, col_val
     if not pid or not new_name or pid in ("record", "advisor", "ocr"):
         return
     sh = get_sheet()
@@ -120,7 +120,7 @@ def rename_cloud_project(pid, new_name):
             ws.update_cell(idx, 2, new_name)
 
 def delete_cloud_project(pid):
-    from main import get_sheet, get_chat_ws, col_val
+    from genie_app import get_sheet, get_chat_ws, col_val
     if not pid or pid in ("record", "advisor", "ocr"):
         return
     sh = get_sheet()
@@ -137,7 +137,7 @@ def delete_cloud_project(pid):
 # === [PROJ_MODULE 3/5] START ===
 # 【功能備註】Genie 獨立專案與雙層記憶模組（第3段：三層精簡記憶Prompt組合與聯網思考引擎）
 def handle_project_chat(sh, text, imgs, proj, ts_str):
-    from main import save_chat_turn, build_sheets_context, _b64_to_part, call_gemini_smart
+    from genie_app import save_chat_turn, build_sheets_context, _b64_to_part, call_gemini_smart
     pid = proj.get("id", "advisor")
     pname = proj.get("name", "💬 Chat")
     sh.preload(["chat_logs", "intake", "accounting"] if pid == "advisor" else ["chat_logs"])
@@ -185,7 +185,7 @@ def handle_project_chat(sh, text, imgs, proj, ts_str):
 # 【功能備註】Genie 獨立專案與雙層記憶模組（第4段：/api/*_proj 專案管理、Gemini連結與星標API路由）
 @proj_bp.route("/api/new_proj", methods=["POST"])
 def api_new_proj():
-    from main import check_pin, save_chat_turn
+    from genie_app import check_pin, save_chat_turn
     data = request.get_json(silent=True) or {}
     if not check_pin(data.get("pin")):
         return jsonify({"error": "Unauthorized"}), 401
@@ -199,7 +199,7 @@ def api_new_proj():
 
 @proj_bp.route("/api/proj_core", methods=["POST"])
 def api_proj_core():
-    from main import check_pin
+    from genie_app import check_pin
     data = request.get_json(silent=True) or {}
     if not check_pin(data.get("pin")):
         return jsonify({"error": "Unauthorized"}), 401
@@ -211,7 +211,7 @@ def api_proj_core():
 
 @proj_bp.route("/api/proj_star", methods=["POST"])
 def api_proj_star():
-    from main import check_pin
+    from genie_app import check_pin
     data = request.get_json(silent=True) or {}
     if not check_pin(data.get("pin")):
         return jsonify({"error": "Unauthorized"}), 401
@@ -223,7 +223,7 @@ def api_proj_star():
 
 @proj_bp.route("/api/proj_clear", methods=["POST"])
 def api_proj_clear():
-    from main import check_pin
+    from genie_app import check_pin
     data = request.get_json(silent=True) or {}
     if not check_pin(data.get("pin")):
         return jsonify({"error": "Unauthorized"}), 401
@@ -235,7 +235,7 @@ def api_proj_clear():
 
 @proj_bp.route("/api/rename_proj", methods=["POST"])
 def api_rename_proj():
-    from main import check_pin
+    from genie_app import check_pin
     data = request.get_json(silent=True) or {}
     if not check_pin(data.get("pin")):
         return jsonify({"error": "Unauthorized"}), 401
@@ -247,7 +247,7 @@ def api_rename_proj():
 
 @proj_bp.route("/api/delete_proj", methods=["POST"])
 def api_delete_proj():
-    from main import check_pin
+    from genie_app import check_pin
     data = request.get_json(silent=True) or {}
     if not check_pin(data.get("pin")):
         return jsonify({"error": "Unauthorized"}), 401
@@ -294,7 +294,7 @@ async function saveCoreModal(){
   closeCoreModal();
   renderChat();
   try {
-    await fetch("/api/proj_core", {
+    await fetch("/genie/api/proj_core", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({pin: pin, id: p.id, name: p.name, core: newCore, url: newUrl})
@@ -312,7 +312,7 @@ async function openBoundGemini(){
     targetUrl = inp.trim() || "https://google.com";
     p.url = targetUrl;
     try {
-      await fetch("/api/proj_core", {
+      await fetch("/genie/api/proj_core", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify({pin: pin, id: p.id, name: p.name, core: p.core || "", url: targetUrl})
@@ -336,7 +336,7 @@ async function toggleBubbleStar(msgObj, starBtn, bubbleEl){
   starBtn.style.opacity = nextStar ? "1" : "0.55";
   bubbleEl.style.borderColor = nextStar ? "#eab308" : "";
   try {
-    await fetch("/api/proj_star", {
+    await fetch("/genie/api/proj_star", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({pin: pin, id: p.id, name: p.name, core: p.core || "", url: p.url || "", text: msgObj.text, star: nextStar})
@@ -353,7 +353,7 @@ async function clearProjectUnstarred(){
   p.msgs = (p.msgs || []).filter(m => m.star);
   renderChat();
   try {
-    await fetch("/api/proj_clear", {
+    await fetch("/genie/api/proj_clear", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({pin: pin, id: p.id, name: p.name, core: p.core || "", url: p.url || ""})
