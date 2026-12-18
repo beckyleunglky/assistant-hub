@@ -1,24 +1,180 @@
-# === [GENIE_APP.PY PART 1/4 開始：基礎設定、PIN 驗證與 PWA 路由] ===
+# === [GENIE_APP.PY PART 1/5 START] ===
+# 【功能備註】基礎設定、20秒TTL快取、寫入失效與 GENIE_GAS_URL 並行試算表轉接引擎
 import os
-import json
+import io
 import re
-from datetime import datetime, timezone, timedelta
+import json
+import time
+import base64
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+import pytz
+import requests
+from google import genai
+from google.genai import types
 from flask import Blueprint, request, jsonify, Response
-from core_db import gas_call
-from core_ai import call_ai
-from shared_todo import get_todos, add_todo, update_todo_status
-from shared_tag import get_tags, save_tag, delete_tag
+from dotenv import load_dotenv
 
-genie_bp = Blueprint("genie", __name__)
-HKT = timezone(timedelta(hours=8))
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
-def _now_str():
-    return datetime.now(HKT).strftime("%Y-%m-%d %H:%M:%S")
+genie_bp = Blueprint("genie_bp", __name__)
 
-def _today_str():
-    return datetime.now(HKT).strftime("%Y-%m-%d")
+CACHE_TTL = 20.0
+_CACHE_LOCK = threading.Lock()
+_SHEET_CACHE = {}
+_CHAT_LOG_LOCK = threading.Lock()
 
-def _check_pin(req):
+def invalidate_sheet_cache(sheet_name=None):
+    with _CACHE_LOCK:
+        if sheet_name is None:
+            _SHEET_CACHE.clear()
+        else:
+            _SHEET_CACHE.pop(str(sheet_name).strip().lower(), None)
+
+def safe_float(val, default=0.0):
+    if val is None:
+        return default
+    s = re.sub(r"[^0-9.\-]", "", str(val).strip())
+    if not s or s in ("-", ".", "-."):
+        return default
+    try:
+        return float(s)
+    except Exception:
+        return default
+
+def _gas_url():
+    url = os.environ.get("GENIE_GAS_URL", "").strip()
+    if not url:
+        raise RuntimeError("Missing GENIE_GAS_URL")
+    return url
+
+def _gas_get(sheet_name, use_cache=True):
+    key = str(sheet_name).strip().lower()
+    if use_cache:
+        now = time.monotonic()
+        with _CACHE_LOCK:
+            cached = _SHEET_CACHE.get(key)
+            if cached and (now - cached[0]) < CACHE_TTL:
+                return [list(r) for r in cached[1]]
+    r = requests.get(_gas_url(), params={"sheet": sheet_name}, timeout=25)
+    r.raise_for_status()
+    d = r.json()
+    if "error" in d:
+        return None
+    vals = d.get("values") or []
+    with _CACHE_LOCK:
+        _SHEET_CACHE[key] = (time.monotonic(), [list(r) for r in vals])
+    return [list(r) for r in vals]
+
+def _gas_post(payload):
+    sheet_name = payload.get("sheet")
+    if sheet_name:
+        invalidate_sheet_cache(sheet_name)
+    r = requests.post(_gas_url(), json=payload, timeout=25)
+    r.raise_for_status()
+    if sheet_name:
+        invalidate_sheet_cache(sheet_name)
+    return r.json()
+
+class GasWorksheet:
+    def __init__(self, title, rows=None):
+        self.title = title
+        self._rows = rows
+
+    def get_all_values(self):
+        if self._rows is not None:
+            return self._rows
+        vals = _gas_get(self.title)
+        self._rows = vals if vals is not None else []
+        return self._rows
+
+    def append_row(self, row, value_input_option="USER_ENTERED"):
+        _gas_post({"action": "append", "sheet": self.title, "rows": [row]})
+        if self._rows is not None:
+            self._rows.append(row)
+
+    def update_cell(self, r_idx, c_idx, val):
+        rows = self.get_all_values()
+        if len(rows) >= r_idx:
+            target_row = list(rows[r_idx - 1])
+            while len(target_row) < c_idx:
+                target_row.append("")
+            target_row[c_idx - 1] = val
+            _gas_post({"action": "update", "sheet": self.title, "row_index": r_idx, "row": target_row})
+            rows[r_idx - 1] = target_row
+
+    def delete_rows(self, r_idx):
+        _gas_post({"action": "delete", "sheet": self.title, "row_index": r_idx})
+        if self._rows is not None and len(self._rows) >= r_idx:
+            self._rows.pop(r_idx - 1)
+
+class GasSpreadsheet:
+    def __init__(self):
+        self._sheets = {}
+
+    def get_or_init(self, name):
+        key = name.strip().lower()
+        if key not in self._sheets:
+            vals = _gas_get(name)
+            if vals is None:
+                return None
+            self._sheets[key] = GasWorksheet(name, vals)
+        return self._sheets[key]
+
+    def preload(self, names):
+        missing = [n for n in names if n and n.strip().lower() not in self._sheets]
+        if not missing:
+            return
+        def _fetch_one(n):
+            return n, _gas_get(n)
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            for n, vals in ex.map(_fetch_one, missing):
+                if vals is not None:
+                    self._sheets[n.strip().lower()] = GasWorksheet(n, vals)
+
+    def add_worksheet(self, title, rows=1000, cols=8):
+        ws = GasWorksheet(title, [])
+        self._sheets[title.strip().lower()] = ws
+        return ws
+
+def get_sheet():
+    return GasSpreadsheet()
+
+def get_ws_ci(sh, name):
+    return sh.get_or_init(name)
+
+def get_daily_targets(sh):
+    p_tgt = safe_float(os.environ.get("TARGET_PROTEIN", 100), 100.0)
+    fe_tgt = safe_float(os.environ.get("TARGET_IRON", 18), 18.0)
+    w_tgt = safe_float(os.environ.get("TARGET_WATER", 2000), 2000.0)
+    kcal_tgt = safe_float(os.environ.get("TARGET_KCAL", 1600), 1600.0)
+    ws = get_ws_ci(sh, "targets")
+    if ws:
+        for r in ws.get_all_values():
+            if len(r) < 2:
+                continue
+            k, v = str(r[0]).lower(), safe_float(r[1], 0)
+            if v <= 0:
+                continue
+            if "protein" in k or "蛋白" in k:
+                p_tgt = v
+            elif "iron" in k or "鐵" in k:
+                fe_tgt = v
+            elif "water" in k or "水" in k:
+                w_tgt = v
+            elif "kcal" in k or "cal" in k or "熱量" in k or "卡" in k:
+                kcal_tgt = v
+    return p_tgt, fe_tgt, w_tgt, kcal_tgt
+# === [GENIE_APP.PY PART 1/5 END] ===
+
+
+# === [GENIE_APP.PY PART 2/5 START] ===
+# 【功能備註】原版 Gemini (google-genai) + OpenRouter + Groq 三重備援呼叫與 chat_logs 歷史讀寫
+def get_hk_now():
+    return datetime.now(pytz.timezone("Asia/Hong_Kong"))
+
+def check_pin(req):
     expected = os.environ.get("GENIE_PIN", "").strip()
     if not expected:
         return True
@@ -27,9 +183,258 @@ def _check_pin(req):
         pin = (req.get_json(silent=True) or {}).get("pin", "")
     return str(pin).strip() == expected
 
+def _parse_json_loose(text):
+    if not text:
+        return None
+    s = str(text).strip()
+    s = re.sub(r"^```(?:json)?\s*|\s*```$", "", s, flags=re.IGNORECASE | re.MULTILINE).strip()
+    try:
+        return json.loads(s)
+    except Exception:
+        m = re.search(r"\{[\s\S]*\}", s)
+        if m:
+            try:
+                return json.loads(m.group(0))
+            except Exception:
+                pass
+    return None
+
+def _call_gemini_text(prompt, sys_inst="", img_bytes=None, mime_type="image/jpeg", json_mode=False):
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("Missing GEMINI_API_KEY")
+    client = genai.Client(api_key=api_key)
+    preferred = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+    candidates = [preferred, "gemini-2.5-flash", "gemini-2.0-flash"]
+    seen = []
+    for m in candidates:
+        if m and m not in seen:
+            seen.append(m)
+
+    contents = []
+    if img_bytes:
+        contents.append(types.Part.from_bytes(data=img_bytes, mime_type=mime_type))
+    contents.append(prompt)
+
+    cfg_args = {"temperature": 0.3}
+    if sys_inst:
+        cfg_args["system_instruction"] = sys_inst
+    if json_mode:
+        cfg_args["response_mime_type"] = "application/json"
+
+    last_err = None
+    for model_name in seen:
+        try:
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=types.GenerateContentConfig(**cfg_args)
+            )
+            if resp and resp.text:
+                return resp.text.strip()
+        except Exception as e:
+            last_err = e
+    raise RuntimeError(f"Gemini failed: {last_err}")
+
+def _call_openai_compat(url, api_key, model, prompt, sys_inst="", img_bytes=None, mime_type="image/jpeg", json_mode=False):
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    messages = []
+    if sys_inst:
+        messages.append({"role": "system", "content": sys_inst})
+    if img_bytes:
+        b64 = base64.b64encode(img_bytes).decode("utf-8")
+        messages.append({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}}
+            ]
+        })
+    else:
+        messages.append({"role": "user", "content": prompt})
+
+    payload = {"model": model, "messages": messages, "temperature": 0.3}
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
+    r = requests.post(url, headers=headers, json=payload, timeout=22)
+    r.raise_for_status()
+    return r.json()["choices"][0]["message"]["content"].strip()
+
+def generate_ai(prompt, sys_inst="", img_bytes=None, mime_type="image/jpeg", json_mode=False):
+    errs = []
+    if os.environ.get("GEMINI_API_KEY", "").strip():
+        try:
+            return _call_gemini_text(prompt, sys_inst, img_bytes, mime_type, json_mode)
+        except Exception as e:
+            errs.append(f"Gemini:{e}")
+
+    groq_key = os.environ.get("GROQ_API_KEY", "").strip()
+    if groq_key:
+        try:
+            g_model = "meta-llama/llama-4-scout-17b-16e-instruct" if img_bytes else "llama-3.3-70b-versatile"
+            return _call_openai_compat("https://groq.com", groq_key, g_model, prompt, sys_inst, img_bytes, mime_type, json_mode)
+        except Exception as e:
+            errs.append(f"Groq:{e}")
+
+    or_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    if or_key:
+        try:
+            return _call_openai_compat("https://openrouter.ai", or_key, "google/gemini-2.0-flash-001", prompt, sys_inst, img_bytes, mime_type, json_mode)
+        except Exception as e:
+            errs.append(f"OpenRouter:{e}")
+
+    raise RuntimeError("All AI providers failed: " + " | ".join(errs))
+
+def load_chat_history(sh, limit=40):
+    ws = get_ws_ci(sh, "chat_logs")
+    if not ws:
+        return []
+    rows = ws.get_all_values()
+    if len(rows) <= 1:
+        return []
+    out = []
+    for r in rows[1:][-limit:]:
+        if len(r) < 3:
+            continue
+        out.append({
+            "ts": str(r[0]).strip(),
+            "role": str(r[1]).strip(),
+            "text": str(r[2]).strip(),
+            "meta": str(r[3]).strip() if len(r) > 3 else ""
+        })
+    return out
+
+def append_chat_log(sh, role, text, meta=""):
+    with _CHAT_LOG_LOCK:
+        ws = get_ws_ci(sh, "chat_logs")
+        if not ws:
+            ws = sh.add_worksheet("chat_logs", cols=4)
+            ws.append_row(["Timestamp", "Role", "Text", "Meta"])
+        ws.append_row([get_hk_now().strftime("%Y-%m-%d %H:%M:%S"), role, str(text), str(meta)])
+# === [GENIE_APP.PY PART 2/5 END] ===
+
+
+# === [GENIE_APP.PY PART 3/5 START] ===
+# 【功能備註】五大生活分頁結構化解析、預覽確認入表、#列號區間查詢與修改邏輯
+SHEET_SCHEMAS = {
+    "Expense": ["Date", "Item", "Category", "Amount", "Payment", "Note"],
+    "Food": ["Date", "Meal", "Food", "Calories", "Protein", "Iron", "Water", "Note"],
+    "Body": ["Date", "Weight", "BodyFat", "Muscle", "Waist", "Note"],
+    "Skincare": ["Date", "TimeOfDay", "Product", "Step", "Note"],
+    "Inventory": ["Timestamp", "Item", "Qty", "Unit", "Location", "Status"],
+}
+
+def _calc_today_summary(sh, today_str):
+    p_tgt, fe_tgt, w_tgt, kcal_tgt = get_daily_targets(sh)
+    kcal = pro = iron = water = 0.0
+    ws_food = get_ws_ci(sh, "Food")
+    if ws_food:
+        for r in ws_food.get_all_values()[1:]:
+            if len(r) >= 4 and str(r[0]).startswith(today_str):
+                kcal += safe_float(r[3], 0)
+                pro += safe_float(r[4], 0) if len(r) > 4 else 0
+                iron += safe_float(r[5], 0) if len(r) > 5 else 0
+                water += safe_float(r[6], 0) if len(r) > 6 else 0
+
+    exp_today = 0.0
+    ws_exp = get_ws_ci(sh, "Expense")
+    if ws_exp:
+        for r in ws_exp.get_all_values()[1:]:
+            if len(r) >= 4 and str(r[0]).startswith(today_str):
+                exp_today += safe_float(r[3], 0)
+
+    return (
+        f"📊 今日累計 ({today_str})\n"
+        f"• 熱量：{kcal:.0f} / {kcal_tgt:.0f} kcal\n"
+        f"• 蛋白：{pro:.1f} / {p_tgt:.0f} g ｜ 鐵：{iron:.1f} / {fe_tgt:.0f} mg\n"
+        f"• 飲水：{water:.0f} / {w_tgt:.0f} ml ｜ 支出：HK${exp_today:.1f}"
+    )
+
+def handle_row_command(sh, text):
+    """處理 #列號 查詢、刪除或修改指令（例：查詢 Expense 最近5筆 / 刪除 Food #12 / 修改 Expense #8 金額 120）"""
+    m_del = re.match(r"^(?:刪除|del|delete)\s+([A-Za-z_]+)\s*#?(\d+)$", text.strip(), re.I)
+    if m_del:
+        sheet_name, r_idx = m_del.group(1), int(m_del.group(2))
+        ws = get_ws_ci(sh, sheet_name)
+        if not ws:
+            return f"❌ 找不到分頁 {sheet_name}"
+        rows = ws.get_all_values()
+        if r_idx < 2 or r_idx > len(rows):
+            return f"❌ 列號 #{r_idx} 超出範圍（目前共 {len(rows)} 列）"
+        deleted = rows[r_idx - 1]
+        ws.delete_rows(r_idx)
+        return f"🗑️ 已刪除 {sheet_name} #{r_idx}：{deleted}"
+
+    m_upd = re.match(r"^(?:修改|edit|update)\s+([A-Za-z_]+)\s*#?(\d+)\s+第?(\d+)欄\s*(.+)$", text.strip(), re.I)
+    if m_upd:
+        sheet_name, r_idx, c_idx, new_val = m_upd.group(1), int(m_upd.group(2)), int(m_upd.group(3)), m_upd.group(4).strip()
+        ws = get_ws_ci(sh, sheet_name)
+        if not ws:
+            return f"❌ 找不到分頁 {sheet_name}"
+        ws.update_cell(r_idx, c_idx, new_val)
+        return f"✏️ 已更新 {sheet_name} #{r_idx} 第{c_idx}欄 為：{new_val}"
+
+    m_q = re.match(r"^(?:查詢|查|list|show)\s+([A-Za-z_]+)(?:\s+(\d+))?$", text.strip(), re.I)
+    if m_q:
+        sheet_name = m_q.group(1)
+        limit = int(m_q.group(2) or 10)
+        ws = get_ws_ci(sh, sheet_name)
+        if not ws:
+            return f"❌ 找不到分頁 {sheet_name}"
+        rows = ws.get_all_values()
+        if len(rows) <= 1:
+            return f"📭 {sheet_name} 目前沒有紀錄"
+        start_idx = max(2, len(rows) - limit + 1)
+        lines = [f"📋 {sheet_name} 最近紀錄（共 {len(rows)-1} 筆）："]
+        for idx in range(start_idx, len(rows) + 1):
+            lines.append(f"#{idx} | " + " | ".join(str(x) for x in rows[idx - 1]))
+        return "\n".join(lines)
+
+    return None
+
+def parse_record_preview(text, img_bytes=None, mime_type="image/jpeg"):
+    now = get_hk_now()
+    today_str = now.strftime("%Y-%m-%d")
+    now_str = now.strftime("%Y-%m-%d %H:%M:%S")
+    sys_inst = f"""你是 Genie 個人生活數據解析器（香港繁體中文）。目前香港日期：{today_str}，時間：{now_str}。
+請分析用戶輸入（文字或收據/食物/體脂磅/護膚品/庫存照片），回傳純 JSON（不要 markdown）：
+{{
+  "sheet": "Expense" | "Food" | "Body" | "Skincare" | "Inventory",
+  "rows": [
+    ["依該分頁欄位順序填入的陣列，可一次多筆"]
+  ],
+  "summary": "給用戶確認的清晰預覽摘要"
+}}
+分頁欄位規則：
+- Expense: ["Date(YYYY-MM-DD)", "Item", "Category(餐飲/交通/購物/醫療/家居/娛樂/其他)", "Amount(純數字HKD)", "Payment(八達通/信用卡/PayMe/現金/Alipay)", "Note"]
+- Food: ["Date(YYYY-MM-DD)", "Meal(早餐/午餐/晚餐/下午茶/宵夜/飲品)", "Food", "Calories(數字)", "Protein(數字g)", "Iron(數字mg)", "Water(數字ml)", "Note"]
+- Body: ["Date(YYYY-MM-DD)", "Weight(kg數字)", "BodyFat(%數字)", "Muscle(kg數字)", "Waist(cm數字)", "Note"]
+- Skincare: ["Date(YYYY-MM-DD)", "TimeOfDay(早/晚)", "Product", "Step(潔面/爽膚/精華/面霜/防曬/面膜)", "Note"]
+- Inventory: ["Timestamp({now_str})", "Item", "Qty(數字)", "Unit", "Location", "Status(充足/偏低/缺貨)"]
+"""
+    raw = generate_ai(text or "請解析圖片中的生活紀錄項目", sys_inst=sys_inst, img_bytes=img_bytes, mime_type=mime_type, json_mode=True)
+    parsed = _parse_json_loose(raw)
+    if not parsed or "sheet" not in parsed or "rows" not in parsed:
+        raise ValueError("無法解析為結構化紀錄，請補充細節或改用純聊天模式")
+    return parsed
+
+def commit_records(sh, sheet_name, rows):
+    ws = get_ws_ci(sh, sheet_name)
+    if not ws:
+        headers = SHEET_SCHEMAS.get(sheet_name, ["Col1", "Col2", "Col3", "Col4", "Col5", "Col6"])
+        ws = sh.add_worksheet(sheet_name, cols=len(headers))
+        ws.append_row(headers)
+    for r in rows:
+        ws.append_row(r)
+    return len(rows)
+# === [GENIE_APP.PY PART 3/5 END] ===
+
+
+# === [GENIE_APP.PY PART 4/5 START] ===
+# 【功能備註】Genie 完整 API 路由（Manifest/SW、Bootstrap歷史與今日統計、預覽確認入表、對話）
 @genie_bp.route("/manifest.json")
 def manifest():
-    data = {
+    return jsonify({
         "name": "Genie 個人生活助理",
         "short_name": "Genie",
         "start_url": "/genie/app",
@@ -37,15 +442,12 @@ def manifest():
         "display": "standalone",
         "background_color": "#121212",
         "theme_color": "#D4AF37",
-        "icons": [
-            {
-                "src": "data:image/svg+xml,%3Csvg xmlns='http://w3.org' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%2318181b'/%3E%3Cpath d='M50 18 L58 42 L82 50 L58 58 L50 82 L42 58 L18 50 L42 42 Z' fill='%23D4AF37'/%3E%3C/svg%3E",
-                "sizes": "192x192",
-                "type": "image/svg+xml"
-            }
-        ]
-    }
-    return jsonify(data)
+        "icons": [{
+            "src": "data:image/svg+xml,%3Csvg xmlns='http://w3.org' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%2318181b'/%3E%3Cpath d='M50 18 L58 42 L82 50 L58 58 L50 82 L42 58 L18 50 L42 42 Z' fill='%23D4AF37'/%3E%3C/svg%3E",
+            "sizes": "192x192",
+            "type": "image/svg+xml"
+        }]
+    })
 
 @genie_bp.route("/sw.js")
 def sw():
@@ -58,62 +460,56 @@ def app_page():
 
 @genie_bp.route("/api/verify", methods=["POST"])
 def api_verify():
-    if not _check_pin(request):
+    if not check_pin(request):
         return jsonify({"ok": False, "error": "PIN 碼錯誤"}), 401
     return jsonify({"ok": True})
-# === [GENIE_APP.PY PART 1/4 結束：基礎設定、PIN 驗證與 PWA 路由] ===
 
-# === [GENIE_APP.PY PART 2/4 開始：Bootstrap、To-Do 與 Tools 標籤 API] ===
 @genie_bp.route("/api/bootstrap", methods=["GET"])
 def api_bootstrap():
-    if not _check_pin(request):
+    if not check_pin(request):
         return jsonify({"ok": False, "error": "未授權"}), 401
     try:
-        todos = get_todos("GENIE")
-        tags = get_tags("GENIE")
-        return jsonify({"ok": True, "todos": todos, "tags": tags})
+        sh = get_sheet()
+        sh.preload(["chat_logs", "Food", "Expense", "targets"])
+        today_str = get_hk_now().strftime("%Y-%m-%d")
+        summary = _calc_today_summary(sh, today_str)
+        history = load_chat_history(sh, limit=40)
+        return jsonify({
+            "ok": True,
+            "summary": summary,
+            "history": history
+        })
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
 
-@genie_bp.route("/api/todo", methods=["POST"])
-def api_todo():
-    if not _check_pin(request):
-        return jsonify({"ok": False, "error": "未授權"}), 401
-    data = request.get_json(silent=True) or {}
-    op = data.get("op", "")
-    try:
-        if op == "add":
-            add_todo("GENIE", data.get("task", ""), data.get("list_name", "General"), data.get("note", ""))
-        elif op == "status":
-            update_todo_status("GENIE", data.get("task", ""), data.get("status", "DONE"), data.get("list_name", "General"), data.get("note", ""))
-        return jsonify({"ok": True, "todos": get_todos("GENIE")})
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 500
-
-@genie_bp.route("/api/tag", methods=["POST"])
-def api_tag():
-    if not _check_pin(request):
+@genie_bp.route("/api/commit", methods=["POST"])
+def api_commit():
+    if not check_pin(request):
         return jsonify({"ok": False, "error": "未授權"}), 401
     data = request.get_json(silent=True) or {}
-    op = data.get("op", "")
+    sheet_name = data.get("sheet", "")
+    rows = data.get("rows", [])
+    if not sheet_name or not rows:
+        return jsonify({"ok": False, "error": "缺少寫入資料"}), 400
     try:
-        if op == "save":
-            save_tag("GENIE", data.get("label", ""), data.get("command", ""), data.get("category", "General"))
-        elif op == "delete":
-            delete_tag("GENIE", data.get("label", ""))
-        return jsonify({"ok": True, "tags": get_tags("GENIE")})
+        sh = get_sheet()
+        cnt = commit_records(sh, sheet_name, rows)
+        today_str = get_hk_now().strftime("%Y-%m-%d")
+        summary = _calc_today_summary(sh, today_str)
+        msg = f"✅ 已成功寫入 {sheet_name}（共 {cnt} 筆）！\n\n{summary}"
+        append_chat_log(sh, "assistant", msg)
+        return jsonify({"ok": True, "reply": msg, "summary": summary})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
-# === [GENIE_APP.PY PART 2/4 結束：Bootstrap、To-Do 與 Tools 標籤 API] ===
 
-# === [GENIE_APP.PY PART 3/4 開始：AI 解析與主對話 /api/chat 路由] ===
 @genie_bp.route("/api/chat", methods=["POST"])
 def api_chat():
-    if not _check_pin(request):
+    if not check_pin(request):
         return jsonify({"ok": False, "error": "未授權"}), 401
 
     mode = request.form.get("mode", "record")
     text = (request.form.get("text") or "").strip()
+    auto_save = request.form.get("auto_save", "0") == "1"
     img_file = request.files.get("image")
     img_bytes = img_file.read() if img_file else None
     mime_type = img_file.mimetype if img_file else "image/jpeg"
@@ -122,50 +518,58 @@ def api_chat():
         return jsonify({"ok": False, "error": "請輸入內容或上傳圖片"}), 400
 
     try:
+        sh = get_sheet()
+        user_display = text if text else "[傳送圖片]"
+        append_chat_log(sh, "user", user_display)
+
+        # 1. 優先檢查 #列號 查詢/修改/刪除指令
+        if text and not img_bytes:
+            row_res = handle_row_command(sh, text)
+            if row_res is not None:
+                append_chat_log(sh, "assistant", row_res)
+                return jsonify({"ok": True, "reply": row_res})
+
+            if text in ("今日統計", "統計", "summary"):
+                today_str = get_hk_now().strftime("%Y-%m-%d")
+                rep = _calc_today_summary(sh, today_str)
+                append_chat_log(sh, "assistant", rep)
+                return jsonify({"ok": True, "reply": rep, "summary": rep})
+
+        # 2. 純聊天問答模式
         if mode == "chat":
-            sys_prompt = f"你是 Genie，貼心高效的香港個人生活助理（繁體中文回覆）。目前香港時間：{_now_str()}。"
-            reply = call_ai(text or "請分析這張圖片", system_instruction=sys_prompt, image_bytes=img_bytes, mime_type=mime_type)
-            gas_call("GENIE", {"action": "append", "sheet": "genie_logs", "row": [_now_str(), "CHAT", text, reply[:500]]})
+            now_str = get_hk_now().strftime("%Y-%m-%d %H:%M:%S")
+            sys_inst = f"你是 Genie，貼心高效的香港個人生活助理（繁體中文回覆）。目前香港時間：{now_str}。"
+            reply = generate_ai(text or "請分析這張圖片", sys_inst=sys_inst, img_bytes=img_bytes, mime_type=mime_type)
+            append_chat_log(sh, "assistant", reply)
             return jsonify({"ok": True, "reply": reply})
 
-        sys_prompt = f"""你是 Genie 個人生活數據解析器。目前香港日期：{_today_str()}，時間：{_now_str()}。
-請分析用戶輸入（文字或收據/食物/體脂磅/產品照片），回傳純 JSON（不要 markdown 標記）：
-{{
-  "category": "Expense" | "Food" | "Body" | "Skincare" | "Inventory" | "Todo",
-  "sheet": "對應分頁名稱 (Expense / Food / Body / Skincare / Inventory / TO-DO)",
-  "row": ["依分類填入對應欄位陣列"],
-  "reply": "簡短親切的繁體中文確認回覆，列出已記錄的關鍵數據"
-}}
-欄位規則：
-- Expense: [Date, Item, Category, Amount_HKD, Payment, Note]
-- Food: [Date, MealType, FoodItem, Calories_kcal, Protein_g, Note]
-- Body: [Date, Weight_kg, BodyFat_pct, Muscle_kg, Note]
-- Skincare: [Date, Product, Step, Frequency, Note]
-- Inventory: [Timestamp, Item, Qty, Unit, Location, Status]
-- Todo: [Timestamp, Task, "OPEN", "General", Note]
-"""
-        raw = call_ai(text or "請解析圖片中的生活紀錄數據", system_instruction=sys_prompt, image_bytes=img_bytes, mime_type=mime_type, json_mode=True)
-        clean_json = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
-        parsed = json.loads(clean_json)
+        # 3. 紀錄解析模式（支援預覽確認 或 直接入表）
+        parsed = parse_record_preview(text, img_bytes=img_bytes, mime_type=mime_type)
+        if auto_save:
+            cnt = commit_records(sh, parsed["sheet"], parsed["rows"])
+            today_str = get_hk_now().strftime("%Y-%m-%d")
+            summary = _calc_today_summary(sh, today_str)
+            rep = f"✅ 已直接寫入 {parsed['sheet']}（{cnt} 筆）：\n{parsed['summary']}\n\n{summary}"
+            append_chat_log(sh, "assistant", rep)
+            return jsonify({"ok": True, "reply": rep, "summary": summary})
 
-        target_sheet = parsed.get("sheet", "Expense")
-        row_data = parsed.get("row", [])
-        reply_msg = parsed.get("reply", "已成功記錄！")
-
-        if row_data:
-            gas_call("GENIE", {"action": "append", "sheet": target_sheet, "row": row_data})
-
+        preview_text = f"🔍 預覽解析（目標分頁：{parsed['sheet']}）：\n{parsed['summary']}"
+        append_chat_log(sh, "assistant", preview_text)
         return jsonify({
             "ok": True,
-            "reply": reply_msg,
-            "category": parsed.get("category"),
-            "todos": get_todos("GENIE") if target_sheet == "TO-DO" else None
+            "reply": preview_text,
+            "preview": {
+                "sheet": parsed["sheet"],
+                "rows": parsed["rows"],
+                "summary": parsed["summary"]
+            }
         })
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
-# === [GENIE_APP.PY PART 3/4 結束：AI 解析與主對話 /api/chat 路由] ===
+# === [GENIE_APP.PY PART 4/5 END] ===
 
-# === [GENIE_APP.PY PART 4A/4 開始：琥珀金 PWA 前端 HTML 與 CSS] ===
+
+# === [GENIE_APP.PY PART 5A/5 START] ===
 HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="zh-HK">
 <head>
@@ -182,30 +586,29 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: var(--bg); color: var(--text); display: flex; flex-direction: column; height: 100dvh; }
-  header { padding: 14px 16px; background: var(--card); border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
-  .brand { font-weight: 700; font-size: 17px; color: var(--gold); letter-spacing: 0.5px; }
-  .tabs { display: flex; gap: 6px; }
-  .tab-btn { background: transparent; border: 1px solid var(--border); color: var(--muted); padding: 6px 12px; border-radius: 18px; font-size: 13px; cursor: pointer; }
+  header { padding: 12px 14px; background: var(--card); border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .brand { font-weight: 700; font-size: 16px; color: var(--gold); letter-spacing: 0.5px; white-space: nowrap; }
+  .tabs { display: flex; gap: 5px; overflow-x: auto; }
+  .tab-btn { background: transparent; border: 1px solid var(--border); color: var(--muted); padding: 5px 10px; border-radius: 16px; font-size: 12px; cursor: pointer; white-space: nowrap; }
   .tab-btn.active { background: var(--gold-dim); border-color: var(--gold); color: var(--gold); font-weight: 600; }
-  main { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
-  .panel { display: none; flex-direction: column; gap: 12px; }
+  .summary-bar { background: #18181b; border-bottom: 1px solid var(--border); padding: 8px 14px; font-size: 12px; color: var(--gold); white-space: pre-line; line-height: 1.4; }
+  main { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+  .panel { display: none; flex-direction: column; gap: 10px; height: 100%; }
   .panel.active { display: flex; }
-  .msg { max-width: 85%; padding: 10px 14px; border-radius: 14px; font-size: 14px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+  .msg { max-width: 86%; padding: 10px 13px; border-radius: 14px; font-size: 14px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
   .msg.user { align-self: flex-end; background: var(--gold); color: #121212; font-weight: 500; }
   .msg.bot { align-self: flex-start; background: var(--card); border: 1px solid var(--border); }
+  .preview-actions { display: flex; gap: 8px; margin-top: 8px; }
   .tag-bar { display: flex; flex-wrap: wrap; gap: 6px; }
-  .tag-chip { background: var(--card); border: 1px solid var(--border); color: var(--text); padding: 6px 11px; border-radius: 16px; font-size: 12px; cursor: pointer; }
-  .todo-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; background: var(--card); border: 1px solid var(--border); padding: 10px 12px; border-radius: 12px; }
-  .todo-item.done { opacity: 0.5; text-decoration: line-through; }
-  .todo-badge { font-size: 11px; color: var(--gold); background: var(--gold-dim); padding: 2px 7px; border-radius: 8px; }
+  .tag-chip { background: var(--card); border: 1px solid var(--border); color: var(--text); padding: 5px 10px; border-radius: 14px; font-size: 12px; cursor: pointer; }
   footer { padding: 10px 12px; background: var(--card); border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
   .mode-row, .input-row { display: flex; gap: 8px; align-items: center; }
   .mode-pill { font-size: 12px; padding: 4px 10px; border-radius: 12px; border: 1px solid var(--border); color: var(--muted); background: transparent; cursor: pointer; }
   .mode-pill.active { border-color: var(--gold); color: var(--gold); background: var(--gold-dim); }
   input[type="text"], input[type="password"] { flex: 1; background: #121212; border: 1px solid var(--border); color: var(--text); padding: 10px 12px; border-radius: 12px; font-size: 15px; outline: none; }
   input[type="text"]:focus { border-color: var(--gold); }
-  .btn-gold { background: var(--gold); color: #121212; border: none; padding: 10px 16px; border-radius: 12px; font-weight: 700; font-size: 14px; cursor: pointer; }
-  .btn-icon { background: #252529; color: var(--text); border: 1px solid var(--border); padding: 10px 12px; border-radius: 12px; cursor: pointer; font-size: 15px; }
+  .btn-gold { background: var(--gold); color: #121212; border: none; padding: 9px 14px; border-radius: 12px; font-weight: 700; font-size: 13px; cursor: pointer; }
+  .btn-icon { background: #252529; color: var(--text); border: 1px solid var(--border); padding: 9px 11px; border-radius: 12px; cursor: pointer; font-size: 14px; }
   #pinOverlay { position: fixed; inset: 0; background: var(--bg); z-index: 99; display: flex; flex-direction: column; justify-content: center; align-items: center; padding: 24px; gap: 14px; }
 </style>
 </head>
@@ -220,251 +623,34 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <header>
   <div class="brand">✦ GENIE</div>
   <div class="tabs">
-    <button class="tab-btn active" onclick="switchTab('main', this)">對話紀錄</button>
+    <button class="tab-btn active" onclick="switchTab('main', this)">對話</button>
+    <button class="tab-btn" onclick="switchTab('proj', this)">📂 Proj</button>
     <button class="tab-btn" onclick="switchTab('todo', this)">To-Do</button>
     <button class="tab-btn" onclick="switchTab('tools', this)">Tools</button>
   </div>
 </header>
+<div id="summaryBar" class="summary-bar">載入今日統計中...</div>
 <main>
   <div id="panel-main" class="panel active">
     <div id="quickTags" class="tag-bar"></div>
-    <div id="chatBox" style="display:flex;flex-direction:column;gap:10px;">
-      <div class="msg bot">你好！傳送文字或收據/食物照片，我會自動幫你分類記帳、飲食、體脂、護膚或庫存。</div>
-    </div>
+    <div id="chatBox" style="display:flex;flex-direction:column;gap:10px;padding-bottom:12px;"></div>
   </div>
-  <div id="panel-todo" class="panel">
-    <div style="display:flex;gap:8px;">
-      <input type="text" id="newTodoTask" placeholder="新增待辦事項...">
-      <input type="text" id="newTodoList" placeholder="分類" value="General" style="max-width:95px;">
-      <button class="btn-gold" onclick="createTodo()">新增</button>
-    </div>
-    <div id="todoList" style="display:flex;flex-direction:column;gap:8px;"></div>
-  </div>
-  <div id="panel-tools" class="panel">
-    <div style="font-size:13px;color:var(--muted);">新增常用快捷指令標籤（點擊一鍵送出）：</div>
-    <div style="display:flex;flex-direction:column;gap:8px;background:var(--card);padding:12px;border-radius:12px;border:1px solid var(--border);">
-      <input type="text" id="tagLabel" placeholder="標籤名稱（例：早餐咖啡）">
-      <input type="text" id="tagCmd" placeholder="指令內容（例：飲食 早餐 美式咖啡 15kcal）">
-      <button class="btn-gold" onclick="createTag()">儲存快捷標籤</button>
-    </div>
-    <div id="manageTags" style="display:flex;flex-direction:column;gap:8px;"></div>
-  </div>
+  <div id="panel-proj" class="panel"></div>
+  <div id="panel-todo" class="panel"></div>
+  <div id="panel-tools" class="panel"></div>
 </main>
-<footer>
+<footer id="mainFooter">
   <div class="mode-row">
-    <button class="mode-pill active" id="modeRecord" onclick="setMode('record')">📝 自動記帳/紀錄</button>
-    <button class="mode-pill" id="modeChat" onclick="setMode('chat')">💬 純聊天問答</button>
-    <span id="imgBadge" style="font-size:12px;color:var(--gold);display:none;">📎 已選圖片</span>
+    <button class="mode-pill active" id="modeRecord" onclick="setMode('record')">📝 紀錄(預覽確認)</button>
+    <button class="mode-pill" id="modeAuto" onclick="setMode('auto')">⚡ 紀錄(直接入表)</button>
+    <button class="mode-pill" id="modeChat" onclick="setMode('chat')">💬 純聊天</button>
+    <span id="imgBadge" style="font-size:12px;color:var(--gold);display:none;">📎 已選圖</span>
   </div>
   <div class="input-row">
     <input type="file" id="imgInput" accept="image/*" style="display:none;" onchange="onPickImg()">
     <button class="btn-icon" onclick="document.getElementById('imgInput').click()">📷</button>
-    <input type="text" id="msgInput" placeholder="輸入紀錄或問題..." onkeydown="if(event.key==='Enter')sendMsg()">
+    <input type="text" id="msgInput" placeholder="輸入紀錄、#列號查詢 或 問題..." onkeydown="if(event.key==='Enter')sendMsg()">
     <button class="btn-gold" onclick="sendMsg()">傳送</button>
   </div>
 </footer>
-
-# === [GENIE_APP.PY PART 4A/4 結束：琥珀金 PWA 前端 HTML 與 CSS] ===
-
-
-
-# === [GENIE_APP.PY PART 4B/4 Start：JavaScript 互動邏輯與檔案] ===
-
-<script>
-let PIN = localStorage.getItem('genie_pin') || new URLSearchParams(location.search).get('pin') || '';
-let MODE = 'record';
-
-if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('/genie/sw.js').catch(()=>{});
-}
-
-async function verifyPin(auto=false) {
-  const val = auto ? PIN : document.getElementById('pinInput').value.trim();
-  if (!val) return;
-  const r = await fetch('/genie/api/verify', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json', 'X-Pin': val},
-    body: JSON.stringify({pin: val})
-  });
-  if (r.ok) {
-    PIN = val;
-    localStorage.setItem('genie_pin', PIN);
-    document.getElementById('pinOverlay').style.display = 'none';
-    loadBootstrap();
-  } else if (!auto) {
-    document.getElementById('pinErr').textContent = 'PIN 碼錯誤，請重試';
-  }
-}
-
-if (PIN) verifyPin(true);
-
-function switchTab(name, btn) {
-  document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
-  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-  document.getElementById('panel-' + name).classList.add('active');
-  btn.classList.add('active');
-}
-
-function setMode(m) {
-  MODE = m;
-  document.getElementById('modeRecord').classList.toggle('active', m === 'record');
-  document.getElementById('modeChat').classList.toggle('active', m === 'chat');
-}
-
-function onPickImg() {
-  const f = document.getElementById('imgInput').files[0];
-  document.getElementById('imgBadge').style.display = f ? 'inline' : 'none';
-}
-
-function appendMsg(text, who) {
-  const box = document.getElementById('chatBox');
-  const div = document.createElement('div');
-  div.className = 'msg ' + who;
-  div.textContent = text;
-  box.appendChild(div);
-  box.parentElement.scrollTop = box.parentElement.scrollHeight;
-  return div;
-}
-
-async function loadBootstrap() {
-  const r = await fetch('/genie/api/bootstrap', {headers: {'X-Pin': PIN}});
-  const d = await r.json();
-  if (d.ok) {
-    renderTodos(d.todos || []);
-    renderTags(d.tags || []);
-  }
-}
-
-function renderTodos(list) {
-  const el = document.getElementById('todoList');
-  el.innerHTML = '';
-  list.forEach(item => {
-    const row = document.createElement('div');
-    row.className = 'todo-item' + (item.status === 'DONE' ? ' done' : '');
-    row.innerHTML = `
-      <div style="flex:1;cursor:pointer;" onclick="toggleTodo('${item.task.replace(/'/g,"\\'")}', '${item.status}', '${item.list_name.replace(/'/g,"\\'")}')">
-        <span class="todo-badge">${item.list_name}</span> ${item.task}
-      </div>
-      <button class="btn-icon" style="padding:4px 8px;font-size:12px;" onclick="delTodo('${item.task.replace(/'/g,"\\'")}', '${item.list_name.replace(/'/g,"\\'")}')">✕</button>
-    `;
-    el.appendChild(row);
-  });
-}
-
-async function createTodo() {
-  const task = document.getElementById('newTodoTask').value.trim();
-  const list_name = document.getElementById('newTodoList').value.trim() || 'General';
-  if (!task) return;
-  document.getElementById('newTodoTask').value = '';
-  const r = await fetch('/genie/api/todo', {
-    method: 'POST', headers: {'Content-Type': 'application/json', 'X-Pin': PIN},
-    body: JSON.stringify({op: 'add', task, list_name})
-  });
-  const d = await r.json();
-  if (d.ok) renderTodos(d.todos);
-}
-
-async function toggleTodo(task, curStatus, list_name) {
-  const nextStatus = curStatus === 'DONE' ? 'OPEN' : 'DONE';
-  const r = await fetch('/genie/api/todo', {
-    method: 'POST', headers: {'Content-Type': 'application/json', 'X-Pin': PIN},
-    body: JSON.stringify({op: 'status', task, status: nextStatus, list_name})
-  });
-  const d = await r.json();
-  if (d.ok) renderTodos(d.todos);
-}
-
-async function delTodo(task, list_name) {
-  const r = await fetch('/genie/api/todo', {
-    method: 'POST', headers: {'Content-Type': 'application/json', 'X-Pin': PIN},
-    body: JSON.stringify({op: 'status', task, status: 'DELETED', list_name})
-  });
-  const d = await r.json();
-  if (d.ok) renderTodos(d.todos);
-}
-
-function renderTags(tags) {
-  const quick = document.getElementById('quickTags');
-  const manage = document.getElementById('manageTags');
-  quick.innerHTML = '';
-  manage.innerHTML = '';
-  tags.forEach(t => {
-    const chip = document.createElement('button');
-    chip.className = 'tag-chip';
-    chip.textContent = t.label;
-    chip.onclick = () => {
-      document.getElementById('msgInput').value = t.command;
-      sendMsg();
-    };
-    quick.appendChild(chip);
-
-    const row = document.createElement('div');
-    row.className = 'todo-item';
-    row.innerHTML = `
-      <div><b>${t.label}</b><div style="font-size:12px;color:var(--muted);">${t.command}</div></div>
-      <button class="btn-icon" style="padding:4px 8px;font-size:12px;" onclick="removeTag('${t.label.replace(/'/g,"\\'")}')">刪除</button>
-    `;
-    manage.appendChild(row);
-  });
-}
-
-async function createTag() {
-  const label = document.getElementById('tagLabel').value.trim();
-  const command = document.getElementById('tagCmd').value.trim();
-  if (!label || !command) return;
-  document.getElementById('tagLabel').value = '';
-  document.getElementById('tagCmd').value = '';
-  const r = await fetch('/genie/api/tag', {
-    method: 'POST', headers: {'Content-Type': 'application/json', 'X-Pin': PIN},
-    body: JSON.stringify({op: 'save', label, command})
-  });
-  const d = await r.json();
-  if (d.ok) renderTags(d.tags);
-}
-
-async function removeTag(label) {
-  const r = await fetch('/genie/api/tag', {
-    method: 'POST', headers: {'Content-Type': 'application/json', 'X-Pin': PIN},
-    body: JSON.stringify({op: 'delete', label})
-  });
-  const d = await r.json();
-  if (d.ok) renderTags(d.tags);
-}
-
-async function sendMsg() {
-  const inp = document.getElementById('msgInput');
-  const fileInp = document.getElementById('imgInput');
-  const text = inp.value.trim();
-  const file = fileInp.files[0];
-  if (!text && !file) return;
-
-  appendMsg(text || '[傳送圖片]', 'user');
-  inp.value = '';
-  fileInp.value = '';
-  document.getElementById('imgBadge').style.display = 'none';
-
-  const loading = appendMsg('處理中...', 'bot');
-  const fd = new FormData();
-  fd.append('mode', MODE);
-  fd.append('text', text);
-  if (file) fd.append('image', file);
-
-  try {
-    const r = await fetch('/genie/api/chat', {
-      method: 'POST',
-      headers: {'X-Pin': PIN},
-      body: fd
-    });
-    const d = await r.json();
-    loading.textContent = d.ok ? d.reply : ('錯誤：' + (d.error || '未知錯誤'));
-    if (d.todos) renderTodos(d.todos);
-  } catch (e) {
-    loading.textContent = '連線失敗：' + e.message;
-  }
-}
-</script>
-</body>
-</html>
-"""
-# === [GENIE_APP.PY PART 4B/4 結束：JavaScript 互動邏輯與檔案結尾] ===
-
+# === [GENIE_APP.PY PART 5A/5 END] ===
