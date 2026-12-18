@@ -16,10 +16,10 @@ app.register_blueprint(proj_bp, url_prefix="/genie")
 app.register_blueprint(todo_bp, url_prefix="/genie")
 app.register_blueprint(tag_bp, url_prefix="/genie")
 
-# 掛載 Ops 及其共用 To-Do / Tools 模組（全部走 /ops 前綴）
+# 掛載 Ops 及其共用 To-Do / Tools 模組（加上獨立 name= 避免 Blueprint 撞名）
 app.register_blueprint(ops_bp, url_prefix="/ops")
-app.register_blueprint(todo_bp, url_prefix="/ops")
-app.register_blueprint(tag_bp, url_prefix="/ops")
+app.register_blueprint(todo_bp, url_prefix="/ops", name="ops_todo_bp")
+app.register_blueprint(tag_bp, url_prefix="/ops", name="ops_tag_bp")
 
 @app.route("/")
 def index():
