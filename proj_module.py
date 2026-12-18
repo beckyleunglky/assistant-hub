@@ -102,7 +102,38 @@ def init_proj_module(app, check_pin_func, call_gas_func):
 # === [PROJ_MODULE 2/5] END ===
 
 
+
 # === [PROJ_MODULE 3/5] START ===
+PROJ_CSS = """
+.proj-modal-card { width: 95%; max-width: 720px; height: 86vh; max-height: 820px; display: flex; flex-direction: column; overflow: hidden; padding: 0 !important; background: #FFFBF0; border: 1px solid #FDE68A; }
+.proj-header { padding: 14px 18px 10px 18px; background: #FFF8E7; border-bottom: 1px solid #FDE68A; display: flex; justify-content: space-between; align-items: center; }
+.proj-title { font-size: 16px; font-weight: 800; color: #78350F; display: flex; align-items: center; gap: 6px; }
+.proj-tabs-bar { display: flex; align-items: center; gap: 6px; padding: 8px 16px; background: #FEF3C7; border-bottom: 1px solid #FDE68A; overflow-x: auto; white-space: nowrap; }
+.proj-tabs-bar::-webkit-scrollbar { height: 3px; }
+.proj-tab-btn { padding: 5px 12px; border-radius: 16px; border: 1px solid #FCD34D; background: #FFFFFF; color: #92400E; font-size: 12px; font-weight: 700; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; transition: all 0.15s; }
+.proj-tab-btn.active { background: #F59E0B; color: #FFFFFF; border-color: #D97706; box-shadow: 0 2px 6px rgba(245, 158, 11, 0.25); }
+.proj-tab-add { padding: 5px 10px; border-radius: 16px; border: 1px dashed #D97706; background: rgba(255,255,255,0.6); color: #B45309; font-size: 12px; font-weight: 700; cursor: pointer; }
+.proj-tab-add:hover { background: #FFFFFF; }
+.proj-toolbar { padding: 10px 16px; background: #FFFFFF; border-bottom: 1px solid #F3F4F6; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; justify-content: space-between; }
+.proj-body { flex: 1; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
+.proj-card { background: #FFFFFF; border: 1px solid #FDE68A; border-left: 4px solid #F59E0B; border-radius: 12px; padding: 12px 14px; box-shadow: 0 2px 6px rgba(120, 53, 15, 0.04); transition: transform 0.1s; }
+.proj-card.done { border-left-color: #10B981; opacity: 0.78; background: #F9FAFB; }
+.proj-card-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 6px; }
+.proj-name { font-size: 15px; font-weight: 800; color: #1F2937; word-break: break-word; }
+.proj-badge { font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 10px; white-space: nowrap; }
+.proj-badge.doing { background: #FEF3C7; color: #B45309; }
+.proj-badge.done { background: #D1FAE5; color: #065F46; }
+.proj-grid { display: grid; grid-template-columns: 1fr; gap: 5px; font-size: 13px; color: #4B5563; background: #FFFDF7; padding: 8px 10px; border-radius: 8px; border: 1px solid #FEF3C7; }
+.proj-field-label { font-weight: 700; color: #92400E; font-size: 11.5px; margin-right: 4px; }
+.proj-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 8px; }
+.proj-mini-btn { padding: 4px 10px; border-radius: 8px; border: 1px solid #E5E7EB; background: #F9FAFB; font-size: 12px; font-weight: 600; color: #374151; cursor: pointer; }
+.proj-mini-btn:hover { background: #F3F4F6; }
+.proj-form-box { background: #FFF8E7; border-bottom: 1px solid #FDE68A; padding: 12px 16px; display: none; flex-direction: column; gap: 8px; }
+.proj-form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+@media (max-width: 540px) { .proj-form-row { grid-template-columns: 1fr; } }
+.proj-input { width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid #FCD34D; font-size: 13px; background: #FFFFFF; box-sizing: border-box; font-family: inherit; }
+"""
+
 PROJ_HTML = """
 <div id="projModal" class="modal-overlay" onclick="if(event.target===this) closeModal('projModal')">
     <div class="modal-card proj-modal-card">
@@ -160,6 +191,8 @@ PROJ_HTML = """
 </div>
 """
 # === [PROJ_MODULE 3/5] END ===
+
+
 
 # === [PROJ_MODULE 4/5] START ===
 PROJ_JS = """
