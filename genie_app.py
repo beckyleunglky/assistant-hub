@@ -653,10 +653,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <button class="btn-gold" onclick="sendMsg()">傳送</button>
   </div>
 </footer>
+"""
 # === [GENIE_APP.PY PART 5A/5 END] ===
 
-
 # === [GENIE_APP.PY PART 5B/5 START] ===
+HTML_TEMPLATE += """
 <script>
 let PIN = localStorage.getItem('genie_pin') || new URLSearchParams(location.search).get('pin') || '';
 let MODE = 'record';
