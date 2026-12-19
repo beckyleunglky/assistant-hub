@@ -196,23 +196,41 @@ def genie_root():
 
 @genie_bp.route("/manifest.json")
 def genie_manifest():
+    star_svg = (
+        "<svg xmlns='http://w3.org' viewBox='0 0 100 100'>"
+        "<defs><linearGradient id='g' x1='0%' y1='0%' x2='100%' y2='100%'>"
+        "<stop offset='0%' stop-color='%23fde047'/><stop offset='100%' stop-color='%23f59e0b'/>"
+        "</linearGradient></defs>"
+        "<rect width='100' height='100' rx='22' fill='%230f172a'/>"
+        "<path d='M50 14 C52 38 62 48 86 50 C62 52 52 62 50 86 C48 62 38 52 14 50 C38 48 48 38 50 14 Z' fill='url(%23g)'/>"
+        "<circle cx='74' cy='26' r='4' fill='%23fef08a'/>"
+        "</svg>"
+    )
     manifest = {
         "name": "Genie 生活總管",
         "short_name": "Genie",
         "start_url": "/genie/app",
         "scope": "/genie/",
         "display": "standalone",
-        "background_color": "#ffffff",
+        "background_color": "#0f172a",
         "theme_color": "#0f172a",
         "icons": [
             {
-                "src": "data:image/svg+xml,<svg xmlns='http://w3.org' viewBox='0 0 100 100'><rect width='100' height='100' rx='22' fill='%230f172a'/><text x='50' y='68' font-size='55' text-anchor='middle'>🧞</text></svg>",
+                "src": "data:image/svg+xml," + star_svg,
                 "sizes": "192x192",
-                "type": "image/svg+xml"
+                "type": "image/svg+xml",
+                "purpose": "any maskable"
+            },
+            {
+                "src": "data:image/svg+xml," + star_svg,
+                "sizes": "512x512",
+                "type": "image/svg+xml",
+                "purpose": "any maskable"
             }
         ]
     }
     return Response(json.dumps(manifest, ensure_ascii=False), mimetype="application/manifest+json")
+
 
 @genie_bp.route("/api/auth", methods=["POST"])
 def genie_auth():
