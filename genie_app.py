@@ -499,13 +499,14 @@ def genie_notes():
 # === END: genie_app.py (第 2B 段 - Tags 增刪改、To-Do 與 Notes 共用呼叫 API) ===
 
 
-# === START: genie_app.py (第 3 段 - HTML 頭部與雙主題 CSS 樣式 3 分頁版) ===
+# === START: genie_app.py (第 3 段 - HTML 頭部、金色星星 Favicon 與雙主題 CSS) ===
 GENIE_HTML_HEAD = r'''<!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Genie 生活總管</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://w3.org' viewBox='0 0 100 100'><rect width='100' height='100' rx='22' fill='%230f172a'/><path d='M50 14 C52 38 62 48 86 50 C62 52 52 62 50 86 C48 62 38 52 14 50 C38 48 48 38 50 14 Z' fill='%23fbbf24'/><circle cx='74' cy='26' r='4' fill='%23fef08a'/></svg>">
 <link rel="manifest" href="/genie/manifest.json">
 <style>
 :root {
@@ -552,16 +553,16 @@ textarea { resize: vertical; min-height: 76px; }
 </style>
 </head>
 '''
-# === END: genie_app.py (第 3 段 - HTML 頭部與雙主題 CSS 樣式 3 分頁版) ===
+# === END: genie_app.py (第 3 段 - HTML 頭部、金色星星 Favicon 與雙主題 CSS) ===
 
 
 
-# === START: genie_app.py (第 4 段 - PIN 驗證彈窗、Tag 管理彈窗與極簡頂部導航列) ===
+# === START: genie_app.py (第 4 段 - PIN 驗證彈窗、Tag 管理彈窗與金色星星頂部導航列) ===
 GENIE_HTML_TOP = r'''<body>
 
 <div id="pinMask" class="modal-mask">
   <div class="modal-box">
-    <div style="font-size:18px;font-weight:800;margin-bottom:6px;">🧞 Genie 驗證</div>
+    <div style="font-size:18px;font-weight:800;margin-bottom:6px;">✨ Genie 驗證</div>
     <div class="muted" style="margin-bottom:14px;">請輸入 Genie 專用 PIN 碼解鎖系統</div>
     <input type="password" id="pinInput" inputmode="numeric" placeholder="輸入 PIN 碼" style="margin-bottom:10px;text-align:center;font-size:18px;letter-spacing:4px;" onkeydown="if(event.key==='Enter')submitPin()">
     <button class="btn" style="width:100%;" onclick="submitPin()">解鎖進入</button>
@@ -588,14 +589,14 @@ GENIE_HTML_TOP = r'''<body>
 </div>
 
 <div class="topbar">
-  <div class="brand">🧞 Genie <span class="badge" id="syncBadge">就緒</span></div>
+  <div class="brand">✨ Genie <span class="badge" id="syncBadge">就緒</span></div>
   <div class="top-actions">
     <button class="icon-btn" onclick="toggleTheme()" id="themeBtn">🌙</button>
     <button class="icon-btn" onclick="loadDash(true)">🔄</button>
   </div>
 </div>
 '''
-# === END: genie_app.py (第 4 段 - PIN 驗證彈窗、Tag 管理彈窗與極簡頂部導航列) ===
+# === END: genie_app.py (第 4 段 - PIN 驗證彈窗、Tag 管理彈窗與金色星星頂部導航列) ===
 
 
 
