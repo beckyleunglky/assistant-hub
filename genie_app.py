@@ -1,4 +1,4 @@
-# === START: genie_app.py (第 1 段 - 藍圖設定、PIN 驗證與引入共用模組) ===
+# === START: genie_app.py (第 1 段 - 藍圖設定、PIN 驗證與香港時區時間還原) ===
 import os
 import re
 import json
@@ -46,6 +46,11 @@ def _check_genie_pin(req):
 
 def _clean_time_str(val):
     s = str(val or "").strip()
+    m_utc = re.search(r"T(\d{2}):(\d{2})(?::\d{2}(?:\.\d+)?)?Z$", s)
+    if m_utc:
+        hh = (int(m_utc.group(1)) + 8) % 24
+        mm = int(m_utc.group(2))
+        return f"{hh:02d}:{mm:02d}"
     m = re.search(r"T(\d{2}:\d{2})", s)
     if m:
         return m.group(1)
@@ -261,9 +266,11 @@ def genie_dash():
         "notes": notes,
         "tags": tags
     })
-# === END: genie_app.py (第 1 段 - 藍圖設定、PIN 驗證與引入共用模組) ===
+# === END: genie_app.py (第 1 段 - 藍圖設定、PIN 驗證與香港時區時間還原) ===
 
-# === START: genie_app.py (第 2A 段 - 接上雙向金額計算與共用查詢寫入引擎) ===
+
+
+# === START: genie_app.py (第 2A 段 - 接上雙向金額計算與即時關鍵字查詢引擎) ===
 def _update_row_by_id(row_id, new_cells):
     if not row_id or ":" not in str(row_id):
         return {"ok": False, "error": "Invalid row_id"}
@@ -309,10 +316,10 @@ def genie_parse():
 
     sheets = genie_gas.read_multi_sheets(
         ["accounting", "intake", "Inventory", "medical record", "skincare"],
-        use_cache=True
+        use_cache=False
     )
     records = _build_genie_records(sheets)
-    summary = build_records_context(records, limit=90)
+    summary = build_records_context(records, query_text=text, limit=100)
 
     out = smart_parse_or_query(text, schema_hint, summary, prefer=prefer)
     if not out.get("ok"):
@@ -403,7 +410,8 @@ def genie_record():
         genie_gas.post_json({"sheet": sheet_name, "action": "append", "rows": rows})
 
     return jsonify({"ok": True, "saved_count": sum(len(v) for v in grouped.values())})
-# === END: genie_app.py (第 2A 段 - 接上雙向金額計算與共用查詢寫入引擎) ===
+# === END: genie_app.py (第 2A 段 - 接上雙向金額計算與即時關鍵字查詢引擎) ===
+
 
 
 
