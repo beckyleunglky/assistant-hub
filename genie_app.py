@@ -238,7 +238,7 @@ def genie_dash():
 
 
 
-# === START: genie_app.py (第 2 段 - 對齊 Genie 8 張真實分頁 AI 解析與寫入) ===
+# === START: genie_app.py (第 2 段 - 對齊 Genie 8 張分頁 AI 解析、寫入與 Tags 增刪改 API) ===
 def _update_row_cols(sheet_name, row_id, col_updates):
     if not row_id or ":" not in str(row_id):
         return {"ok": False, "error": "Invalid row_id"}
@@ -334,6 +334,47 @@ def genie_record():
 
     return jsonify({"ok": True, "res": res})
 
+@genie_bp.route("/api/tags", methods=["POST"])
+def genie_tags():
+    if not _check_genie_pin(request):
+        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+
+    body = request.get_json(silent=True) or {}
+    sub = str(body.get("sub_action") or "add").strip()
+    values = genie_gas.read_sheet("tags", use_cache=False)
+
+    if sub == "delete":
+        tag_id = str(body.get("id") or "").strip()
+        for idx, row in enumerate(values[1:], start=2):
+            if row and str(row[0]).strip() == tag_id:
+                res = genie_gas.post_json({"sheet": "tags", "action": "delete", "row_index": idx})
+                return jsonify({"ok": True, "res": res})
+        return jsonify({"ok": False, "error": "Tag not found"}), 404
+
+    name = str(body.get("name") or "").strip()
+    template = str(body.get("template") or "").strip()
+    category = str(body.get("category") or "").strip()
+
+    if sub == "update":
+        tag_id = str(body.get("id") or "").strip()
+        for idx, row in enumerate(values[1:], start=2):
+            if row and str(row[0]).strip() == tag_id:
+                created = row[3] if len(row) > 3 else get_hk_iso_str()[:16]
+                res = genie_gas.post_json({
+                    "sheet": "tags",
+                    "action": "update",
+                    "row_index": idx,
+                    "row": [tag_id, name, template, created, category]
+                })
+                return jsonify({"ok": True, "res": res})
+        return jsonify({"ok": False, "error": "Tag not found"}), 404
+
+    import time
+    new_id = f"tag_{int(time.time() * 1000)}"
+    row = [new_id, name, template, get_hk_iso_str()[:16], category]
+    res = genie_gas.post_json({"sheet": "tags", "action": "append", "rows": [row]})
+    return jsonify({"ok": True, "res": res})
+
 @genie_bp.route("/api/todo", methods=["POST"])
 def genie_todo():
     if not _check_genie_pin(request):
@@ -401,7 +442,7 @@ def genie_chat():
         return jsonify({"ok": False, "error": ai_res.get("error", "對話失敗")}), 500
 
     return jsonify({"ok": True, "engine": ai_res.get("engine"), "reply": ai_res.get("text")})
-# === END: genie_app.py (第 2 段 - 對齊 Genie 8 張真實分頁 AI 解析與寫入) ===
+# === END: genie_app.py (第 2 段 - 對齊 Genie 8 張分頁 AI 解析、寫入與 Tags 增刪改 API) ===
 
 
 
@@ -465,7 +506,8 @@ textarea { resize: vertical; min-height: 76px; }
 """
 # === END: genie_app.py (第 3 段 - HTML 頭部與雙主題 CSS 樣式) ===
 
-# === START: genie_app.py (第 4 段 - PIN 驗證彈窗、Core 設定彈窗與頂部導航列) ===
+
+# === START: genie_app.py (第 4 段 - PIN 驗證彈窗、Core 設定彈窗、Tag 管理彈窗與頂部導航列) ===
 GENIE_HTML_TOP = r"""<body>
 
 <div id="pinMask" class="modal-mask">
@@ -490,6 +532,24 @@ GENIE_HTML_TOP = r"""<body>
   </div>
 </div>
 
+<div id="tagMask" class="modal-mask hidden">
+  <div class="modal-box" style="max-width:460px;">
+    <div style="font-size:16px;font-weight:800;margin-bottom:8px;">🏷️ 常用字眼 Tag 管理</div>
+    <div class="row">
+      <input type="text" id="newTagName" placeholder="按鈕名稱（如：早餐）">
+      <input type="text" id="newTagCat" placeholder="分類（如：食 / 行）" style="max-width:135px;">
+    </div>
+    <div class="row">
+      <input type="text" id="newTagTpl" placeholder="填入模板（如：早餐 乳酪：g ）">
+      <button class="btn btn-sm" style="width:auto;" onclick="addNewTag()">新增</button>
+    </div>
+    <div id="tagManageList" style="max-height:220px;overflow-y:auto;margin-top:8px;border-top:1px solid var(--border);padding-top:6px;"></div>
+    <div class="row" style="margin-top:10px;margin-bottom:0;justify-content:flex-end;">
+      <button class="btn btn-sub btn-sm" onclick="toggleTagModal(false)">關閉</button>
+    </div>
+  </div>
+</div>
+
 <div class="topbar">
   <div class="brand">🧞 Genie <span class="badge" id="syncBadge">就緒</span></div>
   <div class="top-actions">
@@ -500,10 +560,12 @@ GENIE_HTML_TOP = r"""<body>
   </div>
 </div>
 """
-# === END: genie_app.py (第 4 段 - PIN 驗證彈窗、Core 設定彈窗與頂部導航列) ===
+# === END: genie_app.py (第 4 段 - PIN 驗證彈窗、Core 設定彈窗、Tag 管理彈窗與頂部導航列) ===
 
 
-# === START: genie_app.py (第 5 段 - Record 記帳與五大生活分頁篩選 HTML) ===
+
+
+# === START: genie_app.py (第 5 段 - Record 記帳、常用字眼 Tag 快捷列與五大生活分頁篩選 HTML) ===
 GENIE_HTML_RECORD = r"""<div class="container">
   <div id="page-record" class="page active">
     <div class="card">
@@ -515,7 +577,14 @@ GENIE_HTML_RECORD = r"""<div class="container">
           <option value="openrouter">OpenRouter</option>
         </select>
       </div>
-      <textarea id="smartInput" placeholder="例如：午餐楊州炒飯 650kcal、地鐵葵興到黃大仙 $11 八達通、體重 56.3kg、晚間敷肌研面膜..."></textarea>
+      <div id="tagBarWrap" style="margin-bottom:8px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+          <span class="muted">🏷️ 常用字眼模板</span>
+          <button class="btn btn-sub btn-sm" style="padding:3px 8px;font-size:11px;" onclick="toggleTagModal(true)">+ 管理 Tag</button>
+        </div>
+        <div class="pill-group" id="tagChipList" style="margin-bottom:4px;"></div>
+      </div>
+      <textarea id="smartInput" placeholder="輸入內容..."></textarea>
       <div class="row" style="margin-top:8px;">
         <button class="btn" style="flex:1;" onclick="aiParseInput()">AI 解析預覽</button>
         <button class="btn btn-sub" onclick="document.getElementById('smartInput').value=''">清除</button>
@@ -557,7 +626,7 @@ GENIE_HTML_RECORD = r"""<div class="container">
     </div>
   </div>
 """
-# === END: genie_app.py (第 5 段 - Record 記帳與五大生活分頁篩選 HTML) ===
+# === END: genie_app.py (第 5 段 - Record 記帳、常用字眼 Tag 快捷列與五大生活分頁篩選 HTML) ===
 
 
 
@@ -626,12 +695,11 @@ GENIE_HTML_TABS = r"""  <div id="page-chat" class="page">
 # === END: genie_app.py (第 6 段 - Chat 對話、To-Do 待辦、Proj 專案分頁與底部導航列 HTML) ===
 
 
-
-# === START: genie_app.py (第 7 段 - 前端 JS 核心狀態、PIN 驗證、主題切換與儀表板載入) ===
+# === START: genie_app.py (第 7 段 - 前端 JS 核心狀態、PIN 驗證、Tag 快捷模板與儀表板載入) ===
 GENIE_JS_CORE = r"""<script>
 const BASE_PATH = "/genie";
 let APP_PIN = localStorage.getItem("genie_pin") || "";
-let DASH_DATA = { records: [], todos: [], projects: [], settings: {} };
+let DASH_DATA = { records: [], todos: [], projects: [], tags: [], settings: {} };
 let CURRENT_FILTER = "all";
 
 function apiHeaders() {
@@ -675,6 +743,97 @@ function toggleCore(show) {
   } else {
     m.classList.add("hidden");
   }
+}
+
+function toggleTagModal(show) {
+  const m = document.getElementById("tagMask");
+  if (!m) return;
+  if (show) {
+    renderTagManageList();
+    m.classList.remove("hidden");
+  } else {
+    m.classList.add("hidden");
+  }
+}
+
+function applyTagTemplate(idx) {
+  const tg = (DASH_DATA.tags || [])[idx];
+  if (!tg) return;
+  const box = document.getElementById("smartInput");
+  const tpl = tg.template || tg.name || "";
+  const cur = box.value;
+  const prefix = cur && !cur.endsWith("\n") ? cur + "\n" : cur;
+  box.value = prefix + tpl;
+  box.focus();
+  const c1 = tpl.indexOf("：");
+  const c2 = tpl.indexOf(":");
+  let pos = -1;
+  if (c1 !== -1 && c2 !== -1) pos = Math.min(c1, c2);
+  else if (c1 !== -1) pos = c1;
+  else if (c2 !== -1) pos = c2;
+  if (pos !== -1) {
+    const targetPos = prefix.length + pos + 1;
+    box.setSelectionRange(targetPos, targetPos);
+  }
+}
+
+function renderTags() {
+  const chipEl = document.getElementById("tagChipList");
+  if (!chipEl) return;
+  const tags = DASH_DATA.tags || [];
+  if (!tags.length) {
+    chipEl.innerHTML = '<span class="muted">暫無常用字眼，按右上「+ 管理 Tag」新增</span>';
+    return;
+  }
+  chipEl.innerHTML = tags.map((t, i) =>
+    `<button type="button" class="pill" style="padding:4px 10px;" onclick="applyTagTemplate(${i})">${t.name}</button>`
+  ).join("");
+}
+
+function renderTagManageList() {
+  const listEl = document.getElementById("tagManageList");
+  if (!listEl) return;
+  const tags = DASH_DATA.tags || [];
+  if (!tags.length) {
+    listEl.innerHTML = '<div class="muted">暫無 Tag 模板</div>';
+    return;
+  }
+  listEl.innerHTML = tags.map(t => `<div class="list-item">
+    <div style="flex:1;">
+      <div style="font-weight:700;font-size:13px;">${t.name} <span class="badge">${t.category || "通用"}</span></div>
+      <div class="muted" style="margin-top:2px;">${t.template || ""}</div>
+    </div>
+    <button class="btn btn-danger btn-sm" onclick="deleteTag('${t.id}')">刪除</button>
+  </div>`).join("");
+}
+
+async function addNewTag() {
+  const name = document.getElementById("newTagName").value.trim();
+  const template = document.getElementById("newTagTpl").value.trim();
+  const category = document.getElementById("newTagCat").value.trim();
+  if (!name) return alert("請輸入按鈕名稱");
+  setSync("新增 Tag...");
+  await fetch(BASE_PATH + "/api/tags", {
+    method: "POST",
+    headers: apiHeaders(),
+    body: JSON.stringify({ sub_action: "add", name, template: template || name, category })
+  });
+  document.getElementById("newTagName").value = "";
+  document.getElementById("newTagTpl").value = "";
+  document.getElementById("newTagCat").value = "";
+  await loadDash(true);
+  renderTagManageList();
+}
+
+async function deleteTag(tagId) {
+  setSync("刪除 Tag...");
+  await fetch(BASE_PATH + "/api/tags", {
+    method: "POST",
+    headers: apiHeaders(),
+    body: JSON.stringify({ sub_action: "delete", id: tagId })
+  });
+  await loadDash(true);
+  renderTagManageList();
 }
 
 async function submitPin() {
@@ -721,8 +880,10 @@ async function loadDash(force = false) {
       records: data.records || [],
       todos: data.todos || [],
       projects: data.projects || [],
+      tags: data.tags || [],
       settings: data.settings || {}
     };
+    renderTags();
     renderRecords();
     renderTodos();
     renderProjects();
@@ -732,7 +893,8 @@ async function loadDash(force = false) {
   }
 }
 """
-# === END: genie_app.py (第 7 段 - 前端 JS 核心狀態、PIN 驗證、主題切換與儀表板載入) ===
+# === END: genie_app.py (第 7 段 - 前端 JS 核心狀態、PIN 驗證、Tag 快捷模板與儀表板載入) ===
+
 
 
 # === START: genie_app.py (第 8 段 - 前端 JS 記帳解析寫入、近期紀錄渲染與星標篩選) ===
