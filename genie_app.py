@@ -564,8 +564,7 @@ GENIE_HTML_TOP = r"""<body>
 
 
 
-
-# === START: genie_app.py (第 5 段 - Record 記帳、常用字眼 Tag 快捷列與五大生活分頁篩選 HTML) ===
+# === START: genie_app.py (第 5 段 - Record 記帳、分類摺疊 Tag 快捷列與手動填表 HTML) ===
 GENIE_HTML_RECORD = r"""<div class="container">
   <div id="page-record" class="page active">
     <div class="card">
@@ -579,14 +578,16 @@ GENIE_HTML_RECORD = r"""<div class="container">
       </div>
       <div id="tagBarWrap" style="margin-bottom:8px;">
         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
-          <span class="muted">🏷️ 常用字眼模板</span>
+          <span class="muted">🏷️ 常用字眼（點選分類展開）</span>
           <button class="btn btn-sub btn-sm" style="padding:3px 8px;font-size:11px;" onclick="toggleTagModal(true)">+ 管理 Tag</button>
         </div>
-        <div class="pill-group" id="tagChipList" style="margin-bottom:4px;"></div>
+        <div class="pill-group" id="tagCatList" style="margin-bottom:6px;"></div>
+        <div class="pill-group hidden" id="tagChipList" style="margin-bottom:4px;padding:8px;background:var(--bg);border-radius:10px;border:1px dashed var(--border);"></div>
       </div>
       <textarea id="smartInput" placeholder="輸入內容..."></textarea>
       <div class="row" style="margin-top:8px;">
         <button class="btn" style="flex:1;" onclick="aiParseInput()">AI 解析預覽</button>
+        <button class="btn btn-sub" onclick="openManualPreview()">手動填寫</button>
         <button class="btn btn-sub" onclick="document.getElementById('smartInput').value=''">清除</button>
       </div>
       <div id="previewBox" class="hidden" style="margin-top:12px;padding-top:12px;border-top:1px dashed var(--border);">
@@ -626,7 +627,8 @@ GENIE_HTML_RECORD = r"""<div class="container">
     </div>
   </div>
 """
-# === END: genie_app.py (第 5 段 - Record 記帳、常用字眼 Tag 快捷列與五大生活分頁篩選 HTML) ===
+# === END: genie_app.py (第 5 段 - Record 記帳、分類摺疊 Tag 快捷列與手動填表 HTML) ===
+
 
 
 
@@ -695,12 +697,13 @@ GENIE_HTML_TABS = r"""  <div id="page-chat" class="page">
 # === END: genie_app.py (第 6 段 - Chat 對話、To-Do 待辦、Proj 專案分頁與底部導航列 HTML) ===
 
 
-# === START: genie_app.py (第 7 段 - 前端 JS 核心狀態、PIN 驗證、Tag 快捷模板與儀表板載入) ===
+# === START: genie_app.py (第 7 段 - 前端 JS 核心狀態、PIN 驗證、分類摺疊 Tag 快捷與手動填表) ===
 GENIE_JS_CORE = r"""<script>
 const BASE_PATH = "/genie";
 let APP_PIN = localStorage.getItem("genie_pin") || "";
 let DASH_DATA = { records: [], todos: [], projects: [], tags: [], settings: {} };
 let CURRENT_FILTER = "all";
+let ACTIVE_TAG_CAT = "";
 
 function apiHeaders() {
   return { "Content-Type": "application/json", "X-App-Pin": APP_PIN };
@@ -756,6 +759,35 @@ function toggleTagModal(show) {
   }
 }
 
+function openManualPreview() {
+  const text = document.getElementById("smartInput").value.trim();
+  document.getElementById("recDate").value = new Date().toISOString().slice(0, 10);
+  if (text && !document.getElementById("recItem").value) {
+    document.getElementById("recItem").value = text;
+  }
+  document.getElementById("previewBox").classList.remove("hidden");
+}
+
+function toggleTagCategory(cat) {
+  const chipEl = document.getElementById("tagChipList");
+  if (!chipEl) return;
+  if (ACTIVE_TAG_CAT === cat) {
+    ACTIVE_TAG_CAT = "";
+    chipEl.classList.add("hidden");
+    renderTags();
+    return;
+  }
+  ACTIVE_TAG_CAT = cat;
+  renderTags();
+  const tags = DASH_DATA.tags || [];
+  const matched = tags.map((t, i) => ({ ...t, _idx: i }))
+    .filter(t => (t.category || "未分類") === cat);
+  chipEl.innerHTML = matched.map(t =>
+    `<button type="button" class="pill" style="padding:4px 10px;" onclick="applyTagTemplate(${t._idx})">${t.name}</button>`
+  ).join("");
+  chipEl.classList.remove("hidden");
+}
+
 function applyTagTemplate(idx) {
   const tg = (DASH_DATA.tags || [])[idx];
   if (!tg) return;
@@ -775,19 +807,25 @@ function applyTagTemplate(idx) {
     const targetPos = prefix.length + pos + 1;
     box.setSelectionRange(targetPos, targetPos);
   }
+  ACTIVE_TAG_CAT = "";
+  const chipEl = document.getElementById("tagChipList");
+  if (chipEl) chipEl.classList.add("hidden");
+  renderTags();
 }
 
 function renderTags() {
-  const chipEl = document.getElementById("tagChipList");
-  if (!chipEl) return;
+  const catEl = document.getElementById("tagCatList");
+  if (!catEl) return;
   const tags = DASH_DATA.tags || [];
   if (!tags.length) {
-    chipEl.innerHTML = '<span class="muted">暫無常用字眼，按右上「+ 管理 Tag」新增</span>';
+    catEl.innerHTML = '<span class="muted">暫無常用字眼，按右上「+ 管理 Tag」新增</span>';
     return;
   }
-  chipEl.innerHTML = tags.map((t, i) =>
-    `<button type="button" class="pill" style="padding:4px 10px;" onclick="applyTagTemplate(${i})">${t.name}</button>`
-  ).join("");
+  const cats = [...new Set(tags.map(t => t.category || "未分類"))];
+  catEl.innerHTML = cats.map(c => {
+    const isAct = ACTIVE_TAG_CAT === c ? " active" : "";
+    return `<button type="button" class="pill${isAct}" style="padding:4px 12px;" onclick="toggleTagCategory('${c.replace(/'/g, "\\'")}')">${c}</button>`;
+  }).join("");
 }
 
 function renderTagManageList() {
@@ -800,7 +838,7 @@ function renderTagManageList() {
   }
   listEl.innerHTML = tags.map(t => `<div class="list-item">
     <div style="flex:1;">
-      <div style="font-weight:700;font-size:13px;">${t.name} <span class="badge">${t.category || "通用"}</span></div>
+      <div style="font-weight:700;font-size:13px;">${t.name} <span class="badge">${t.category || "未分類"}</span></div>
       <div class="muted" style="margin-top:2px;">${t.template || ""}</div>
     </div>
     <button class="btn btn-danger btn-sm" onclick="deleteTag('${t.id}')">刪除</button>
@@ -893,7 +931,7 @@ async function loadDash(force = false) {
   }
 }
 """
-# === END: genie_app.py (第 7 段 - 前端 JS 核心狀態、PIN 驗證、Tag 快捷模板與儀表板載入) ===
+# === END: genie_app.py (第 7 段 - 前端 JS 核心狀態、PIN 驗證、分類摺疊 Tag 快捷與手動填表) ===
 
 
 
