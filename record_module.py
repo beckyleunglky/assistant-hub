@@ -1,4 +1,5 @@
 # === START: record_module.py (第 1 段 - 共用智慧一句寫入、查詢與數量單價總金額雙向計算) ===
+import re
 from shared_core import ask_ai, safe_json_extract, get_hk_date_str, get_hk_time_str
 
 def calc_qty_unit_total(qty, unit_price, amount):
@@ -8,12 +9,10 @@ def calc_qty_unit_total(qty, unit_price, amount):
         q = 1.0
     if q <= 0:
         q = 1.0
-
     try:
         u = float(unit_price) if unit_price not in (None, "") else 0.0
     except Exception:
         u = 0.0
-
     try:
         a = float(amount) if amount not in (None, "") else 0.0
     except Exception:
@@ -42,9 +41,10 @@ def smart_parse_or_query(text, schema_hint, records_summary, prefer="gemini"):
         "請嚴格依照以下欄位規則拆解成獨立項目，回傳 JSON：{\"mode\":\"write\",\"items\":[...]}\n"
         f"{schema_hint}\n"
         "【情況 B：查詢/提問過往紀錄】\n"
-        "如果使用者在發問、統計、搜尋或核對過去的紀錄（例如：幾時買過、食咗幾多錢、剩幾多庫存、上次維修係幾時），"
-        "請根據下方提供的【近期紀錄摘要】精準計算並用自然繁體中文回答，回傳 JSON：{\"mode\":\"query\",\"answer\":\"你的詳細回答\"}\n"
-        f"【近期紀錄摘要】：\n{records_summary}\n"
+        "如果使用者在發問、統計、搜尋或核對過去的紀錄，請嚴格根據下方【紀錄清單】實際存在的資料回答，"
+        "絕不可編造或虛構不存在的日期與時間；若實際只有 1 筆就只列 1 筆並說明目前僅有 1 筆紀錄。"
+        "回傳 JSON：{\"mode\":\"query\",\"answer\":\"你的精準回答\"}\n"
+        f"【紀錄清單】：\n{records_summary}\n"
         "只輸出純 JSON，不要加任何 Markdown 標記。"
     )
 
@@ -76,9 +76,29 @@ def smart_parse_or_query(text, schema_hint, records_summary, prefer="gemini"):
         "items": items
     }
 
-def build_records_context(records, limit=80):
+def build_records_context(records, query_text="", limit=100):
+    all_recs = records or []
+    keywords = [w.lower() for w in re.findall(r"[\u4e00-\u9fff]+|[a-zA-Z0-9]+", query_text or "") if len(w) >= 1]
+    matched = []
+    if keywords:
+        for r in all_recs:
+            blob = f"{r.get('item','')} {r.get('sub_cat','')} {r.get('note','')}".lower()
+            if any(k in blob for k in keywords):
+                matched.append(r)
+
+    chosen = []
+    seen = set()
+    for r in (matched + all_recs[:limit]):
+        rid = r.get("row_id") or id(r)
+        if rid in seen:
+            continue
+        seen.add(rid)
+        chosen.append(r)
+        if len(chosen) >= 130:
+            break
+
     lines = []
-    for r in (records or [])[:limit]:
+    for r in chosen:
         cat = r.get("cat_label") or r.get("category") or ""
         dt = r.get("date") or ""
         item = r.get("item") or ""
