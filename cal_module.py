@@ -1,77 +1,272 @@
-# === START: cal_module.py (共用 Google Calendar 日程讀取、新增與前端卡片模組) ===
-def fetch_cal_events(gas_client, days=14, use_cache=True):
-    events = []
+# === START: cal_module.py (第 1 段 - 對齊 GAS get_cal / cal_add / cal_update 的日曆後端引擎) ===
+import urllib.request
+import urllib.parse
+import json
+from datetime import datetime, timedelta, timezone
+
+HK_TZ = timezone(timedelta(hours=8))
+
+def _to_hk_str(iso_str, is_all_day=False):
+    s = str(iso_str or "").strip()
+    if not s:
+        return "", ""
     try:
-        cal_res = gas_client.post_json({"action": "cal_list", "days": days})
-        if isinstance(cal_res, dict) and cal_res.get("ok"):
-            for ev in cal_res.get("events", []):
-                events.append({
-                    "id": ev.get("id") or "",
-                    "title": ev.get("title") or "",
-                    "start": str(ev.get("start") or "")[:16].replace("T", " "),
-                    "desc": ev.get("desc") or ""
-                })
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone(HK_TZ)
+        if is_all_day:
+            return dt.strftime("%Y-%m-%d"), "全天"
+        return dt.strftime("%Y-%m-%d"), dt.strftime("%H:%M")
+    except Exception:
+        return s[:10], ""
+
+def fetch_cal_events(gas_client, days=30, use_cache=True):
+    events = []
+    if not getattr(gas_client, "url", ""):
+        return events
+    try:
+        sep = "&" if "?" in gas_client.url else "?"
+        url = f"{gas_client.url}{sep}action=get_cal"
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        for ev in data.get("events", []):
+            is_all = bool(ev.get("all_day"))
+            d_str, t_str = _to_hk_str(ev.get("start"), is_all)
+            _, end_t = _to_hk_str(ev.get("end"), is_all)
+            events.append({
+                "id": ev.get("id") or "",
+                "title": ev.get("title") or "",
+                "all_day": is_all,
+                "date": d_str,
+                "time": t_str,
+                "end_time": end_t,
+                "location": ev.get("location") or ""
+            })
     except Exception:
         pass
     return events
 
 def handle_cal_action(gas_client, body):
+    sub = str(body.get("sub_action") or "add").strip()
+    if sub == "delete":
+        ev_id = str(body.get("id") or "").strip()
+        if not ev_id:
+            return {"ok": False, "error": "Missing event id"}
+        res = gas_client.post_json({"action": "cal_update", "id": ev_id, "delete": True})
+        return {"ok": True, "res": res}
+
     title = str(body.get("title") or "").strip()
-    start_str = str(body.get("start") or "").strip()
-    if not title or not start_str:
-        return {"ok": False, "error": "請填寫活動標題與時間"}
+    date_s = str(body.get("date") or "").strip()
+    all_day = bool(body.get("all_day"))
+    loc = str(body.get("location") or "").strip()
+
+    if not title or not date_s:
+        return {"ok": False, "error": "請填寫標題與日期"}
+
+    if all_day:
+        res = gas_client.post_json({
+            "action": "cal_add",
+            "title": title,
+            "all_day": True,
+            "start": f"{date_s}T00:00:00+08:00",
+            "location": loc
+        })
+        return {"ok": True, "res": res}
+
+    start_t = str(body.get("start_time") or "09:00").strip()
+    end_t = str(body.get("end_time") or "").strip()
+    if not end_t:
+        hh, mm = [int(x) for x in start_t.split(":")[:2]]
+        end_t = f"{(hh + 1) % 24:02d}:{mm:02d}"
+
     res = gas_client.post_json({
         "action": "cal_add",
         "title": title,
-        "start": start_str,
-        "desc": str(body.get("desc") or "").strip()
+        "all_day": False,
+        "start": f"{date_s}T{start_t}:00+08:00",
+        "end": f"{date_s}T{end_t}:00+08:00",
+        "location": loc
     })
     return {"ok": True, "res": res}
+# === END: cal_module.py (第 1 段 - 對齊 GAS get_cal / cal_add / cal_update 的日曆後端引擎) ===
 
+
+# === START: cal_module.py (第 2 段 - 月曆網格與週視圖切換前端 HTML 與 JS 模組) ===
 CAL_HTML_CARD = r'''<div class="card">
-  <div class="card-title"><span>📅 新增日程 (Google Calendar)</span></div>
-  <div class="row">
-    <input type="text" id="calTitle" placeholder="日程標題（例如：玲姐放假 / 師傅上門）">
+  <div class="card-title">
+    <div style="display:flex;align-items:center;gap:6px;">
+      <button class="btn btn-sub btn-sm" style="padding:4px 8px;" onclick="shiftCal(-1)">◀</button>
+      <span id="calHeaderLabel" style="font-weight:800;font-size:15px;">2026年12月</span>
+      <button class="btn btn-sub btn-sm" style="padding:4px 8px;" onclick="shiftCal(1)">▶</button>
+    </div>
+    <div class="pill-group" style="margin-bottom:0;">
+      <button type="button" class="pill active" id="calViewMonthBtn" onclick="setCalView('month')">月</button>
+      <button type="button" class="pill" id="calViewWeekBtn" onclick="setCalView('week')">週</button>
+    </div>
   </div>
-  <div class="row">
-    <input type="datetime-local" id="calStart">
-    <input type="text" id="calDesc" placeholder="備註（選填）">
+  <div style="display:grid;grid-template-columns:repeat(7,1fr);text-align:center;font-size:11px;font-weight:700;color:var(--muted);margin-bottom:4px;">
+    <div>日</div><div>一</div><div>二</div><div>三</div><div>四</div><div>五</div><div>六</div>
   </div>
-  <button class="btn" style="width:100%;" onclick="addCalEvent()">寫入 Google 日曆</button>
+  <div id="calGrid" style="display:grid;grid-template-columns:repeat(7,1fr);gap:3px;"></div>
 </div>
+
 <div class="card">
-  <div class="card-title"><span>未來 14 天日程</span><span class="muted" id="calCount">0 項</span></div>
-  <div id="calList"><div class="muted">載入中...</div></div>
+  <div class="card-title">
+    <span id="calSelDateTitle">📌 選定日期日程</span>
+    <span class="muted" id="calCount">0 項</span>
+  </div>
+  <div id="calDayList" style="margin-bottom:10px;"><div class="muted">載入中...</div></div>
+  <div style="border-top:1px dashed var(--border);padding-top:10px;">
+    <div class="row">
+      <input type="text" id="calTitle" placeholder="新增日程標題（如：玲姐放假 / 師傅上門）">
+    </div>
+    <div class="row" style="align-items:center;">
+      <label style="display:flex;align-items:center;gap:4px;font-size:13px;white-space:nowrap;cursor:pointer;">
+        <input type="checkbox" id="calAllDay" checked onchange="toggleCalTimeRow()" style="width:auto;"> 全天
+      </label>
+      <input type="text" id="calLoc" placeholder="地點 / 備註（選填）">
+    </div>
+    <div class="row hidden" id="calTimeRow">
+      <input type="time" id="calStartTime" value="10:00">
+      <input type="time" id="calEndTime" value="11:00">
+    </div>
+    <button class="btn" style="width:100%;" onclick="addCalEvent()">寫入 Google 日曆</button>
+  </div>
 </div>'''
 
 CAL_JS_LOGIC = r'''
+let CAL_VIEW = "month";
+let CAL_CURSOR = new Date();
+let CAL_SELECTED = new Date().toISOString().slice(0, 10);
+
+function setCalView(v) {
+  CAL_VIEW = v;
+  document.getElementById("calViewMonthBtn").classList.toggle("active", v === "month");
+  document.getElementById("calViewWeekBtn").classList.toggle("active", v === "week");
+  renderEvents();
+}
+
+function shiftCal(step) {
+  if (CAL_VIEW === "month") {
+    CAL_CURSOR = new Date(CAL_CURSOR.getFullYear(), CAL_CURSOR.getMonth() + step, 1);
+  } else {
+    CAL_CURSOR = new Date(CAL_CURSOR.getFullYear(), CAL_CURSOR.getMonth(), CAL_CURSOR.getDate() + step * 7);
+  }
+  renderEvents();
+}
+
+function selectCalDate(dStr) {
+  CAL_SELECTED = dStr;
+  renderEvents();
+}
+
+function toggleCalTimeRow() {
+  const isAll = document.getElementById("calAllDay").checked;
+  document.getElementById("calTimeRow").classList.toggle("hidden", isAll);
+}
+
+function _fmtYMD(dt) {
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, "0");
+  const d = String(dt.getDate()).padStart(2, "0");
+  return y + "-" + m + "-" + d;
+}
+
 async function addCalEvent() {
   const title = document.getElementById("calTitle").value.trim();
-  const start = document.getElementById("calStart").value;
-  if (!title || !start) return alert("請填寫日程標題與時間");
+  if (!title) return alert("請輸入日程標題");
+  const all_day = document.getElementById("calAllDay").checked;
   setSync("寫入日曆...");
   await fetch(BASE_PATH + "/api/cal", {
     method: "POST",
     headers: apiHeaders(),
-    body: JSON.stringify({ title, start, desc: document.getElementById("calDesc").value.trim() })
+    body: JSON.stringify({
+      sub_action: "add",
+      title,
+      date: CAL_SELECTED,
+      all_day,
+      start_time: document.getElementById("calStartTime").value,
+      end_time: document.getElementById("calEndTime").value,
+      location: document.getElementById("calLoc").value.trim()
+    })
   });
   document.getElementById("calTitle").value = "";
-  document.getElementById("calDesc").value = "";
+  document.getElementById("calLoc").value = "";
+  await loadDash(true);
+}
+
+async function deleteCalEvent(evId) {
+  if (!confirm("確定刪除此日程？")) return;
+  setSync("刪除日程...");
+  await fetch(BASE_PATH + "/api/cal", {
+    method: "POST",
+    headers: apiHeaders(),
+    body: JSON.stringify({ sub_action: "delete", id: evId })
+  });
   await loadDash(true);
 }
 
 function renderEvents() {
-  const listEl = document.getElementById("calList");
-  if (!listEl) return;
+  const grid = document.getElementById("calGrid");
+  const dayList = document.getElementById("calDayList");
+  if (!grid || !dayList) return;
+
   const evs = DASH_DATA.events || [];
-  document.getElementById("calCount").textContent = evs.length + " 項";
-  if (!evs.length) {
-    listEl.innerHTML = '<div class="muted">未來 14 天暫無日程</div>';
-    return;
+  const evMap = {};
+  evs.forEach(e => {
+    if (!e.date) return;
+    if (!evMap[e.date]) evMap[e.date] = [];
+    evMap[e.date].push(e);
+  });
+
+  const todayStr = _fmtYMD(new Date());
+  let cells = [];
+
+  if (CAL_VIEW === "month") {
+    const y = CAL_CURSOR.getFullYear(), m = CAL_CURSOR.getMonth();
+    document.getElementById("calHeaderLabel").textContent = y + "年" + (m + 1) + "月";
+    const firstDow = new Date(y, m, 1).getDay();
+    const daysInMonth = new Date(y, m + 1, 0).getDate();
+    for (let i = 0; i < firstDow; i++) cells.push(null);
+    for (let d = 1; d <= daysInMonth; d++) cells.push(new Date(y, m, d));
+  } else {
+    const dow = CAL_CURSOR.getDay();
+    const startOfWeek = new Date(CAL_CURSOR.getFullYear(), CAL_CURSOR.getMonth(), CAL_CURSOR.getDate() - dow);
+    const endOfWeek = new Date(startOfWeek.getFullYear(), startOfWeek.getMonth(), startOfWeek.getDate() + 6);
+    document.getElementById("calHeaderLabel").textContent = (startOfWeek.getMonth() + 1) + "/" + startOfWeek.getDate() + " - " + (endOfWeek.getMonth() + 1) + "/" + endOfWeek.getDate();
+    for (let i = 0; i < 7; i++) {
+      cells.push(new Date(startOfWeek.getFullYear(), startOfWeek.getMonth(), startOfWeek.getDate() + i));
+    }
   }
-  listEl.innerHTML = evs.map(e =>
-    '<div class="list-item"><div style="flex:1;"><div style="font-weight:700;font-size:14px;">' + (e.title || "") + '</div><div class="muted" style="margin-top:3px;">🕒 ' + (e.start || "") + (e.desc ? " · " + e.desc : "") + '</div></div></div>'
-  ).join("");
+
+  grid.innerHTML = cells.map(dt => {
+    if (!dt) return '<div style="min-height:46px;"></div>';
+    const dStr = _fmtYMD(dt);
+    const dayEvs = evMap[dStr] || [];
+    const isSel = dStr === CAL_SELECTED;
+    const isToday = dStr === todayStr;
+    const bg = isSel ? "var(--primary)" : (isToday ? "var(--primary-soft)" : "var(--bg)");
+    const fg = isSel ? "#fff" : "var(--text)";
+    const tagHtml = dayEvs.slice(0, 2).map(x =>
+      '<div style="font-size:9px;line-height:1.15;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;background:' + (isSel ? "rgba(255,255,255,0.22)" : "var(--primary-soft)") + ';color:' + (isSel ? "#fff" : "var(--primary)") + ';border-radius:3px;padding:1px 2px;margin-top:2px;">' + x.title + '</div>'
+    ).join("");
+    return '<div onclick="selectCalDate(\'' + dStr + '\')" style="min-height:48px;padding:4px 3px;border-radius:8px;border:1px solid var(--border);background:' + bg + ';color:' + fg + ';cursor:pointer;text-align:center;">'
+      + '<div style="font-size:12px;font-weight:' + (isToday || isSel ? "800" : "500") + ';">' + dt.getDate() + '</div>'
+      + tagHtml
+      + '</div>';
+  }).join("");
+
+  document.getElementById("calSelDateTitle").textContent = "📌 " + CAL_SELECTED + " 日程";
+  const selEvs = evMap[CAL_SELECTED] || [];
+  document.getElementById("calCount").textContent = selEvs.length + " 項";
+  if (!selEvs.length) {
+    dayList.innerHTML = '<div class="muted">當日暫無日程，可在下方新增</div>';
+  } else {
+    dayList.innerHTML = selEvs.map(e =>
+      '<div class="list-item"><div style="flex:1;"><div style="font-weight:700;font-size:14px;"><span class="badge">' + (e.time || "全天") + '</span> ' + e.title + '</div>'
+      + (e.location ? '<div class="muted" style="margin-top:2px;">📍 ' + e.location + '</div>' : '')
+      + '</div><button class="icon-btn" style="padding:2px 7px;font-size:11px;color:var(--danger);" onclick="deleteCalEvent(\'' + e.id + '\')">刪除</button></div>'
+    ).join("");
+  }
 }
 '''
-# === END: cal_module.py (共用 Google Calendar 日程讀取、新增與前端卡片模組) ===
+# === END: cal_module.py (第 2 段 - 月曆網格與週視圖切換前端 HTML 與 JS 模組) ===
