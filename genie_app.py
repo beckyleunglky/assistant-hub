@@ -1,4 +1,4 @@
-# === START: genie_app.py (第 1 段 - 藍圖設定、PIN 驗證與對齊最新 5 欄 intake 讀取) ===
+# === START: genie_app.py (第 1 段 - 藍圖設定、PIN 驗證與引入共用模組) ===
 import os
 import re
 import json
@@ -23,8 +23,10 @@ from notes_module import (
     NOTES_JS_LOGIC,
 )
 from record_module import (
+    calc_qty_unit_total,
     smart_parse_or_query,
     build_records_context,
+    EDIT_MODAL_HTML,
     RECORD_JS_COMMON,
 )
 
@@ -259,10 +261,9 @@ def genie_dash():
         "notes": notes,
         "tags": tags
     })
-# === END: genie_app.py (第 1 段 - 藍圖設定、PIN 驗證與對齊最新 5 欄 intake 讀取) ===
+# === END: genie_app.py (第 1 段 - 藍圖設定、PIN 驗證與引入共用模組) ===
 
-
-# === START: genie_app.py (第 2A 段 - 接上共用查詢與寫入引擎及最新 5 欄 intake 寫入編輯) ===
+# === START: genie_app.py (第 2A 段 - 接上雙向金額計算與共用查詢寫入引擎) ===
 def _update_row_by_id(row_id, new_cells):
     if not row_id or ":" not in str(row_id):
         return {"ok": False, "error": "Invalid row_id"}
@@ -299,7 +300,7 @@ def genie_parse():
 
     schema_hint = (
         "5 類新增紀錄格式：\n"
-        "1) accounting（記帳）：{\"category\":\"accounting\",\"date\":\"YYYY-MM-DD\",\"sub_cat\":\"食|行|住|Kids|通訊|醫療|購物\",\"item\":\"項目\",\"qty\":1,\"amount\":總金額,\"note\":\"付款方式\"}\n"
+        "1) accounting（記帳，支援數量/單價/總金額任填兩項）：{\"category\":\"accounting\",\"date\":\"YYYY-MM-DD\",\"sub_cat\":\"食|行|住|Kids|通訊|醫療|購物\",\"item\":\"項目\",\"qty\":1,\"unit_price\":0,\"amount\":0,\"note\":\"付款方式\"}\n"
         "2) intake（飲食，無需營養值）：{\"category\":\"intake\",\"date\":\"YYYY-MM-DD\",\"item\":\"食物\",\"qty\":份量數字,\"unit\":\"單位(如g/份/碗)\"}\n"
         "3) inventory（庫存）：{\"category\":\"inventory\",\"date\":\"YYYY-MM-DD\",\"sub_cat\":\"牌子\",\"item\":\"物品\",\"qty\":數量,\"note\":\"單位\"}\n"
         "4) health（健康）：{\"category\":\"health\",\"date\":\"YYYY-MM-DD\",\"sub_cat\":\"Body Measurement\",\"item\":\"指標\",\"note\":\"數值連單位\"}\n"
@@ -339,9 +340,10 @@ def genie_record():
         sheet = row_id.split(":", 1)[0] if ":" in row_id else ""
         f = body.get("fields") or {}
         if sheet == "accounting":
+            q_v, u_v, a_v = calc_qty_unit_total(f.get("qty", 1), f.get("unit_price", 0), f.get("amount", 0))
             res = _update_row_by_id(row_id, [
                 f.get("date", ""), f.get("sub_cat", ""), f.get("item", ""),
-                f.get("qty", 1), f.get("unit_price", 0), f.get("amount", 0), f.get("payment", "")
+                q_v, u_v, a_v, f.get("payment", "")
             ])
         elif sheet == "intake":
             res = _update_row_by_id(row_id, [
@@ -394,17 +396,14 @@ def genie_record():
         elif cat == "skincare":
             grouped.setdefault("skincare", []).append([date_str, sub_cat or "晚", item_name, "", note])
         else:
-            qty = it.get("qty") or 1
-            amt = it.get("amount") or 0
-            unit_p = round(float(amt) / float(qty), 2) if qty and amt else amt
-            grouped.setdefault("accounting", []).append([date_str, sub_cat or "食", item_name, qty, unit_p, amt, note or "八達通", 0])
+            q_v, u_v, a_v = calc_qty_unit_total(it.get("qty", 1), it.get("unit_price", 0), it.get("amount", 0))
+            grouped.setdefault("accounting", []).append([date_str, sub_cat or "食", item_name, q_v, u_v, a_v, note or "八達通", 0])
 
     for sheet_name, rows in grouped.items():
         genie_gas.post_json({"sheet": sheet_name, "action": "append", "rows": rows})
 
     return jsonify({"ok": True, "saved_count": sum(len(v) for v in grouped.values())})
-# === END: genie_app.py (第 2A 段 - 接上共用查詢與寫入引擎及最新 5 欄 intake 寫入編輯) ===
-
+# === END: genie_app.py (第 2A 段 - 接上雙向金額計算與共用查詢寫入引擎) ===
 
 
 
@@ -574,23 +573,8 @@ GENIE_HTML_TOP = r'''<body>
 
 
 
-# === START: genie_app.py (第 5 段 - Record 極簡介面、預覽/查詢雙模式框與編輯彈窗 HTML) ===
-GENIE_HTML_RECORD = r'''<div id="editRecMask" class="modal-mask hidden">
-  <div class="modal-box" style="max-width:440px;">
-    <div style="font-size:16px;font-weight:800;margin-bottom:10px;" id="editModalTitle">✏️ 修改紀錄內容</div>
-    <input type="hidden" id="editRowId">
-    <input type="hidden" id="editCategory">
-    <div id="editDynamicFields"></div>
-    <div class="row" style="margin-top:12px;margin-bottom:0;justify-content:space-between;align-items:center;">
-      <button class="btn btn-danger btn-sm" onclick="deleteCurrentRecord()">🗑️ 刪除</button>
-      <div style="display:flex;gap:8px;">
-        <button class="btn btn-sub btn-sm" onclick="closeEditModal()">取消</button>
-        <button class="btn btn-sm" style="background:var(--success);" onclick="saveEditedRecord()">儲存修改</button>
-      </div>
-    </div>
-  </div>
-</div>
-
+# === START: genie_app.py (第 5 段 - Record 介面引用共用修改彈窗 HTML) ===
+GENIE_HTML_RECORD = EDIT_MODAL_HTML + r'''
 <div class="container">
   <div id="page-record" class="page active">
     <div class="card">
@@ -631,7 +615,7 @@ GENIE_HTML_RECORD = r'''<div id="editRecMask" class="modal-mask hidden">
     </div>
   </div>
 '''
-# === END: genie_app.py (第 5 段 - Record 極簡介面、預覽/查詢雙模式框與編輯彈窗 HTML) ===
+# === END: genie_app.py (第 5 段 - Record 介面引用共用修改彈窗 HTML) ===
 
 
 
@@ -866,7 +850,7 @@ async function loadDash(force = false) {
 # === END: genie_app.py (第 7 段 - 前端 JS 核心狀態、PIN 驗證、Tag 快捷與儀表板載入) ===
 
 
-# === START: genie_app.py (第 8A 段 - 前端 JS 多筆純文字預覽格式與解析 5 欄 intake 版) ===
+# === START: genie_app.py (第 8A 段 - 前端 JS 多筆純文字預覽格式與解析 支援數量單價總金額) ===
 GENIE_JS_RECORD = r'''
 function formatItemsToLines(items) {
   return items.map(it => {
@@ -884,7 +868,12 @@ function formatItemsToLines(items) {
     if (c === "skincare") {
       return "[skincare] " + d + " | " + (it.item || "") + " | " + (it.sub_cat || "晚") + " | " + (it.note || "");
     }
-    return "[accounting] " + d + " | " + (it.item || "") + " | " + (it.sub_cat || "食") + " | " + (it.amount || 0) + " | " + (it.note || "八達通");
+    const q = Number(it.qty || 1) || 1;
+    let u = Number(it.unit_price || 0) || 0;
+    let a = Number(it.amount || 0) || 0;
+    if (u > 0 && a <= 0) a = Number((q * u).toFixed(2));
+    else if (a > 0 && u <= 0) u = Number((a / q).toFixed(2));
+    return "[accounting] " + d + " | " + (it.item || "") + " | " + (it.sub_cat || "食") + " | 數量:" + q + " | 單價:" + u + " | 總金額:" + a + " | " + (it.note || "八達通");
   }).join("\n");
 }
 
@@ -892,7 +881,7 @@ function parseLinesToItems(rawText) {
   return rawText.split("\n").map(l => l.trim()).filter(Boolean).map(line => {
     const m = line.match(/^\[([a-zA-Z]+)\]\s*([^|]+)\|(.*)$/);
     if (!m) {
-      return { category: "accounting", date: new Date().toISOString().slice(0, 10), item: line, amount: 0 };
+      return { category: "accounting", date: new Date().toISOString().slice(0, 10), item: line, qty: 1, unit_price: 0, amount: 0 };
     }
     const cat = m[1].trim().toLowerCase();
     const date = m[2].trim();
@@ -915,15 +904,49 @@ function parseLinesToItems(rawText) {
     if (cat === "skincare") {
       return { category: "skincare", date, item: p[0] || "", sub_cat: p[1] || "晚", note: p[2] || "" };
     }
-    return { category: "accounting", date, item: p[0] || "", sub_cat: p[1] || "食", amount: Number(p[2] || 0), note: p[3] || "八達通" };
+    if (p.length >= 6) {
+      const q = Number((p[2] || "1").replace(/^數量:/, "")) || 1;
+      const u = Number((p[3] || "0").replace(/^單價:/, "")) || 0;
+      const a = Number((p[4] || "0").replace(/^總金額:/, "")) || 0;
+      return { category: "accounting", date, item: p[0] || "", sub_cat: p[1] || "食", qty: q, unit_price: u, amount: a, note: p[5] || "八達通" };
+    }
+    return { category: "accounting", date, item: p[0] || "", sub_cat: p[1] || "食", qty: 1, unit_price: 0, amount: Number(p[2] || 0), note: p[3] || "八達通" };
   });
 }
 '''
-# === END: genie_app.py (第 8A 段 - 前端 JS 多筆純文字預覽格式與解析 5 欄 intake 版) ===
+# === END: genie_app.py (第 8A 段 - 前端 JS 多筆純文字預覽格式與解析 支援數量單價總金額) ===
 
 
-# === START: genie_app.py (第 8B 段 - 前端 JS 小標題欄位編輯、刪除與近期紀錄渲染) ===
+# === START: genie_app.py (第 8B 段 - 前端 JS 呼叫共用小標題表單渲染、刪除與近期紀錄列表) ===
 GENIE_JS_RECORD_LIST = r'''
+const GENIE_EDIT_SCHEMAS = {
+  accounting: [
+    [["date", "日期", "date"], ["sub_cat", "消費類別", "text"]],
+    [["item", "項目名稱", "text"]],
+    [["qty", "數量", "number"], ["unit_price", "單價", "number"], ["amount", "總金額", "number"]],
+    [["payment", "付款方式", "text"]]
+  ],
+  intake: [
+    [["date", "日期", "date"], ["time", "時間 (HH:MM)", "text"]],
+    [["item", "進食物", "text"]],
+    [["qty", "份量", "text"], ["unit", "單位", "text"]]
+  ],
+  inventory: [
+    [["date", "日期", "date"], ["brand", "牌子", "text"]],
+    [["item", "項目名稱", "text"]],
+    [["qty", "出入庫數量", "number"], ["unit", "單位", "text"], ["remain", "剩餘數量", "number"]]
+  ],
+  health: [
+    [["date", "日期", "date"], ["sub_cat", "測量類別", "text"]],
+    [["item", "測量項目", "text"], ["value", "數值", "text"]]
+  ],
+  skincare: [
+    [["date", "日期", "date"], ["ampm", "早/晚", "text"]],
+    [["product", "使用產品", "text"], ["mode", "儀器模式", "text"]],
+    [["condition", "皮膚狀況", "text"]]
+  ]
+};
+
 function filterRecords(type, btn) {
   CURRENT_FILTER = type;
   document.querySelectorAll("#recFilterGroup .pill").forEach(p => p.classList.remove("active"));
@@ -938,66 +961,11 @@ function openEditModal(idx) {
   const cat = r.category || "accounting";
   document.getElementById("editRowId").value = r.row_id || "";
   document.getElementById("editCategory").value = cat;
-  document.getElementById("editModalTitle").textContent = "修改紀錄（" + (r.cat_label || cat) + "）";
-  const box = document.getElementById("editDynamicFields");
-
-  if (cat === "accounting") {
-    box.innerHTML = '<div class="row">'
-      + labeledField("日期", '<input type="date" id="ef_date" value="' + (f.date || "") + '">')
-      + labeledField("消費類別", '<input type="text" id="ef_sub_cat" value="' + (f.sub_cat || "") + '">')
-      + '</div><div class="row">'
-      + labeledField("項目名稱", '<input type="text" id="ef_item" value="' + (f.item || "") + '">')
-      + '</div><div class="row">'
-      + labeledField("數量", '<input type="number" id="ef_qty" value="' + (f.qty ?? 1) + '">')
-      + labeledField("單價", '<input type="number" id="ef_unit_price" value="' + (f.unit_price ?? 0) + '">')
-      + labeledField("總金額", '<input type="number" id="ef_amount" value="' + (f.amount ?? 0) + '">')
-      + '</div><div class="row">'
-      + labeledField("付款方式", '<input type="text" id="ef_payment" value="' + (f.payment || "") + '">')
-      + '</div>';
-  } else if (cat === "intake") {
-    box.innerHTML = '<div class="row">'
-      + labeledField("日期", '<input type="date" id="ef_date" value="' + (f.date || "") + '">')
-      + labeledField("時間 (HH:MM)", '<input type="text" id="ef_time" value="' + (f.time || "") + '">')
-      + '</div><div class="row">'
-      + labeledField("進食物", '<input type="text" id="ef_item" value="' + (f.item || "") + '">')
-      + '</div><div class="row">'
-      + labeledField("份量", '<input type="text" id="ef_qty" value="' + (f.qty ?? 1) + '">')
-      + labeledField("單位", '<input type="text" id="ef_unit" value="' + (f.unit || "份") + '">')
-      + '</div>';
-  } else if (cat === "inventory") {
-    box.innerHTML = '<div class="row">'
-      + labeledField("日期", '<input type="date" id="ef_date" value="' + (f.date || "") + '">')
-      + labeledField("牌子", '<input type="text" id="ef_brand" value="' + (f.brand || "") + '">')
-      + '</div><div class="row">'
-      + labeledField("項目名稱", '<input type="text" id="ef_item" value="' + (f.item || "") + '">')
-      + '</div><div class="row">'
-      + labeledField("出入庫數量", '<input type="number" id="ef_qty" value="' + (f.qty ?? 0) + '">')
-      + labeledField("單位", '<input type="text" id="ef_unit" value="' + (f.unit || "") + '">')
-      + labeledField("剩餘數量", '<input type="number" id="ef_remain" value="' + (f.remain ?? "") + '">')
-      + '</div>';
-  } else if (cat === "health") {
-    box.innerHTML = '<div class="row">'
-      + labeledField("日期", '<input type="date" id="ef_date" value="' + (f.date || "") + '">')
-      + labeledField("測量類別", '<input type="text" id="ef_sub_cat" value="' + (f.sub_cat || "") + '">')
-      + '</div><div class="row">'
-      + labeledField("測量項目", '<input type="text" id="ef_item" value="' + (f.item || "") + '">')
-      + labeledField("數值", '<input type="text" id="ef_value" value="' + (f.value || "") + '">')
-      + '</div>';
-  } else {
-    box.innerHTML = '<div class="row">'
-      + labeledField("日期", '<input type="date" id="ef_date" value="' + (f.date || "") + '">')
-      + labeledField("早/晚", '<input type="text" id="ef_ampm" value="' + (f.ampm || "") + '">')
-      + '</div><div class="row">'
-      + labeledField("使用產品", '<input type="text" id="ef_product" value="' + (f.product || "") + '">')
-      + labeledField("儀器模式", '<input type="text" id="ef_mode" value="' + (f.mode || "") + '">')
-      + '</div><div class="row">'
-      + labeledField("皮膚狀況", '<input type="text" id="ef_condition" value="' + (f.condition || "") + '">')
-      + '</div>';
-  }
+  document.getElementById("editModalTitle").textContent = "✏️ 修改紀錄（" + (r.cat_label || cat) + "）";
+  const schema = GENIE_EDIT_SCHEMAS[cat] || GENIE_EDIT_SCHEMAS.accounting;
+  document.getElementById("editDynamicFields").innerHTML = renderLabeledSchema(schema, f);
   document.getElementById("editRecMask").classList.remove("hidden");
 }
-
-function closeEditModal() { document.getElementById("editRecMask").classList.add("hidden"); }
 
 async function saveEditedRecord() {
   const cat = document.getElementById("editCategory").value;
@@ -1040,7 +1008,9 @@ function renderRecords() {
   }).join("");
 }
 '''
-# === END: genie_app.py (第 8B 段 - 前端 JS 小標題欄位編輯、刪除與近期紀錄渲染) ===
+# === END: genie_app.py (第 8B 段 - 前端 JS 呼叫共用小標題表單渲染、刪除與近期紀錄列表) ===
+
+
 
 
 # === START: genie_app.py (第 9 段 - 前端初始化與 /app 頁面組裝路由) ===
