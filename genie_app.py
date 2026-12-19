@@ -974,6 +974,7 @@ async function loadDash(force = false) {
 
 
 # === START: genie_app.py (第 8 段 - 前端 JS 多筆文字預覽、批量寫入與編輯舊紀錄) ===
+GENIE_JS_RECORD = r"""
 let PARSED_ITEMS = [];
 
 function clearPreviewBox() {
