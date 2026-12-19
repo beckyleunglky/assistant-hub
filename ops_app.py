@@ -1,14 +1,30 @@
-# === START: ops_app.py (第 1 段 - 藍圖設定、PIN 驗證與對齊 GAS_Ops 儀表板讀取) ===
+# === START: ops_app.py (第 1 段 - 藍圖設定、PIN 驗證與引入共用模組不含 Notes) ===
 import os
 import json
 from flask import Blueprint, request, jsonify, redirect, Response
 from shared_core import (
     ops_gas,
-    ask_ai,
-    safe_json_extract,
     get_hk_date_str,
-    get_hk_time_str,
     get_hk_iso_str,
+)
+from todo_module import (
+    parse_todo_sheet,
+    handle_todo_action,
+    TODO_HTML_CARD,
+    TODO_JS_LOGIC,
+)
+from record_module import (
+    calc_qty_unit_total,
+    smart_parse_or_query,
+    build_records_context,
+    EDIT_MODAL_HTML,
+    RECORD_JS_COMMON,
+)
+from cal_module import (
+    fetch_cal_events,
+    handle_cal_action,
+    CAL_HTML_CARD,
+    CAL_JS_LOGIC,
 )
 
 ops_bp = Blueprint("ops", __name__)
@@ -35,9 +51,88 @@ def _rows_to_dicts(values, sheet_name):
         for col_i, h in enumerate(headers):
             val = row[col_i] if col_i < len(row) else ""
             row_obj[h] = val
-            row_obj[h.lower()] = val
         items.append(row_obj)
     return items
+
+def _build_ops_records(sheets):
+    records = []
+
+    for r in reversed(_rows_to_dicts(sheets.get("Maintenance", []), "Maintenance")):
+        if not r.get("項目") and not r.get("日期"):
+            continue
+        d_str = str(r.get("日期") or "")[:10]
+        dept_s = str(r.get("維修部門") or "")
+        item_s = str(r.get("項目") or "")
+        loc_s = str(r.get("位置") or "")
+        fee_s = r.get("費用") if r.get("費用") != "" else 0
+        person_s = str(r.get("維修人") or "")
+        note_parts = [p for p in [loc_s, f"師傅:{person_s}" if person_s else ""] if p]
+        records.append({
+            "row_id": r["row_id"],
+            "category": "maintenance",
+            "cat_label": "🔧 維修",
+            "date": d_str,
+            "item": item_s,
+            "amount": fee_s,
+            "sub_cat": dept_s,
+            "note": " · ".join(note_parts),
+            "fields": {
+                "date": d_str, "dept": dept_s, "item": item_s,
+                "location": loc_s, "amount": fee_s, "person": person_s
+            }
+        })
+
+    for r in reversed(_rows_to_dicts(sheets.get("Purchasing", []), "Purchasing")):
+        if not r.get("項目") and not r.get("日期"):
+            continue
+        d_str = str(r.get("日期") or "")[:10]
+        dept_s = str(r.get("部門") or "")
+        item_s = str(r.get("項目") or "")
+        qty_s = r.get("數量") if r.get("數量") != "" else 1
+        unit_p = r.get("單價") if r.get("單價") != "" else 0
+        tot_a = r.get("總金額") if r.get("總金額") != "" else unit_p
+        records.append({
+            "row_id": r["row_id"],
+            "category": "purchasing",
+            "cat_label": "🛒 採購",
+            "date": d_str,
+            "item": item_s,
+            "amount": tot_a,
+            "sub_cat": dept_s,
+            "note": f"數量:{qty_s} · 單價:${unit_p}",
+            "fields": {
+                "date": d_str, "dept": dept_s, "item": item_s,
+                "qty": qty_s, "unit_price": unit_p, "amount": tot_a
+            }
+        })
+
+    for r in reversed(_rows_to_dicts(sheets.get("Inventory", []), "Inventory")):
+        if not r.get("項目"):
+            continue
+        d_str = str(r.get("日期") or "")[:10]
+        item_s = str(r.get("項目") or "")
+        loc_s = str(r.get("位置(選填)") or "")
+        qty_s = r.get("數量") if r.get("數量") != "" else 0
+        unit_s = str(r.get("單位") or "")
+        tot_s = r.get("總數") if r.get("總數") != "" else ""
+        note_txt = f"{qty_s}{unit_s}" + (f" (總數:{tot_s}{unit_s})" if tot_s != "" else "")
+        records.append({
+            "row_id": r["row_id"],
+            "category": "inventory",
+            "cat_label": "📦 庫存",
+            "date": d_str,
+            "item": item_s,
+            "amount": 0,
+            "sub_cat": loc_s or "庫存",
+            "note": note_txt,
+            "fields": {
+                "date": d_str, "item": item_s, "location": loc_s,
+                "qty": qty_s, "unit": unit_s, "total": tot_s
+            }
+        })
+
+    records.sort(key=lambda x: x.get("date") or "", reverse=True)
+    return records
 
 @ops_bp.route("/")
 def ops_root():
@@ -45,20 +140,23 @@ def ops_root():
 
 @ops_bp.route("/manifest.json")
 def ops_manifest():
+    shield_svg = (
+        "<svg xmlns='http://w3.org' viewBox='0 0 100 100'>"
+        "<rect width='100' height='100' rx='22' fill='%23064e3b'/>"
+        "<text x='50' y='68' font-size='54' text-anchor='middle'>🏢</text>"
+        "</svg>"
+    )
     manifest = {
-        "name": "Ops 公司行政秘書",
+        "name": "Ops 行政總管",
         "short_name": "Ops",
         "start_url": "/ops/app",
         "scope": "/ops/",
         "display": "standalone",
-        "background_color": "#ffffff",
-        "theme_color": "#0f766e",
+        "background_color": "#064e3b",
+        "theme_color": "#059669",
         "icons": [
-            {
-                "src": "data:image/svg+xml,<svg xmlns='http://w3.org' viewBox='0 0 100 100'><rect width='100' height='100' rx='22' fill='%230f766e'/><text x='50' y='68' font-size='55' text-anchor='middle'>🏢</text></svg>",
-                "sizes": "192x192",
-                "type": "image/svg+xml"
-            }
+            {"src": "data:image/svg+xml," + shield_svg, "sizes": "192x192", "type": "image/svg+xml", "purpose": "any maskable"},
+            {"src": "data:image/svg+xml," + shield_svg, "sizes": "512x512", "type": "image/svg+xml", "purpose": "any maskable"}
         ]
     }
     return Response(json.dumps(manifest, ensure_ascii=False), mimetype="application/manifest+json")
@@ -67,7 +165,7 @@ def ops_manifest():
 def ops_auth():
     if _check_ops_pin(request):
         return jsonify({"ok": True})
-    return jsonify({"ok": False, "error": "OPS PIN 碼錯誤"}), 401
+    return jsonify({"ok": False, "error": "PIN 碼錯誤"}), 401
 
 @ops_bp.route("/api/dash", methods=["GET"])
 def ops_dash():
@@ -81,84 +179,36 @@ def ops_dash():
     if not ops_gas.url:
         return jsonify({"ok": False, "error": "Missing OPS_GAS_URL"}), 500
 
-    sheets = ops_gas.read_multi_sheets(
-        ["Maintenance", "Purchase", "Inventory", "Admin", "Todo"],
-        use_cache=not force
-    )
-    cal_res = ops_gas.get_params({"action": "get_cal"}, use_cache=not force)
+    target_sheets = ["Maintenance", "Purchasing", "Inventory", "to-do", "Tags"]
+    sheets = ops_gas.read_multi_sheets(target_sheets, use_cache=not force)
 
-    cat_map = {
-        "Maintenance": "repair",
-        "Purchase": "purchase",
-        "Inventory": "inventory",
-        "Admin": "admin"
-    }
-    records = []
-    for sheet_name, cat_code in cat_map.items():
-        for r in reversed(_rows_to_dicts(sheets.get(sheet_name, []), sheet_name)):
-            records.append({
-                "row_id": r.get("row_id"),
-                "category": cat_code,
-                "date": str(r.get("date") or r.get("日期") or "")[:10],
-                "item": r.get("item") or r.get("title") or r.get("項目") or r.get("名稱") or "",
-                "qty": r.get("qty") or r.get("quantity") or r.get("數量") or 1,
-                "amount": r.get("amount") or r.get("cost") or r.get("price") or r.get("金額") or 0,
-                "location": r.get("location") or r.get("dept") or r.get("地點") or r.get("部門") or "",
-                "status": r.get("status") or r.get("狀態") or "待處理",
-                "note": r.get("note") or r.get("備註") or ""
+    records = _build_ops_records(sheets)
+    todos, todo_lists = parse_todo_sheet(sheets.get("to-do", []), "to-do")
+    events = fetch_cal_events(ops_gas, days=14, use_cache=not force)
+
+    tags = []
+    for tg in _rows_to_dicts(sheets.get("Tags", []), "Tags"):
+        if tg.get("Tag名稱"):
+            tags.append({
+                "id": tg.get("TagID") or "",
+                "name": tg.get("Tag名稱") or "",
+                "template": tg.get("預設欄位模板") or "",
+                "category": tg.get("分類") or ""
             })
-
-    todos = []
-    for t in reversed(_rows_to_dicts(sheets.get("Todo", []), "Todo")):
-        todos.append({
-            "row_id": t.get("row_id"),
-            "text": t.get("text") or t.get("task") or t.get("item") or t.get("事項") or "",
-            "due": str(t.get("due") or t.get("date") or t.get("到期日") or "")[:10],
-            "dept": t.get("dept") or t.get("owner") or t.get("部門") or t.get("負責人") or "",
-            "priority": t.get("priority") or t.get("優先級") or "一般",
-            "done": str(t.get("done") or t.get("status") or t.get("完成") or "").lower() in ("true", "1", "done", "已完成")
-        })
-
-    calendar = []
-    raw_events = cal_res.get("events", []) if isinstance(cal_res, dict) else []
-    for ev in raw_events:
-        start_str = str(ev.get("start") or "")
-        calendar.append({
-            "id": ev.get("id") or "",
-            "title": ev.get("title") or "",
-            "date": start_str[:10],
-            "time": start_str[11:16] if len(start_str) >= 16 else "",
-            "note": ev.get("desc") or ev.get("location") or ""
-        })
 
     return jsonify({
         "ok": True,
         "records": records,
         "todos": todos,
-        "calendar": calendar,
-        "tools": []
+        "todo_lists": todo_lists,
+        "events": events,
+        "tags": tags
     })
-# === END: ops_app.py (第 1 段 - 藍圖設定、PIN 驗證與對齊 GAS_Ops 儀表板讀取) ===
+# === END: ops_app.py (第 1 段 - 藍圖設定、PIN 驗證與引入共用模組不含 Notes) ===
 
 
-# === START: ops_app.py (第 2 段 - 對齊 GAS_Ops 寫入、更新與 Google Calendar 事件新增) ===
-def _build_ops_sheet_row(sheet_name, field_map):
-    values = ops_gas.read_sheet(sheet_name, use_cache=True)
-    if not values or not values[0]:
-        return list(field_map.values())
-    headers = [str(h).strip() for h in values[0]]
-    row = []
-    for h in headers:
-        hl = h.lower()
-        val = ""
-        for k, v in field_map.items():
-            if hl == k.lower() or h == k:
-                val = v
-                break
-        row.append(val)
-    return row
-
-def _update_ops_cell_by_row_id(row_id, updates_map):
+# === START: ops_app.py (第 2 段 - Ops 維修採購庫存解析寫入查詢、編輯刪除、Tags、To-Do 與 Calendar API) ===
+def _update_ops_row_by_id(row_id, new_cells):
     if not row_id or ":" not in str(row_id):
         return {"ok": False, "error": "Invalid row_id"}
     sheet_name, idx_str = str(row_id).split(":", 1)
@@ -166,21 +216,19 @@ def _update_ops_cell_by_row_id(row_id, updates_map):
     values = ops_gas.read_sheet(sheet_name, use_cache=False)
     if not values or len(values) < row_index:
         return {"ok": False, "error": "Row not found"}
-    headers = [str(h).strip() for h in values[0]]
-    current_row = list(values[row_index - 1])
-    while len(current_row) < len(headers):
-        current_row.append("")
-    for col_i, h in enumerate(headers):
-        hl = h.lower()
-        for k, v in updates_map.items():
-            if hl == k.lower() or h == k:
-                current_row[col_i] = v
-                break
+    cur = list(values[row_index - 1])
+    for i, val in enumerate(new_cells):
+        if val is None:
+            continue
+        if i < len(cur):
+            cur[i] = val
+        else:
+            cur.append(val)
     return ops_gas.post_json({
         "sheet": sheet_name,
         "action": "update",
         "row_index": row_index,
-        "row": current_row
+        "row": cur
     })
 
 @ops_bp.route("/api/parse", methods=["POST"])
@@ -192,28 +240,23 @@ def ops_parse():
     text = str(body.get("text", "")).strip()
     prefer = str(body.get("engine", "gemini")).strip().lower()
     if not text:
-        return jsonify({"ok": False, "error": "請輸入行政紀錄內容"}), 400
+        return jsonify({"ok": False, "error": "請輸入內容或問題"}), 400
 
-    today = get_hk_date_str()
-    now_time = get_hk_time_str()
-    sys_prompt = (
-        f"你是 Ops 公司行政與物業秘書解析助手。今天香港日期是 {today}，時間 {now_time}。"
-        "請分析輸入內容，判斷屬於哪一類並回傳嚴格 JSON 格式："
-        '{"category":"repair|purchase|inventory|admin",'
-        '"date":"YYYY-MM-DD","item":"項目或事項名稱","qty":1,"amount":0,'
-        '"location":"地點或部門","status":"待處理","note":"備註"}'
-        "若無金額或數量則維持預設值，只輸出 JSON，不要加 Markdown 標記。"
+    schema_hint = (
+        "3 類 Ops 新增紀錄格式：\n"
+        "1) maintenance（維修紀錄）：{\"category\":\"maintenance\",\"date\":\"YYYY-MM-DD\",\"dept\":\"水吧|廚房|樓面|廳面|公司\",\"item\":\"維修項目\",\"location\":\"位置\",\"amount\":費用數字,\"person\":\"維修人\"}\n"
+        "2) purchasing（採購紀錄，支援數量/單價/總金額任填兩項）：{\"category\":\"purchasing\",\"date\":\"YYYY-MM-DD\",\"dept\":\"水吧|廚房|樓面|公司\",\"item\":\"採購項目\",\"qty\":1,\"unit_price\":0,\"amount\":0}\n"
+        "3) inventory（庫存紀錄）：{\"category\":\"inventory\",\"date\":\"YYYY-MM-DD\",\"item\":\"物品名稱\",\"location\":\"位置(選填)\",\"qty\":數量(入庫正數/消耗負數),\"unit\":\"單位(如條/個/盞/盒)\"}"
     )
 
-    ai_res = ask_ai(text, system_prompt=sys_prompt, json_mode=True, prefer=prefer)
-    if not ai_res.get("ok"):
-        return jsonify({"ok": False, "error": ai_res.get("error", "AI 解析失敗")}), 500
+    sheets = ops_gas.read_multi_sheets(["Maintenance", "Purchasing", "Inventory"], use_cache=False)
+    records = _build_ops_records(sheets)
+    summary = build_records_context(records, query_text=text, limit=100)
 
-    parsed = safe_json_extract(ai_res.get("text", ""))
-    if not parsed:
-        return jsonify({"ok": False, "error": "AI 回傳格式無法解析", "raw": ai_res.get("text")}), 500
-
-    return jsonify({"ok": True, "engine": ai_res.get("engine"), "data": parsed})
+    out = smart_parse_or_query(text, schema_hint, summary, prefer=prefer)
+    if not out.get("ok"):
+        return jsonify(out), 500
+    return jsonify(out)
 
 @ops_bp.route("/api/record", methods=["POST"])
 def ops_record():
@@ -221,135 +264,132 @@ def ops_record():
         return jsonify({"ok": False, "error": "Unauthorized"}), 401
 
     body = request.get_json(silent=True) or {}
-    cat = str(body.get("category") or "admin").lower()
-    sheet_map = {
-        "repair": "Maintenance",
-        "purchase": "Purchase",
-        "inventory": "Inventory",
-        "admin": "Admin"
-    }
-    target_sheet = sheet_map.get(cat, "Admin")
-    date_val = body.get("date") or get_hk_date_str()
-    item_val = body.get("item") or ""
-    qty_val = body.get("qty") or 1
-    amt_val = body.get("amount") or 0
-    loc_val = body.get("location") or ""
-    status_val = body.get("status") or "待處理"
-    note_val = body.get("note") or ""
+    sub = body.get("sub_action")
 
-    fmap = {
-        "date": date_val,
-        "日期": date_val,
-        "item": item_val,
-        "title": item_val,
-        "項目": item_val,
-        "名稱": item_val,
-        "qty": qty_val,
-        "quantity": qty_val,
-        "數量": qty_val,
-        "amount": amt_val,
-        "cost": amt_val,
-        "price": amt_val,
-        "金額": amt_val,
-        "location": loc_val,
-        "dept": loc_val,
-        "地點": loc_val,
-        "部門": loc_val,
-        "status": status_val,
-        "狀態": status_val,
-        "note": note_val,
-        "備註": note_val
-    }
-    row = _build_ops_sheet_row(target_sheet, fmap)
-    res = ops_gas.post_json({"sheet": target_sheet, "action": "append", "rows": [row]})
+    if sub == "delete_record":
+        row_id = str(body.get("row_id") or "")
+        if ":" not in row_id:
+            return jsonify({"ok": False, "error": "Invalid row_id"}), 400
+        sheet, idx_str = row_id.split(":", 1)
+        res = ops_gas.post_json({"sheet": sheet, "action": "delete", "row_index": int(idx_str)})
+        return jsonify({"ok": True, "res": res})
+
+    if sub == "edit_record":
+        row_id = str(body.get("row_id") or "")
+        sheet = row_id.split(":", 1)[0] if ":" in row_id else ""
+        f = body.get("fields") or {}
+        if sheet == "Maintenance":
+            res = _update_ops_row_by_id(row_id, [
+                f.get("date", ""), f.get("dept", ""), f.get("item", ""),
+                f.get("location", ""), f.get("amount", 0), f.get("person", "")
+            ])
+        elif sheet == "Purchasing":
+            q_v, u_v, a_v = calc_qty_unit_total(f.get("qty", 1), f.get("unit_price", 0), f.get("amount", 0))
+            res = _update_ops_row_by_id(row_id, [
+                f.get("date", ""), f.get("dept", ""), f.get("item", ""), q_v, u_v, a_v
+            ])
+        elif sheet == "Inventory":
+            res = _update_ops_row_by_id(row_id, [
+                f.get("date", ""), f.get("item", ""), f.get("location", ""),
+                f.get("qty", 0), f.get("unit", ""), f.get("total", "")
+            ])
+        else:
+            return jsonify({"ok": False, "error": "未知工作表"}), 400
+        return jsonify({"ok": True, "res": res})
+
+    items = body.get("items")
+    if not isinstance(items, list) or not items:
+        items = [body]
+
+    grouped = {}
+    for it in items:
+        cat = str(it.get("category") or "maintenance").strip().lower()
+        date_str = str(it.get("date") or get_hk_date_str()).strip()
+        item_name = str(it.get("item") or "").strip()
+        if not item_name:
+            continue
+
+        if cat == "purchasing":
+            dept = str(it.get("dept") or "公司").strip()
+            q_v, u_v, a_v = calc_qty_unit_total(it.get("qty", 1), it.get("unit_price", 0), it.get("amount", 0))
+            grouped.setdefault("Purchasing", []).append([date_str, dept, item_name, q_v, u_v, a_v])
+        elif cat == "inventory":
+            loc = str(it.get("location") or "").strip()
+            qty = it.get("qty") if it.get("qty") not in (None, "") else 1
+            unit = str(it.get("unit") or "個").strip()
+            grouped.setdefault("Inventory", []).append([date_str, item_name, loc, qty, unit, qty])
+        else:
+            dept = str(it.get("dept") or "公司").strip()
+            loc = str(it.get("location") or "").strip()
+            amt = it.get("amount") or 0
+            person = str(it.get("person") or "").strip()
+            grouped.setdefault("Maintenance", []).append([date_str, dept, item_name, loc, amt, person])
+
+    for sheet_name, rows in grouped.items():
+        ops_gas.post_json({"sheet": sheet_name, "action": "append", "rows": rows})
+
+    return jsonify({"ok": True, "saved_count": sum(len(v) for v in grouped.values())})
+
+@ops_bp.route("/api/tags", methods=["POST"])
+def ops_tags():
+    if not _check_ops_pin(request):
+        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+
+    body = request.get_json(silent=True) or {}
+    sub = str(body.get("sub_action") or "add").strip()
+    values = ops_gas.read_sheet("Tags", use_cache=False)
+
+    if sub == "delete":
+        tag_id = str(body.get("id") or "").strip()
+        for idx, row in enumerate(values[1:], start=2):
+            if row and str(row[0]).strip() == tag_id:
+                res = ops_gas.post_json({"sheet": "Tags", "action": "delete", "row_index": idx})
+                return jsonify({"ok": True, "res": res})
+        return jsonify({"ok": False, "error": "Tag not found"}), 404
+
+    import time
+    new_id = f"tag_{int(time.time() * 1000)}"
+    name = str(body.get("name") or "").strip()
+    template = str(body.get("template") or "").strip()
+    category = str(body.get("category") or "").strip()
+    row = [new_id, name, template, get_hk_iso_str()[:16], category]
+    res = ops_gas.post_json({"sheet": "Tags", "action": "append", "rows": [row]})
     return jsonify({"ok": True, "res": res})
 
 @ops_bp.route("/api/todo", methods=["POST"])
 def ops_todo():
     if not _check_ops_pin(request):
         return jsonify({"ok": False, "error": "Unauthorized"}), 401
+    out = handle_todo_action(ops_gas, "to-do", request.get_json(silent=True) or {})
+    return jsonify(out), (200 if out.get("ok") else 400)
 
-    body = request.get_json(silent=True) or {}
-    if body.get("sub_action") == "toggle":
-        done_val = "TRUE" if body.get("done") else ""
-        res = _update_ops_cell_by_row_id(
-            body.get("row_id"),
-            {"done": done_val, "status": "已完成" if body.get("done") else "待辦", "完成": done_val}
-        )
-        return jsonify({"ok": True, "res": res})
-
-    fmap = {
-        "text": body.get("text") or "",
-        "task": body.get("text") or "",
-        "item": body.get("text") or "",
-        "事項": body.get("text") or "",
-        "due": body.get("due") or "",
-        "date": body.get("due") or "",
-        "到期日": body.get("due") or "",
-        "dept": body.get("dept") or "",
-        "owner": body.get("dept") or "",
-        "部門": body.get("dept") or "",
-        "負責人": body.get("dept") or "",
-        "priority": body.get("priority") or "一般",
-        "優先級": body.get("priority") or "一般",
-        "done": "",
-        "status": "待辦",
-        "完成": ""
-    }
-    row = _build_ops_sheet_row("Todo", fmap)
-    res = ops_gas.post_json({"sheet": "Todo", "action": "append", "rows": [row]})
-    return jsonify({"ok": True, "res": res})
-
-@ops_bp.route("/api/calendar", methods=["POST"])
-def ops_calendar():
+@ops_bp.route("/api/cal", methods=["POST"])
+def ops_cal():
     if not _check_ops_pin(request):
         return jsonify({"ok": False, "error": "Unauthorized"}), 401
-
-    body = request.get_json(silent=True) or {}
-    title = str(body.get("title") or "").strip()
-    date_str = str(body.get("date") or get_hk_date_str()).strip()
-    time_str = str(body.get("time") or "09:00").strip()
-    note_str = str(body.get("note") or "").strip()
-
-    start_iso = f"{date_str}T{time_str}:00+08:00"
-    end_iso = f"{date_str}T{time_str}:00+08:00"
-
-    res = ops_gas.post_json({
-        "action": "cal_add",
-        "title": title,
-        "start": start_iso,
-        "end": end_iso,
-        "desc": note_str
-    })
-    return jsonify({"ok": True, "res": res})
-
-@ops_bp.route("/api/tools", methods=["POST"])
-def ops_tools():
-    if not _check_ops_pin(request):
-        return jsonify({"ok": False, "error": "Unauthorized"}), 401
-    return jsonify({"ok": True})
-# === END: ops_app.py (第 2 段 - 對齊 GAS_Ops 寫入、更新與 Google Calendar 事件新增) ===
+    out = handle_cal_action(ops_gas, request.get_json(silent=True) or {})
+    return jsonify(out), (200 if out.get("ok") else 400)
+# === END: ops_app.py (第 2 段 - Ops 維修採購庫存解析寫入查詢、編輯刪除、Tags、To-Do 與 Calendar API) ===
 
 
-
-
-# === START: ops_app.py (第 3 段 - Ops 網頁前端 HTML 頭部與青綠色雙主題 CSS 樣式) ===
-OPS_HTML_HEAD = r"""<!DOCTYPE html>
+# === START: ops_app.py (第 3 段 - HTML 頭部、綠色 Favicon 與雙主題 CSS 3 分頁版) ===
+OPS_HTML_HEAD = r'''<!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>Ops 公司行政秘書</title>
+<title>Ops 行政總管</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://w3.org' viewBox='0 0 100 100'><rect width='100' height='100' rx='22' fill='%23064e3b'/><text x='50' y='68' font-size='54' text-anchor='middle'>🏢</text></svg>">
 <link rel="manifest" href="/ops/manifest.json">
 <style>
 :root {
-  --bg: #f0fdfa; --card: #ffffff; --text: #0f172a; --muted: #64748b;
-  --border: #ccfbf1; --primary: #0f766e; --primary-soft: #ccfbf1;
-  --danger: #ef4444; --success: #059669; --warn: #d97706;
+  --bg: #f8fafc; --card: #ffffff; --text: #0f172a; --muted: #64748b;
+  --border: #e2e8f0; --primary: #059669; --primary-soft: #ecfdf5;
+  --danger: #ef4444; --success: #10b981;
 }
 body.dark {
-  --bg: #042f2e; --card: #115e59; --text: #f0fdfa; --muted: #99f6e4;
-  --border: #134e4a; --primary: #2dd4bf; --primary-soft: #134e4a;
+  --bg: #0b1120; --card: #1e293b; --text: #f1f5f9; --muted: #94a3b8;
+  --border: #334155; --primary: #10b981; --primary-soft: #064e3b;
 }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); padding-bottom: 76px; }
@@ -364,39 +404,36 @@ body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Ro
 input, select, textarea { width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 14px; font-family: inherit; }
 textarea { resize: vertical; min-height: 76px; }
 .btn { border: none; border-radius: 10px; padding: 10px 14px; font-size: 14px; font-weight: 600; cursor: pointer; background: var(--primary); color: #fff; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
-body.dark .btn { color: #042f2e; }
-.btn-sub { background: var(--bg); color: var(--text) !important; border: 1px solid var(--border); }
+.btn-sub { background: var(--bg); color: var(--text); border: 1px solid var(--border); }
+.btn-danger { background: var(--danger); color: #fff; }
 .btn-sm { padding: 6px 10px; font-size: 12px; border-radius: 8px; }
 .pill-group { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
 .pill { padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid var(--border); background: var(--bg); color: var(--muted); cursor: pointer; }
 .pill.active { background: var(--primary); color: #fff; border-color: var(--primary); }
-body.dark .pill.active { color: #042f2e; }
 .list-item { padding: 10px 0; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
 .list-item:last-child { border-bottom: none; padding-bottom: 0; }
 .badge { display: inline-block; padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 600; background: var(--primary-soft); color: var(--primary); }
-.bottom-nav { position: fixed; bottom: 0; left: 0; right: 0; z-index: 40; background: var(--card); border-top: 1px solid var(--border); display: grid; grid-template-columns: repeat(4, 1fr); height: 62px; }
+.bottom-nav { position: fixed; bottom: 0; left: 0; right: 0; z-index: 40; background: var(--card); border-top: 1px solid var(--border); display: grid; grid-template-columns: repeat(3, 1fr); height: 62px; }
 .nav-btn { border: none; background: transparent; color: var(--muted); display: flex; flex-direction: column; align-items: center; justify-content: center; font-size: 11px; font-weight: 600; gap: 3px; cursor: pointer; }
 .nav-btn span.ico { font-size: 18px; }
 .nav-btn.active { color: var(--primary); }
 .page { display: none; }
 .page.active { display: block; }
-.modal-mask { position: fixed; inset: 0; background: rgba(4,47,46,0.78); z-index: 100; display: flex; align-items: center; justify-content: center; padding: 16px; }
+.modal-mask { position: fixed; inset: 0; background: rgba(15,23,42,0.75); z-index: 100; display: flex; align-items: center; justify-content: center; padding: 16px; }
 .modal-box { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 20px; width: 100%; max-width: 380px; }
 .muted { color: var(--muted); font-size: 12px; }
 .hidden { display: none !important; }
 </style>
 </head>
-"""
-# === END: ops_app.py (第 3 段 - Ops 網頁前端 HTML 頭部與青綠色雙主題 CSS 樣式) ===
+'''
+# === END: ops_app.py (第 3 段 - HTML 頭部、綠色 Favicon 與雙主題 CSS 3 分頁版) ===
 
-
-
-# === START: ops_app.py (第 4 段 - Ops 獨立 PIN 驗證彈窗、Tools 搜尋工具彈窗與頂部導航列) ===
-OPS_HTML_TOP = r"""<body>
+# === START: ops_app.py (第 4 段 - 綠色頂部列、Tag 管理彈窗與預設開啟 To-Do 的 3 分頁 HTML) ===
+OPS_HTML_BODY = EDIT_MODAL_HTML + r'''<body>
 
 <div id="pinMask" class="modal-mask">
   <div class="modal-box">
-    <div style="font-size:18px;font-weight:800;margin-bottom:6px;">🏢 Ops 行政驗證</div>
+    <div style="font-size:18px;font-weight:800;margin-bottom:6px;">🏢 Ops 驗證</div>
     <div class="muted" style="margin-bottom:14px;">請輸入 Ops 專用 PIN 碼解鎖系統</div>
     <input type="password" id="pinInput" inputmode="numeric" placeholder="輸入 PIN 碼" style="margin-bottom:10px;text-align:center;font-size:18px;letter-spacing:4px;" onkeydown="if(event.key==='Enter')submitPin()">
     <button class="btn" style="width:100%;" onclick="submitPin()">解鎖進入</button>
@@ -404,17 +441,20 @@ OPS_HTML_TOP = r"""<body>
   </div>
 </div>
 
-<div id="toolsMask" class="modal-mask hidden">
+<div id="tagMask" class="modal-mask hidden">
   <div class="modal-box" style="max-width:460px;">
-    <div style="font-size:16px;font-weight:800;margin-bottom:8px;">🧰 Tools 標籤與快速搜尋</div>
+    <div style="font-size:16px;font-weight:800;margin-bottom:8px;">🏷️ 常用字眼 Tag 管理</div>
     <div class="row">
-      <input type="text" id="toolSearchInput" placeholder="輸入關鍵字篩選所有紀錄或待辦..." oninput="runToolSearch()">
+      <input type="text" id="newTagName" placeholder="按鈕名稱（如：水吧發熱線）">
+      <input type="text" id="newTagCat" placeholder="分類（如：維修 / 日程）" style="max-width:140px;">
     </div>
-    <div id="toolSearchResult" style="max-height:240px;overflow-y:auto;margin-bottom:10px;">
-      <div class="muted">輸入關鍵字即時搜尋...</div>
+    <div class="row">
+      <input type="text" id="newTagTpl" placeholder="填入模板（如：水吧 發熱線 師傅：）">
+      <button class="btn btn-sm" style="width:auto;" onclick="addNewTag()">新增</button>
     </div>
-    <div class="row" style="margin-bottom:0;justify-content:flex-end;">
-      <button class="btn btn-sub btn-sm" onclick="toggleTools(false)">關閉</button>
+    <div id="tagManageList" style="max-height:220px;overflow-y:auto;margin-top:8px;border-top:1px solid var(--border);padding-top:6px;"></div>
+    <div class="row" style="margin-top:10px;margin-bottom:0;justify-content:flex-end;">
+      <button class="btn btn-sub btn-sm" onclick="toggleTagModal(false)">關閉</button>
     </div>
   </div>
 </div>
@@ -422,160 +462,75 @@ OPS_HTML_TOP = r"""<body>
 <div class="topbar">
   <div class="brand">🏢 Ops <span class="badge" id="syncBadge">就緒</span></div>
   <div class="top-actions">
-    <button class="icon-btn" onclick="toggleTools(true)">🧰</button>
     <button class="icon-btn" onclick="toggleTheme()" id="themeBtn">🌙</button>
     <button class="icon-btn" onclick="loadDash(true)">🔄</button>
   </div>
 </div>
-"""
-# === END: ops_app.py (第 4 段 - Ops 獨立 PIN 驗證彈窗、Tools 搜尋工具彈窗與頂部導航列) ===
 
-# === START: ops_app.py (第 5 段 - Ops 預設開啟 To-Do 待辦分頁與 Record 行政紀錄分頁 HTML) ===
-OPS_HTML_MAIN = r"""<div class="container">
+<div class="container">
   <div id="page-todo" class="page active">
-    <div class="card">
-      <div class="card-title"><span>📌 新增公司行政待辦</span></div>
-      <div class="row">
-        <input type="text" id="todoText" placeholder="例如：聯絡冷氣師傅、訂購 A4 影印紙...">
-        <input type="date" id="todoDue" style="max-width:145px;">
-      </div>
-      <div class="row" style="margin-bottom:0;">
-        <input type="text" id="todoDept" placeholder="部門 / 負責人（選填）">
-        <select id="todoPriority" style="max-width:110px;">
-          <option value="一般">一般</option>
-          <option value="緊急">🔴 緊急</option>
-          <option value="跟進">🟡 跟進</option>
-        </select>
-        <button class="btn" style="width:auto;" onclick="addTodo()">新增</button>
-      </div>
-    </div>
-    <div class="card">
-      <div class="card-title"><span>行政待辦清單</span><span class="muted" id="todoCount">0 項</span></div>
-      <div id="todoList"><div class="muted">載入中...</div></div>
-    </div>
+''' + TODO_HTML_CARD + r'''
   </div>
 
   <div id="page-record" class="page">
     <div class="card">
-      <div class="card-title">
-        <span>✨ AI 智慧行政紀錄（維修 / 採購 / 庫存）</span>
-        <select id="aiEngine" style="width:auto;padding:4px 8px;font-size:12px;">
-          <option value="gemini">Gemini</option>
-          <option value="groq">Groq</option>
-          <option value="openrouter">OpenRouter</option>
-        </select>
+      <div id="tagBarWrap" style="margin-bottom:8px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+          <span class="muted">🏷️ 常用字眼</span>
+          <button class="btn btn-sub btn-sm" style="padding:3px 8px;font-size:11px;" onclick="toggleTagModal(true)">+ 管理 Tag</button>
+        </div>
+        <div class="pill-group" id="tagCatList" style="margin-bottom:6px;"></div>
+        <div class="pill-group hidden" id="tagChipList" style="margin-bottom:4px;padding:8px;background:var(--bg);border-radius:10px;border:1px dashed var(--border);"></div>
       </div>
-      <textarea id="smartInput" placeholder="例如：3樓茶水間水龍頭漏水要維修、買咗 5 盒碳粉 $1250、倉庫剩 12 箱抹手紙..."></textarea>
+      <textarea id="smartInput" placeholder="輸入維修、採購、庫存紀錄或提問過往數據..."></textarea>
       <div class="row" style="margin-top:8px;">
-        <button class="btn" style="flex:1;" onclick="aiParseInput()">AI 解析預覽</button>
-        <button class="btn btn-sub" onclick="document.getElementById('smartInput').value=''">清除</button>
+        <button class="btn" style="flex:1;" onclick="aiParseInput()">解析 / 查詢</button>
+        <button class="btn btn-sub" onclick="clearPreviewBox()">清除</button>
       </div>
       <div id="previewBox" class="hidden" style="margin-top:12px;padding-top:12px;border-top:1px dashed var(--border);">
-        <div class="row">
-          <select id="recCat">
-            <option value="repair">🔧 維修保養</option>
-            <option value="purchase">🛒 採購開支</option>
-            <option value="inventory">📦 庫存盤點</option>
-            <option value="admin">📋 行政雜項</option>
-          </select>
-          <input type="date" id="recDate">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <span style="font-size:13px;font-weight:700;" id="previewTitle">📋 解析結果</span>
+          <span class="muted" id="previewHint">可直接改字</span>
         </div>
-        <div class="row">
-          <input type="text" id="recItem" placeholder="項目名稱">
-          <input type="number" id="recQty" placeholder="數量" style="max-width:85px;">
-          <input type="number" id="recAmount" placeholder="金額" style="max-width:110px;">
-        </div>
-        <div class="row">
-          <input type="text" id="recLoc" placeholder="地點 / 部門">
-          <select id="recStatus" style="max-width:120px;">
-            <option value="待處理">待處理</option>
-            <option value="進行中">進行中</option>
-            <option value="已完成">已完成</option>
-          </select>
-        </div>
-        <div class="row">
-          <input type="text" id="recNote" placeholder="備註說明">
-        </div>
-        <button class="btn" style="width:100%;background:var(--success);" onclick="confirmSaveRecord()">確認寫入 Ops Google Sheet</button>
+        <textarea id="previewTextArea" style="min-height:115px;font-size:13px;line-height:1.55;"></textarea>
+        <button id="confirmSaveBtn" class="btn" style="width:100%;margin-top:8px;background:var(--success);" onclick="confirmSaveRecord()">確認寫入 Google Sheet</button>
       </div>
     </div>
 
     <div class="card">
-      <div class="card-title"><span>📋 行政紀錄總表</span><span class="muted" id="recCount">0 筆</span></div>
+      <div class="card-title"><span>📋 近期行政紀錄</span><span class="muted" id="recCount">0 筆</span></div>
       <div class="pill-group" id="recFilterGroup">
         <button class="pill active" onclick="filterRecords('all', this)">全部</button>
-        <button class="pill" onclick="filterRecords('repair', this)">🔧 維修</button>
-        <button class="pill" onclick="filterRecords('purchase', this)">🛒 採購</button>
+        <button class="pill" onclick="filterRecords('maintenance', this)">🔧 維修</button>
+        <button class="pill" onclick="filterRecords('purchasing', this)">🛒 採購</button>
         <button class="pill" onclick="filterRecords('inventory', this)">📦 庫存</button>
-        <button class="pill" onclick="filterRecords('admin', this)">📋 行政</button>
       </div>
       <div id="recordList"><div class="muted">載入中...</div></div>
     </div>
   </div>
-"""
-# === END: ops_app.py (第 5 段 - Ops 預設開啟 To-Do 待辦分頁與 Record 行政紀錄分頁 HTML) ===
 
-
-# === START: ops_app.py (第 6 段 - Ops 日程 Calendar 分頁、庫存/維修狀態總覽與底部導航列 HTML) ===
-OPS_HTML_TABS = r"""  <div id="page-calendar" class="page">
-    <div class="card">
-      <div class="card-title"><span>📅 新增公司日程 / 巡檢排期</span></div>
-      <div class="row">
-        <input type="text" id="calTitle" placeholder="日程標題（如：消防年檢、供應商會議）">
-        <input type="date" id="calDate" style="max-width:145px;">
-      </div>
-      <div class="row" style="margin-bottom:0;">
-        <input type="time" id="calTime" style="max-width:120px;">
-        <input type="text" id="calNote" placeholder="地點或備註（選填）">
-        <button class="btn" style="width:auto;" onclick="addCalendar()">新增</button>
-      </div>
-    </div>
-    <div class="card">
-      <div class="card-title"><span>近期公司日程</span><span class="muted" id="calCount">0 項</span></div>
-      <div id="calList"><div class="muted">載入中...</div></div>
-    </div>
-  </div>
-
-  <div id="page-summary" class="page">
-    <div class="card">
-      <div class="card-title"><span>📊 維修 / 採購 / 庫存即時概覽</span></div>
-      <div class="row" style="text-align:center;">
-        <div style="flex:1;padding:10px;background:var(--bg);border-radius:10px;border:1px solid var(--border);">
-          <div class="muted">待處理維修</div>
-          <div id="statRepair" style="font-size:20px;font-weight:800;color:var(--warn);">0</div>
-        </div>
-        <div style="flex:1;padding:10px;background:var(--bg);border-radius:10px;border:1px solid var(--border);">
-          <div class="muted">採購總額</div>
-          <div id="statPurchase" style="font-size:20px;font-weight:800;color:var(--primary);">$0</div>
-        </div>
-        <div style="flex:1;padding:10px;background:var(--bg);border-radius:10px;border:1px solid var(--border);">
-          <div class="muted">庫存項目</div>
-          <div id="statInventory" style="font-size:20px;font-weight:800;color:var(--success);">0</div>
-        </div>
-      </div>
-    </div>
-    <div class="card">
-      <div class="card-title"><span>🔧 待處理維修與庫存追蹤</span></div>
-      <div id="summaryList"><div class="muted">載入中...</div></div>
-    </div>
+  <div id="page-cal" class="page">
+''' + CAL_HTML_CARD + r'''
   </div>
 </div>
 
 <nav class="bottom-nav">
   <button class="nav-btn active" onclick="switchTab('todo', this)"><span class="ico">📌</span>To-Do</button>
   <button class="nav-btn" onclick="switchTab('record', this)"><span class="ico">📝</span>Record</button>
-  <button class="nav-btn" onclick="switchTab('calendar', this)"><span class="ico">📅</span>Calendar</button>
-  <button class="nav-btn" onclick="switchTab('summary', this)"><span class="ico">📊</span>Overview</button>
+  <button class="nav-btn" onclick="switchTab('cal', this)"><span class="ico">📅</span>Cal</button>
 </nav>
-"""
-# === END: ops_app.py (第 6 段 - Ops 日程 Calendar 分頁、庫存/維修狀態總覽與底部導航列 HTML) ===
+'''
+# === END: ops_app.py (第 4 段 - 綠色頂部列、Tag 管理彈窗與預設開啟 To-Do 的 3 分頁 HTML) ===
 
-# === START: ops_app.py (第 7 段 - 前端 JS 核心狀態、PIN 驗證、主題切換、儀表板載入與 Tools 搜尋) ===
-OPS_JS_CORE = r"""<script>
+
+
+# === START: ops_app.py (第 5 段 - 前端 JS 核心狀態、PIN 驗證、Tag 快捷與儀表板載入) ===
+OPS_JS_CORE = r'''<script>
 const BASE_PATH = "/ops";
 let APP_PIN = localStorage.getItem("ops_pin") || "";
-let DASH_DATA = { records: [], todos: [], calendar: [], tools: [] };
+let DASH_DATA = { records: [], todos: [], todo_lists: [], events: [], tags: [] };
 let CURRENT_FILTER = "all";
+let ACTIVE_TAG_CAT = "";
 
 function apiHeaders() {
   return { "Content-Type": "application/json", "X-App-Pin": APP_PIN };
@@ -609,36 +564,115 @@ function switchTab(tab, btn) {
   if (btn) btn.classList.add("active");
 }
 
-function toggleTools(show) {
-  const m = document.getElementById("toolsMask");
+function toggleTagModal(show) {
+  const m = document.getElementById("tagMask");
   if (!m) return;
   if (show) {
+    renderTagManageList();
     m.classList.remove("hidden");
-    document.getElementById("toolSearchInput").focus();
   } else {
     m.classList.add("hidden");
   }
 }
 
-function runToolSearch() {
-  const q = document.getElementById("toolSearchInput").value.trim().toLowerCase();
-  const resEl = document.getElementById("toolSearchResult");
-  if (!q) {
-    resEl.innerHTML = '<div class="muted">輸入關鍵字即時搜尋...</div>';
+function toggleTagCategory(cat) {
+  const chipEl = document.getElementById("tagChipList");
+  if (!chipEl) return;
+  if (ACTIVE_TAG_CAT === cat) {
+    ACTIVE_TAG_CAT = "";
+    chipEl.classList.add("hidden");
+    renderTags();
     return;
   }
-  const hits = [];
-  (DASH_DATA.todos || []).forEach(t => {
-    const str = `${t.text || ""} ${t.dept || ""}`.toLowerCase();
-    if (str.includes(q)) hits.push(`[待辦] ${t.text || ""} (${t.dept || "無部門"})`);
+  ACTIVE_TAG_CAT = cat;
+  renderTags();
+  const tags = DASH_DATA.tags || [];
+  const matched = tags.map((t, i) => ({ ...t, _idx: i }))
+    .filter(t => (t.category || "未分類") === cat);
+  chipEl.innerHTML = matched.map(t =>
+    '<button type="button" class="pill" style="padding:4px 10px;" onclick="applyTagTemplate(' + t._idx + ')">' + t.name + '</button>'
+  ).join("");
+  chipEl.classList.remove("hidden");
+}
+
+function applyTagTemplate(idx) {
+  const tg = (DASH_DATA.tags || [])[idx];
+  if (!tg) return;
+  const box = document.getElementById("smartInput");
+  const tpl = tg.template || tg.name || "";
+  const cur = box.value;
+  const prefix = cur && !cur.endsWith("\n") ? cur + "\n" : cur;
+  box.value = prefix + tpl;
+  box.focus();
+  const c1 = tpl.indexOf("：");
+  const c2 = tpl.indexOf(":");
+  let pos = -1;
+  if (c1 !== -1 && c2 !== -1) pos = Math.min(c1, c2);
+  else if (c1 !== -1) pos = c1;
+  else if (c2 !== -1) pos = c2;
+  if (pos !== -1) {
+    const targetPos = prefix.length + pos + 1;
+    box.setSelectionRange(targetPos, targetPos);
+  }
+  ACTIVE_TAG_CAT = "";
+  const chipEl = document.getElementById("tagChipList");
+  if (chipEl) chipEl.classList.add("hidden");
+  renderTags();
+}
+
+function renderTags() {
+  const catEl = document.getElementById("tagCatList");
+  if (!catEl) return;
+  const tags = DASH_DATA.tags || [];
+  if (!tags.length) {
+    catEl.innerHTML = '<span class="muted">暫無常用字眼，按右上「+ 管理 Tag」新增</span>';
+    return;
+  }
+  const cats = [...new Set(tags.map(t => t.category || "未分類"))];
+  catEl.innerHTML = cats.map(c => {
+    const isAct = ACTIVE_TAG_CAT === c ? " active" : "";
+    return '<button type="button" class="pill' + isAct + '" style="padding:4px 12px;" onclick="toggleTagCategory(\'' + c.replace(/'/g, "\\'") + '\')">' + c + '</button>';
+  }).join("");
+}
+
+function renderTagManageList() {
+  const listEl = document.getElementById("tagManageList");
+  if (!listEl) return;
+  const tags = DASH_DATA.tags || [];
+  if (!tags.length) {
+    listEl.innerHTML = '<div class="muted">暫無 Tag 模板</div>';
+    return;
+  }
+  listEl.innerHTML = tags.map(t => '<div class="list-item"><div style="flex:1;"><div style="font-weight:700;font-size:13px;">' + t.name + ' <span class="badge">' + (t.category || "未分類") + '</span></div><div class="muted" style="margin-top:2px;">' + (t.template || "") + '</div></div><button class="btn btn-danger btn-sm" onclick="deleteTag(\'' + t.id + '\')">刪除</button></div>').join("");
+}
+
+async function addNewTag() {
+  const name = document.getElementById("newTagName").value.trim();
+  const template = document.getElementById("newTagTpl").value.trim();
+  const category = document.getElementById("newTagCat").value.trim();
+  if (!name) return alert("請輸入按鈕名稱");
+  setSync("新增 Tag...");
+  await fetch(BASE_PATH + "/api/tags", {
+    method: "POST",
+    headers: apiHeaders(),
+    body: JSON.stringify({ sub_action: "add", name, template: template || name, category })
   });
-  (DASH_DATA.records || []).forEach(r => {
-    const str = `${r.item || ""} ${r.location || ""} ${r.note || ""}`.toLowerCase();
-    if (str.includes(q)) hits.push(`[${r.category || "紀錄"}] ${r.item || ""} - ${r.status || ""}`);
+  document.getElementById("newTagName").value = "";
+  document.getElementById("newTagTpl").value = "";
+  document.getElementById("newTagCat").value = "";
+  await loadDash(true);
+  renderTagManageList();
+}
+
+async function deleteTag(tagId) {
+  setSync("刪除 Tag...");
+  await fetch(BASE_PATH + "/api/tags", {
+    method: "POST",
+    headers: apiHeaders(),
+    body: JSON.stringify({ sub_action: "delete", id: tagId })
   });
-  resEl.innerHTML = hits.length
-    ? hits.slice(0, 25).map(h => `<div class="list-item" style="font-size:13px;">${h}</div>`).join("")
-    : '<div class="muted">找不到相符項目</div>';
+  await loadDash(true);
+  renderTagManageList();
 }
 
 async function submitPin() {
@@ -658,7 +692,7 @@ async function submitPin() {
       document.getElementById("pinMask").classList.add("hidden");
       loadDash(false);
     } else {
-      errEl.textContent = data.error || "OPS PIN 碼錯誤";
+      errEl.textContent = data.error || "PIN 碼錯誤";
     }
   } catch (e) {
     errEl.textContent = "連線失敗，請重試";
@@ -684,134 +718,83 @@ async function loadDash(force = false) {
     DASH_DATA = {
       records: data.records || [],
       todos: data.todos || [],
-      calendar: data.calendar || [],
-      tools: data.tools || []
+      todo_lists: data.todo_lists || [],
+      events: data.events || [],
+      tags: data.tags || []
     };
-    renderTodos();
+    renderTags();
     renderRecords();
-    renderCalendar();
-    renderSummary();
+    renderTodos();
+    renderEvents();
     setSync("已同步");
   } catch (e) {
     setSync("離線", false);
   }
 }
-"""
-# === END: ops_app.py (第 7 段 - 前端 JS 核心狀態、PIN 驗證、主題切換、儀表板載入與 Tools 搜尋) ===
+'''
+# === END: ops_app.py (第 5 段 - 前端 JS 核心狀態、PIN 驗證、Tag 快捷與儀表板載入) ===
 
 
-# === START: ops_app.py (第 8 段 - 前端 JS 行政待辦 To-Do 與 AI 智慧行政紀錄寫入及渲染) ===
-OPS_JS_FEATURES = r"""
-async function addTodo() {
-  const text = document.getElementById("todoText").value.trim();
-  if (!text) return alert("請輸入行政待辦內容");
-  setSync("新增中...");
-  await fetch(BASE_PATH + "/api/todo", {
-    method: "POST",
-    headers: apiHeaders(),
-    body: JSON.stringify({
-      sub_action: "add",
-      text,
-      due: document.getElementById("todoDue").value,
-      dept: document.getElementById("todoDept").value.trim(),
-      priority: document.getElementById("todoPriority").value
-    })
-  });
-  document.getElementById("todoText").value = "";
-  document.getElementById("todoDept").value = "";
-  await loadDash(true);
-}
+# === START: ops_app.py (第 6 段 - 前端 JS 維修採購庫存預覽、小標題編輯與 /app 路由組裝) ===
+OPS_JS_RECORD = r'''
+const OPS_EDIT_SCHEMAS = {
+  maintenance: [
+    [["date", "日期", "date"], ["dept", "維修部門", "text"]],
+    [["item", "維修項目", "text"]],
+    [["location", "位置", "text"], ["person", "維修人", "text"]],
+    [["amount", "費用", "number"]]
+  ],
+  purchasing: [
+    [["date", "日期", "date"], ["dept", "部門", "text"]],
+    [["item", "採購項目", "text"]],
+    [["qty", "數量", "number"], ["unit_price", "單價", "number"], ["amount", "總金額", "number"]]
+  ],
+  inventory: [
+    [["date", "日期", "date"], ["location", "位置(選填)", "text"]],
+    [["item", "物品名稱", "text"]],
+    [["qty", "數量", "number"], ["unit", "單位", "text"], ["total", "總數", "number"]]
+  ]
+};
 
-async function toggleTodo(rowId, done) {
-  setSync("更新中...");
-  await fetch(BASE_PATH + "/api/todo", {
-    method: "POST",
-    headers: apiHeaders(),
-    body: JSON.stringify({ sub_action: "toggle", row_id: rowId, done: !done })
-  });
-  await loadDash(true);
-}
-
-function renderTodos() {
-  const listEl = document.getElementById("todoList");
-  const todos = DASH_DATA.todos || [];
-  document.getElementById("todoCount").textContent = todos.length + " 項";
-  if (!todos.length) {
-    listEl.innerHTML = '<div class="muted">暫無行政待辦事項</div>';
-    return;
-  }
-  listEl.innerHTML = todos.map(t => {
-    const isDone = Boolean(t.done);
-    return `<div class="list-item">
-      <div style="flex:1;${isDone ? "text-decoration:line-through;opacity:0.55;" : ""}">
-        <div style="font-weight:600;font-size:14px;">
-          <span class="badge">${t.priority || "一般"}</span> ${t.text || ""}
-        </div>
-        <div class="muted" style="margin-top:3px;">${t.due ? "📅 " + t.due : ""} ${t.dept ? "· 👤 " + t.dept : ""}</div>
-      </div>
-      <button class="btn btn-sub btn-sm" onclick="toggleTodo('${t.row_id || ""}', ${isDone})">${isDone ? "↩️" : "✅"}</button>
-    </div>`;
-  }).join("");
-}
-
-async function aiParseInput() {
-  const text = document.getElementById("smartInput").value.trim();
-  const engine = document.getElementById("aiEngine").value;
-  if (!text) return alert("請先輸入行政紀錄內容");
-  setSync("AI 解析中...");
-  try {
-    const res = await fetch(BASE_PATH + "/api/parse", {
-      method: "POST",
-      headers: apiHeaders(),
-      body: JSON.stringify({ text, engine })
-    });
-    const out = await res.json();
-    if (!out.ok) {
-      setSync("解析失敗", false);
-      return alert(out.error || "AI 解析失敗");
+function formatItemsToLines(items) {
+  return items.map(it => {
+    const c = it.category || "maintenance";
+    const d = it.date || new Date().toISOString().slice(0, 10);
+    if (c === "purchasing") {
+      const q = Number(it.qty || 1) || 1;
+      let u = Number(it.unit_price || 0) || 0;
+      let a = Number(it.amount || 0) || 0;
+      if (u > 0 && a <= 0) a = Number((q * u).toFixed(2));
+      else if (a > 0 && u <= 0) u = Number((a / q).toFixed(2));
+      return "[purchasing] " + d + " | " + (it.item || "") + " | " + (it.dept || "公司") + " | 數量:" + q + " | 單價:" + u + " | 總金額:" + a;
     }
-    const d = out.data || {};
-    document.getElementById("recCat").value = d.category || "repair";
-    document.getElementById("recDate").value = d.date || new Date().toISOString().slice(0, 10);
-    document.getElementById("recItem").value = d.item || text;
-    document.getElementById("recQty").value = d.qty || 1;
-    document.getElementById("recAmount").value = d.amount || 0;
-    document.getElementById("recLoc").value = d.location || "";
-    document.getElementById("recStatus").value = d.status || "待處理";
-    document.getElementById("recNote").value = d.note || "";
-    document.getElementById("previewBox").classList.remove("hidden");
-    setSync("已解析 (" + (out.engine || engine) + ")");
-  } catch (e) {
-    setSync("解析錯誤", false);
-  }
+    if (c === "inventory") {
+      return "[inventory] " + d + " | " + (it.item || "") + " | " + (it.location || "") + " | " + (it.qty ?? 1) + " | " + (it.unit || "個");
+    }
+    return "[maintenance] " + d + " | " + (it.item || "") + " | " + (it.dept || "公司") + " | " + (it.location || "") + " | " + (it.amount || 0) + " | " + (it.person || "");
+  }).join("\n");
 }
 
-async function confirmSaveRecord() {
-  const payload = {
-    category: document.getElementById("recCat").value,
-    date: document.getElementById("recDate").value,
-    item: document.getElementById("recItem").value.trim(),
-    qty: Number(document.getElementById("recQty").value || 1),
-    amount: Number(document.getElementById("recAmount").value || 0),
-    location: document.getElementById("recLoc").value.trim(),
-    status: document.getElementById("recStatus").value,
-    note: document.getElementById("recNote").value.trim()
-  };
-  if (!payload.item) return alert("請填寫項目名稱");
-  setSync("寫入中...");
-  const res = await fetch(BASE_PATH + "/api/record", {
-    method: "POST",
-    headers: apiHeaders(),
-    body: JSON.stringify(payload)
+function parseLinesToItems(rawText) {
+  return rawText.split("\n").map(l => l.trim()).filter(Boolean).map(line => {
+    const m = line.match(/^\[([a-zA-Z]+)\]\s*([^|]+)\|(.*)$/);
+    if (!m) {
+      return { category: "maintenance", date: new Date().toISOString().slice(0, 10), item: line, dept: "公司", amount: 0 };
+    }
+    const cat = m[1].trim().toLowerCase();
+    const date = m[2].trim();
+    const p = m[3].split("|").map(x => x.trim());
+    if (cat === "purchasing") {
+      const q = Number((p[2] || "1").replace(/^數量:/, "")) || 1;
+      const u = Number((p[3] || "0").replace(/^單價:/, "")) || 0;
+      const a = Number((p[4] || "0").replace(/^總金額:/, "")) || 0;
+      return { category: "purchasing", date, item: p[0] || "", dept: p[1] || "公司", qty: q, unit_price: u, amount: a };
+    }
+    if (cat === "inventory") {
+      return { category: "inventory", date, item: p[0] || "", location: p[1] || "", qty: Number(p[2] ?? 1), unit: p[3] || "個" };
+    }
+    return { category: "maintenance", date, item: p[0] || "", dept: p[1] || "公司", location: p[2] || "", amount: Number(p[3] || 0), person: p[4] || "" };
   });
-  const out = await res.json();
-  if (!out.ok) {
-    setSync("寫入失敗", false);
-    return alert(out.error || "寫入失敗");
-  }
-  document.getElementById("smartInput").value = "";
-  document.getElementById("previewBox").classList.add("hidden");
-  await loadDash(true);
 }
 
 function filterRecords(type, btn) {
@@ -821,105 +804,60 @@ function filterRecords(type, btn) {
   renderRecords();
 }
 
-function renderRecords() {
-  const listEl = document.getElementById("recordList");
-  const all = DASH_DATA.records || [];
-  const filtered = all.filter(r => CURRENT_FILTER === "all" || r.category === CURRENT_FILTER);
-  document.getElementById("recCount").textContent = filtered.length + " 筆";
-  if (!filtered.length) {
-    listEl.innerHTML = '<div class="muted">暫無符合條件的行政紀錄</div>';
-    return;
-  }
-  listEl.innerHTML = filtered.slice(0, 40).map(r => {
-    const amt = Number(r.amount || 0);
-    const amtText = amt ? "$" + amt.toLocaleString() : "";
-    return `<div class="list-item">
-      <div style="flex:1;">
-        <div style="font-weight:700;font-size:14px;">
-          <span class="badge">${r.category || "admin"}</span> ${r.item || ""} <span class="muted">(${r.status || "待處理"})</span>
-        </div>
-        <div class="muted" style="margin-top:3px;">${r.date || ""} · 數量:${r.qty || 1} ${r.location ? "· 📍" + r.location : ""} ${r.note ? "· " + r.note : ""}</div>
-      </div>
-      <div style="font-weight:700;font-size:14px;">${amtText}</div>
-    </div>`;
-  }).join("");
+function openEditModal(idx) {
+  const r = (DASH_DATA.records || [])[idx];
+  if (!r) return;
+  const f = r.fields || {};
+  const cat = r.category || "maintenance";
+  document.getElementById("editRowId").value = r.row_id || "";
+  document.getElementById("editCategory").value = cat;
+  document.getElementById("editModalTitle").textContent = "✏️ 修改紀錄（" + (r.cat_label || cat) + "）";
+  const schema = OPS_EDIT_SCHEMAS[cat] || OPS_EDIT_SCHEMAS.maintenance;
+  document.getElementById("editDynamicFields").innerHTML = renderLabeledSchema(schema, f);
+  document.getElementById("editRecMask").classList.remove("hidden");
 }
-"""
-# === END: ops_app.py (第 8 段 - 前端 JS 行政待辦 To-Do 與 AI 智慧行政紀錄寫入及渲染) ===
 
+async function saveEditedRecord() {
+  const cat = document.getElementById("editCategory").value;
+  const g = id => (document.getElementById(id) ? document.getElementById(id).value.trim() : "");
+  let fields = {};
+  if (cat === "purchasing") fields = { date: g("ef_date"), dept: g("ef_dept"), item: g("ef_item"), qty: Number(g("ef_qty") || 1), unit_price: Number(g("ef_unit_price") || 0), amount: Number(g("ef_amount") || 0) };
+  else if (cat === "inventory") fields = { date: g("ef_date"), item: g("ef_item"), location: g("ef_location"), qty: Number(g("ef_qty") || 0), unit: g("ef_unit"), total: g("ef_total") };
+  else fields = { date: g("ef_date"), dept: g("ef_dept"), item: g("ef_item"), location: g("ef_location"), amount: Number(g("ef_amount") || 0), person: g("ef_person") };
 
-# === START: ops_app.py (第 9 段 - 日程 Calendar、維修採購庫存總覽、前端初始化與 /app 路由組裝) ===
-OPS_JS_INIT = r"""
-async function addCalendar() {
-  const title = document.getElementById("calTitle").value.trim();
-  if (!title) return alert("請輸入日程標題");
-  setSync("新增日程...");
-  await fetch(BASE_PATH + "/api/calendar", {
-    method: "POST",
-    headers: apiHeaders(),
-    body: JSON.stringify({
-      sub_action: "add",
-      title,
-      date: document.getElementById("calDate").value,
-      time: document.getElementById("calTime").value,
-      note: document.getElementById("calNote").value.trim()
-    })
-  });
-  document.getElementById("calTitle").value = "";
-  document.getElementById("calNote").value = "";
+  setSync("更新中...");
+  const res = await fetch(BASE_PATH + "/api/record", { method: "POST", headers: apiHeaders(), body: JSON.stringify({ sub_action: "edit_record", row_id: document.getElementById("editRowId").value, fields }) });
+  const out = await res.json();
+  if (!out.ok) return alert(out.error || "更新失敗");
+  closeEditModal();
   await loadDash(true);
 }
 
-function renderCalendar() {
-  const listEl = document.getElementById("calList");
-  const cals = DASH_DATA.calendar || [];
-  document.getElementById("calCount").textContent = cals.length + " 項";
-  if (!cals.length) {
-    listEl.innerHTML = '<div class="muted">暫無公司日程</div>';
-    return;
-  }
-  listEl.innerHTML = cals.map(c => `<div class="list-item">
-    <div style="flex:1;">
-      <div style="font-weight:700;font-size:14px;">📅 ${c.title || ""}</div>
-      <div class="muted" style="margin-top:3px;">${c.date || ""} ${c.time || ""} ${c.note ? "· " + c.note : ""}</div>
-    </div>
-  </div>`).join("");
+async function deleteCurrentRecord() {
+  if (!confirm("確定要永久刪除這筆紀錄？")) return;
+  setSync("刪除中...");
+  const res = await fetch(BASE_PATH + "/api/record", { method: "POST", headers: apiHeaders(), body: JSON.stringify({ sub_action: "delete_record", row_id: document.getElementById("editRowId").value }) });
+  const out = await res.json();
+  if (!out.ok) return alert(out.error || "刪除失敗");
+  closeEditModal();
+  await loadDash(true);
 }
 
-function renderSummary() {
-  const all = DASH_DATA.records || [];
-  const repairs = all.filter(r => r.category === "repair" && r.status !== "已完成");
-  const purchases = all.filter(r => r.category === "purchase");
-  const inventories = all.filter(r => r.category === "inventory");
-
-  const totalPurchase = purchases.reduce((sum, r) => sum + Number(r.amount || 0), 0);
-  document.getElementById("statRepair").textContent = repairs.length;
-  document.getElementById("statPurchase").textContent = "$" + totalPurchase.toLocaleString();
-  document.getElementById("statInventory").textContent = inventories.length;
-
-  const listEl = document.getElementById("summaryList");
-  const focusItems = [...repairs, ...inventories];
-  if (!focusItems.length) {
-    listEl.innerHTML = '<div class="muted">目前無待處理維修或庫存紀錄</div>';
-    return;
-  }
-  listEl.innerHTML = focusItems.slice(0, 30).map(r => `<div class="list-item">
-    <div style="flex:1;">
-      <div style="font-weight:700;font-size:14px;">
-        <span class="badge">${r.category}</span> ${r.item || ""}
-      </div>
-      <div class="muted" style="margin-top:3px;">狀態：${r.status || "待處理"} · 數量：${r.qty || 1} ${r.location ? "· 📍" + r.location : ""}</div>
-    </div>
-  </div>`).join("");
+function renderRecords() {
+  const listEl = document.getElementById("recordList");
+  const all = (DASH_DATA.records || []).map((r, i) => ({ ...r, _origIdx: i }));
+  const filtered = all.filter(r => CURRENT_FILTER === "all" || r.category === CURRENT_FILTER);
+  document.getElementById("recCount").textContent = filtered.length + " 筆";
+  if (!filtered.length) { listEl.innerHTML = '<div class="muted">暫無符合條件的紀錄</div>'; return; }
+  listEl.innerHTML = filtered.slice(0, 45).map(r => {
+    const amt = Number(r.amount || 0);
+    const amtText = amt ? "$" + amt.toLocaleString() : "";
+    return '<div class="list-item"><div style="flex:1;"><div style="font-weight:700;font-size:14px;"><span class="badge">' + (r.cat_label || r.category) + '</span> ' + (r.item || "") + '</div><div class="muted" style="margin-top:3px;">' + (r.date || "") + (r.sub_cat ? " · " + r.sub_cat : "") + (r.note ? " · " + r.note : "") + '</div></div><div style="display:flex;align-items:center;gap:6px;"><span style="font-weight:700;font-size:14px;">' + amtText + '</span><button class="icon-btn" style="padding:3px 7px;" onclick="openEditModal(' + r._origIdx + ')">編輯</button></div></div>';
+  }).join("");
 }
 
 document.addEventListener("DOMContentLoaded", () => {
   initTheme();
-  const todayStr = new Date().toISOString().slice(0, 10);
-  const recDate = document.getElementById("recDate");
-  const calDate = document.getElementById("calDate");
-  if (recDate) recDate.value = todayStr;
-  if (calDate) calDate.value = todayStr;
   if (APP_PIN) {
     document.getElementById("pinMask").classList.add("hidden");
     loadDash(false);
@@ -928,18 +866,21 @@ document.addEventListener("DOMContentLoaded", () => {
 </script>
 </body>
 </html>
-"""
+'''
 
 @ops_bp.route("/app")
 def ops_app_page():
     full_html = (
         OPS_HTML_HEAD
-        + OPS_HTML_TOP
-        + OPS_HTML_MAIN
-        + OPS_HTML_TABS
+        + OPS_HTML_BODY
         + OPS_JS_CORE
-        + OPS_JS_FEATURES
-        + OPS_JS_INIT
+        + RECORD_JS_COMMON
+        + TODO_JS_LOGIC
+        + CAL_JS_LOGIC
+        + OPS_JS_RECORD
     )
     return Response(full_html, mimetype="text/html")
-# === END: ops_app.py (第 9 段 - 日程 Calendar、維修採購庫存總覽、前端初始化與 /app 路由組裝) ===
+# === END: ops_app.py (第 6 段 - 前端 JS 維修採購庫存預覽、小標題編輯與 /app 路由組裝) ===
+
+
+
