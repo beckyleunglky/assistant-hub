@@ -90,8 +90,8 @@ def handle_cal_action(gas_client, body):
 # === END: cal_module.py (第 1 段 - 對齊 GAS get_cal / cal_add / cal_update 的日曆後端引擎) ===
 
 
-# === START: cal_module.py (第 2 段 - 月曆網格與週視圖切換前端 HTML 與 JS 模組) ===
-CAL_HTML_CARD = r'''<div class="card">
+# === START: cal_module.py (第 2 段 - 手機自適應不爆框月曆網格與週視圖模組) ===
+CAL_HTML_CARD = r'''<div class="card" style="overflow:hidden;">
   <div class="card-title">
     <div style="display:flex;align-items:center;gap:6px;">
       <button class="btn btn-sub btn-sm" style="padding:4px 8px;" onclick="shiftCal(-1)">◀</button>
@@ -103,10 +103,10 @@ CAL_HTML_CARD = r'''<div class="card">
       <button type="button" class="pill" id="calViewWeekBtn" onclick="setCalView('week')">週</button>
     </div>
   </div>
-  <div style="display:grid;grid-template-columns:repeat(7,1fr);text-align:center;font-size:11px;font-weight:700;color:var(--muted);margin-bottom:4px;">
+  <div style="display:grid;grid-template-columns:repeat(7,minmax(0,1fr));width:100%;text-align:center;font-size:11px;font-weight:700;color:var(--muted);margin-bottom:4px;">
     <div>日</div><div>一</div><div>二</div><div>三</div><div>四</div><div>五</div><div>六</div>
   </div>
-  <div id="calGrid" style="display:grid;grid-template-columns:repeat(7,1fr);gap:3px;"></div>
+  <div id="calGrid" style="display:grid;grid-template-columns:repeat(7,minmax(0,1fr));width:100%;gap:2px;"></div>
 </div>
 
 <div class="card">
@@ -239,7 +239,7 @@ function renderEvents() {
   }
 
   grid.innerHTML = cells.map(dt => {
-    if (!dt) return '<div style="min-height:46px;"></div>';
+    if (!dt) return '<div style="min-width:0;min-height:46px;"></div>';
     const dStr = _fmtYMD(dt);
     const dayEvs = evMap[dStr] || [];
     const isSel = dStr === CAL_SELECTED;
@@ -247,9 +247,9 @@ function renderEvents() {
     const bg = isSel ? "var(--primary)" : (isToday ? "var(--primary-soft)" : "var(--bg)");
     const fg = isSel ? "#fff" : "var(--text)";
     const tagHtml = dayEvs.slice(0, 2).map(x =>
-      '<div style="font-size:9px;line-height:1.15;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;background:' + (isSel ? "rgba(255,255,255,0.22)" : "var(--primary-soft)") + ';color:' + (isSel ? "#fff" : "var(--primary)") + ';border-radius:3px;padding:1px 2px;margin-top:2px;">' + x.title + '</div>'
+      '<div style="width:100%;font-size:9px;line-height:1.15;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;background:' + (isSel ? "rgba(255,255,255,0.22)" : "var(--primary-soft)") + ';color:' + (isSel ? "#fff" : "var(--primary)") + ';border-radius:3px;padding:1px 2px;margin-top:2px;">' + x.title + '</div>'
     ).join("");
-    return '<div onclick="selectCalDate(\'' + dStr + '\')" style="min-height:48px;padding:4px 3px;border-radius:8px;border:1px solid var(--border);background:' + bg + ';color:' + fg + ';cursor:pointer;text-align:center;">'
+    return '<div onclick="selectCalDate(\'' + dStr + '\')" style="min-width:0;overflow:hidden;min-height:48px;padding:4px 2px;border-radius:8px;border:1px solid var(--border);background:' + bg + ';color:' + fg + ';cursor:pointer;text-align:center;">'
       + '<div style="font-size:12px;font-weight:' + (isToday || isSel ? "800" : "500") + ';">' + dt.getDate() + '</div>'
       + tagHtml
       + '</div>';
@@ -269,4 +269,5 @@ function renderEvents() {
   }
 }
 '''
-# === END: cal_module.py (第 2 段 - 月曆網格與週視圖切換前端 HTML 與 JS 模組) ===
+# === END: cal_module.py (第 2 段 - 手機自適應不爆框月曆網格與週視圖模組) ===
+
