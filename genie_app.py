@@ -1075,6 +1075,7 @@ async function confirmSaveRecord() {
     await loadDash(true);
   } catch (e) { setSync("連線失敗", false); }
 }
+"""
 # === END: genie_app.py (第 8A 段 - 前端 JS 多筆純文字預覽與批量寫入) ===
 
 # === START: genie_app.py (第 8B 段 - 前端 JS 獨立欄位編輯、刪除與近期紀錄渲染) ===
