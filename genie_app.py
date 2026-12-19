@@ -1,4 +1,4 @@
-# === START: genie_app.py (第 1 段 - 藍圖設定、PIN 驗證與對齊 GAS_Genie 儀表板讀取) ===
+# === START: genie_app.py (第 1 段 - 藍圖設定、PIN 驗證與對齊 Genie 8 張真實分頁讀取) ===
 import os
 import json
 from flask import Blueprint, request, jsonify, redirect, Response
@@ -35,7 +35,6 @@ def _rows_to_dicts(values, sheet_name):
         for col_i, h in enumerate(headers):
             val = row[col_i] if col_i < len(row) else ""
             row_obj[h] = val
-            row_obj[h.lower()] = val
         items.append(row_obj)
     return items
 
@@ -81,80 +80,169 @@ def genie_dash():
     if not genie_gas.url:
         return jsonify({"ok": False, "error": "Missing GENIE_GAS_URL"}), 500
 
-    sheets = genie_gas.read_multi_sheets(["intake", "todo", "project", "settings"], use_cache=not force)
+    target_sheets = [
+        "accounting",
+        "intake",
+        "Inventory",
+        "medical record",
+        "skincare",
+        "to-do",
+        "chat_logs",
+        "tags"
+    ]
+    sheets = genie_gas.read_multi_sheets(target_sheets, use_cache=not force)
 
-    raw_records = _rows_to_dicts(sheets.get("intake", []), "intake")
     records = []
-    for r in reversed(raw_records):
+
+    for r in reversed(_rows_to_dicts(sheets.get("accounting", []), "accounting")):
+        if not r.get("項目") and not r.get("日期"):
+            continue
+        pay_way = r.get("付款方式") or ""
+        qty = r.get("數量") or ""
+        note_parts = [p for p in [f"x{qty}" if qty else "", pay_way] if p]
         records.append({
-            "row_id": r.get("row_id"),
-            "category": r.get("category") or r.get("type") or r.get("分類") or "memo",
-            "date": str(r.get("date") or r.get("日期") or "")[:10],
-            "item": r.get("item") or r.get("title") or r.get("內容") or r.get("項目") or "",
-            "amount": r.get("amount") or r.get("金額") or 0,
-            "sub_cat": r.get("sub_cat") or r.get("tag") or r.get("子分類") or "",
-            "note": r.get("note") or r.get("備註") or "",
-            "star": str(r.get("star") or r.get("星標") or "").lower() in ("true", "1", "yes", "⭐")
+            "row_id": r["row_id"],
+            "category": "accounting",
+            "cat_label": "💰 記帳",
+            "date": str(r.get("日期") or "")[:10],
+            "item": str(r.get("項目") or ""),
+            "amount": r.get("總金額") or r.get("單價") or 0,
+            "sub_cat": str(r.get("消費類別") or ""),
+            "note": " · ".join(note_parts),
+            "star": False
         })
 
-    raw_todos = _rows_to_dicts(sheets.get("todo", []), "todo")
+    for r in reversed(_rows_to_dicts(sheets.get("intake", []), "intake")):
+        if not r.get("進食物"):
+            continue
+        nutri = []
+        if r.get("份量"):
+            nutri.append(str(r["份量"]))
+        if r.get("蛋白質"):
+            nutri.append(f"蛋:{r['蛋白質']}")
+        if r.get("熱量"):
+            nutri.append(str(r["熱量"]))
+        records.append({
+            "row_id": r["row_id"],
+            "category": "intake",
+            "cat_label": "🍽️ 飲食",
+            "date": str(r.get("日期") or "")[:10],
+            "item": str(r.get("進食物") or ""),
+            "amount": 0,
+            "sub_cat": str(r.get("時間") or "")[:5],
+            "note": " · ".join(nutri),
+            "star": False
+        })
+
+    for r in reversed(_rows_to_dicts(sheets.get("Inventory", []), "Inventory")):
+        if not r.get("項目"):
+            continue
+        brand = str(r.get("牌子") or "")
+        delta = str(r.get("出入庫數量") or "")
+        unit = str(r.get("單位") or "")
+        rem = str(r.get("剩餘") or "")
+        note_txt = f"{brand} ({delta}{unit}, 剩:{rem}{unit})".strip()
+        records.append({
+            "row_id": r["row_id"],
+            "category": "inventory",
+            "cat_label": "📦 庫存",
+            "date": str(r.get("日期") or "")[:10],
+            "item": str(r.get("項目") or ""),
+            "amount": 0,
+            "sub_cat": brand or "庫存",
+            "note": note_txt,
+            "star": False
+        })
+
+    for r in reversed(_rows_to_dicts(sheets.get("medical record", []), "medical record")):
+        if not r.get("項目"):
+            continue
+        records.append({
+            "row_id": r["row_id"],
+            "category": "health",
+            "cat_label": "❤️ 健康",
+            "date": str(r.get("日期") or "")[:10],
+            "item": f"{r.get('項目')}: {r.get('數值') or ''}",
+            "amount": 0,
+            "sub_cat": str(r.get("類別") or ""),
+            "note": "",
+            "star": False
+        })
+
+    for r in reversed(_rows_to_dicts(sheets.get("skincare", []), "skincare")):
+        if not r.get("使用產品") and not r.get("使用儀器mode"):
+            continue
+        prod = str(r.get("使用產品") or r.get("使用儀器mode") or "")
+        records.append({
+            "row_id": r["row_id"],
+            "category": "skincare",
+            "cat_label": "✨ 護膚",
+            "date": str(r.get("日期") or "")[:10],
+            "item": prod,
+            "amount": 0,
+            "sub_cat": str(r.get("早/晚") or ""),
+            "note": str(r.get("皮膚狀況") or ""),
+            "star": False
+        })
+
+    records.sort(key=lambda x: x.get("date") or "", reverse=True)
+
     todos = []
-    for t in reversed(raw_todos):
+    for t in reversed(_rows_to_dicts(sheets.get("to-do", []), "to-do")):
+        status_raw = str(t.get("狀態(todo/done)") or "").strip().lower()
+        if status_raw == "deleted":
+            continue
+        text_val = str(t.get("事項內容") or "").strip()
+        if not text_val:
+            continue
         todos.append({
-            "row_id": t.get("row_id"),
-            "text": t.get("text") or t.get("task") or t.get("item") or t.get("事項") or "",
-            "due": str(t.get("due") or t.get("date") or t.get("到期日") or "")[:10],
-            "tag": t.get("tag") or t.get("project") or t.get("標籤") or "",
-            "done": str(t.get("done") or t.get("status") or t.get("完成") or "").lower() in ("true", "1", "done", "已完成")
+            "row_id": t["row_id"],
+            "text": text_val,
+            "due": str(t.get("執行時間(YYYY-MM-DD HH:mm)") or "")[:16],
+            "tag": str(t.get("List") or ""),
+            "done": status_raw == "done"
         })
 
-    raw_projs = _rows_to_dicts(sheets.get("project", []), "project")
-    projects = []
-    for p in reversed(raw_projs):
-        projects.append({
-            "row_id": p.get("row_id"),
-            "name": p.get("name") or p.get("project") or p.get("title") or p.get("專案") or "",
-            "status": p.get("status") or p.get("狀態") or "進行中",
-            "note": p.get("note") or p.get("goal") or p.get("備註") or ""
-        })
+    proj_map = {}
+    for c in _rows_to_dicts(sheets.get("chat_logs", []), "chat_logs"):
+        pid = str(c.get("ProjectID") or "").strip()
+        pname = str(c.get("Project名") or pid).strip()
+        if pid and pid not in proj_map:
+            proj_map[pid] = {
+                "row_id": c["row_id"],
+                "project_id": pid,
+                "name": pname,
+                "status": "進行中",
+                "note": str(c.get("人設指令") or "")[:80]
+            }
 
-    settings = {}
-    for s in _rows_to_dicts(sheets.get("settings", []), "settings"):
-        k = str(s.get("key") or s.get("name") or "").strip()
-        if k:
-            settings[k] = s.get("value") or s.get("val") or ""
+    tags = []
+    for tg in _rows_to_dicts(sheets.get("tags", []), "tags"):
+        if tg.get("Tag名稱"):
+            tags.append({
+                "id": tg.get("TagID") or "",
+                "name": tg.get("Tag名稱") or "",
+                "template": tg.get("預設欄位模板") or "",
+                "category": tg.get("分類") or ""
+            })
 
     return jsonify({
         "ok": True,
         "records": records,
         "todos": todos,
-        "projects": projects,
-        "settings": settings
+        "projects": list(proj_map.values()),
+        "tags": tags,
+        "settings": {}
     })
-# === END: genie_app.py (第 1 段 - 藍圖設定、PIN 驗證與對齊 GAS_Genie 儀表板讀取) ===
+# === END: genie_app.py (第 1 段 - 藍圖設定、PIN 驗證與對齊 Genie 8 張真實分頁讀取) ===
 
 
-# === START: genie_app.py (第 2 段 - 對齊 GAS_Genie 寫入與更新 API) ===
-def _build_sheet_row(sheet_name, field_map):
-    values = genie_gas.read_sheet(sheet_name, use_cache=True)
-    if not values or not values[0]:
-        return list(field_map.values())
-    headers = [str(h).strip() for h in values[0]]
-    row = []
-    for h in headers:
-        hl = h.lower()
-        val = ""
-        for k, v in field_map.items():
-            if hl == k.lower() or h == k:
-                val = v
-                break
-        row.append(val)
-    return row
 
-def _update_sheet_cell_by_row_id(row_id, updates_map):
+# === START: genie_app.py (第 2 段 - 對齊 Genie 8 張真實分頁 AI 解析與寫入) ===
+def _update_row_cols(sheet_name, row_id, col_updates):
     if not row_id or ":" not in str(row_id):
         return {"ok": False, "error": "Invalid row_id"}
-    sheet_name, idx_str = str(row_id).split(":", 1)
+    _, idx_str = str(row_id).split(":", 1)
     row_index = int(idx_str)
     values = genie_gas.read_sheet(sheet_name, use_cache=False)
     if not values or len(values) < row_index:
@@ -164,11 +252,8 @@ def _update_sheet_cell_by_row_id(row_id, updates_map):
     while len(current_row) < len(headers):
         current_row.append("")
     for col_i, h in enumerate(headers):
-        hl = h.lower()
-        for k, v in updates_map.items():
-            if hl == k.lower() or h == k:
-                current_row[col_i] = v
-                break
+        if h in col_updates:
+            current_row[col_i] = col_updates[h]
     return genie_gas.post_json({
         "sheet": sheet_name,
         "action": "update",
@@ -190,12 +275,15 @@ def genie_parse():
     today = get_hk_date_str()
     now_time = get_hk_time_str()
     sys_prompt = (
-        f"你是 Genie 個人生活與財務解析助手。今天香港日期是 {today}，時間 {now_time}。"
-        "請分析使用者輸入的句子，判斷屬於哪一類並回傳嚴格 JSON 格式："
-        '{"category":"expense|income|memo|health|todo",'
-        '"date":"YYYY-MM-DD","item":"項目名稱","amount":0,'
-        '"sub_cat":"子分類","note":"備註","reply":"簡短確認回覆"}'
-        "若無法判斷金額則 amount 為 0，只輸出 JSON，不要加任何 Markdown 標記。"
+        f"你是 Genie 生活資料庫解析助手。今天香港日期是 {today}，時間 {now_time}。"
+        "請分析使用者輸入的句子，判斷屬於以下 5 個分頁的哪一類，並回傳嚴格 JSON："
+        "1) accounting（消費記帳）：category='accounting', sub_cat='食|行|住|Kids|通訊|醫療|購物', item='項目', amount=總金額數字, note='付款方式（如Red/八達通/現金/Earn more）'"
+        "2) intake（飲食營養）：category='intake', sub_cat='份量（如1碗/100g）', item='食物名稱', amount=熱量數字, note='蛋白質Xg / 鐵質Xmg（請估算合理營養值）'"
+        "3) inventory（居家庫存）：category='inventory', sub_cat='牌子', item='物品名稱', amount=出入庫數量(入庫正數/消耗負數), note='單位（如支/塊/片/盒）'"
+        "4) health（健康測量）：category='health', sub_cat='Body Measurement', item='指標名稱（如體重/體脂率/心率）', amount=0, note='數值連單位（如56.5kg）'"
+        "5) skincare（護膚紀錄）：category='skincare', sub_cat='早|晚', item='使用產品或儀器', amount=0, note='皮膚狀況'"
+        '回傳 JSON 格式：{"category":"accounting|intake|inventory|health|skincare","date":"YYYY-MM-DD","item":"","amount":0,"sub_cat":"","note":""}'
+        "只輸出純 JSON，不要加任何 Markdown 標記。"
     )
 
     ai_res = ask_ai(text, system_prompt=sys_prompt, json_mode=True, prefer=prefer)
@@ -215,35 +303,35 @@ def genie_record():
 
     body = request.get_json(silent=True) or {}
     if body.get("sub_action") == "toggle_star":
-        star_val = "TRUE" if body.get("star") else ""
-        res = _update_sheet_cell_by_row_id(
-            body.get("row_id"),
-            {"star": star_val, "星標": star_val}
-        )
-        return jsonify({"ok": True, "res": res})
+        return jsonify({"ok": True})
 
-    fmap = {
-        "date": body.get("date") or get_hk_date_str(),
-        "日期": body.get("date") or get_hk_date_str(),
-        "category": body.get("category") or "memo",
-        "type": body.get("category") or "memo",
-        "分類": body.get("category") or "memo",
-        "item": body.get("item") or "",
-        "title": body.get("item") or "",
-        "項目": body.get("item") or "",
-        "內容": body.get("item") or "",
-        "amount": body.get("amount") or 0,
-        "金額": body.get("amount") or 0,
-        "sub_cat": body.get("sub_cat") or "",
-        "tag": body.get("sub_cat") or "",
-        "子分類": body.get("sub_cat") or "",
-        "note": body.get("note") or "",
-        "備註": body.get("note") or "",
-        "star": "",
-        "星標": ""
-    }
-    row = _build_sheet_row("intake", fmap)
-    res = genie_gas.post_json({"sheet": "intake", "action": "append", "rows": [row]})
+    cat = str(body.get("category") or "accounting").strip().lower()
+    date_str = str(body.get("date") or get_hk_date_str()).strip()
+    now_time = get_hk_time_str()
+    item = str(body.get("item") or "").strip()
+    amount = body.get("amount") or 0
+    sub_cat = str(body.get("sub_cat") or "").strip()
+    note = str(body.get("note") or "").strip()
+
+    if cat in ("intake", "diet"):
+        row = [date_str, now_time, item, sub_cat or "1份", note, "", f"{amount}kcal" if amount else ""]
+        res = genie_gas.post_json({"sheet": "intake", "action": "append", "rows": [row]})
+    elif cat == "inventory":
+        qty = amount if amount else 1
+        row = [date_str, item, sub_cat, qty, note or "件", qty]
+        res = genie_gas.post_json({"sheet": "Inventory", "action": "append", "rows": [row]})
+    elif cat in ("health", "medical"):
+        val_str = note if note else (str(amount) if amount else "")
+        row = [date_str, sub_cat or "Body Measurement", item, val_str]
+        res = genie_gas.post_json({"sheet": "medical record", "action": "append", "rows": [row]})
+    elif cat == "skincare":
+        row = [date_str, sub_cat or "晚", item, "", note]
+        res = genie_gas.post_json({"sheet": "skincare", "action": "append", "rows": [row]})
+    else:
+        pay_way = note if note else "八達通"
+        row = [date_str, sub_cat or "食", item, 1, amount, amount, pay_way, 0]
+        res = genie_gas.post_json({"sheet": "accounting", "action": "append", "rows": [row]})
+
     return jsonify({"ok": True, "res": res})
 
 @genie_bp.route("/api/todo", methods=["POST"])
@@ -253,30 +341,19 @@ def genie_todo():
 
     body = request.get_json(silent=True) or {}
     if body.get("sub_action") == "toggle":
-        done_val = "TRUE" if body.get("done") else ""
-        res = _update_sheet_cell_by_row_id(
-            body.get("row_id"),
-            {"done": done_val, "status": "已完成" if body.get("done") else "待辦", "完成": done_val}
-        )
+        new_status = "done" if body.get("done") else "todo"
+        res = _update_row_cols("to-do", body.get("row_id"), {"狀態(todo/done)": new_status})
         return jsonify({"ok": True, "res": res})
 
-    fmap = {
-        "text": body.get("text") or "",
-        "task": body.get("text") or "",
-        "item": body.get("text") or "",
-        "事項": body.get("text") or "",
-        "due": body.get("due") or "",
-        "date": body.get("due") or "",
-        "到期日": body.get("due") or "",
-        "tag": body.get("tag") or "",
-        "project": body.get("tag") or "",
-        "標籤": body.get("tag") or "",
-        "done": "",
-        "status": "待辦",
-        "完成": ""
-    }
-    row = _build_sheet_row("todo", fmap)
-    res = genie_gas.post_json({"sheet": "todo", "action": "append", "rows": [row]})
+    due_val = str(body.get("due") or get_hk_date_str()).strip()
+    if len(due_val) == 10:
+        due_val = f"{due_val} 09:00"
+    text_val = str(body.get("text") or "").strip()
+    tag_val = str(body.get("tag") or "").strip()
+    created_at = get_hk_iso_str()[:16]
+
+    row = [due_val, text_val, "todo", created_at, tag_val]
+    res = genie_gas.post_json({"sheet": "to-do", "action": "append", "rows": [row]})
     return jsonify({"ok": True, "res": res})
 
 @genie_bp.route("/api/project", methods=["POST"])
@@ -285,44 +362,18 @@ def genie_project():
         return jsonify({"ok": False, "error": "Unauthorized"}), 401
 
     body = request.get_json(silent=True) or {}
-    fmap = {
-        "name": body.get("name") or "",
-        "project": body.get("name") or "",
-        "title": body.get("name") or "",
-        "專案": body.get("name") or "",
-        "status": body.get("status") or "進行中",
-        "狀態": body.get("status") or "進行中",
-        "note": body.get("note") or "",
-        "goal": body.get("note") or "",
-        "備註": body.get("note") or ""
-    }
-    row = _build_sheet_row("project", fmap)
-    res = genie_gas.post_json({"sheet": "project", "action": "append", "rows": [row]})
+    name = str(body.get("name") or "").strip()
+    note = str(body.get("note") or "").strip()
+    pid = name.lower().replace(" ", "_")[:20] or "proj"
+    row = [pid, name, note, "u", f"建立新專案：{name}", get_hk_iso_str()[:16]]
+    res = genie_gas.post_json({"sheet": "chat_logs", "action": "append", "rows": [row]})
     return jsonify({"ok": True, "res": res})
 
 @genie_bp.route("/api/settings", methods=["POST"])
 def genie_settings():
     if not _check_genie_pin(request):
         return jsonify({"ok": False, "error": "Unauthorized"}), 401
-
-    body = request.get_json(silent=True) or {}
-    core_prompt = str(body.get("core_prompt", "")).strip()
-    values = genie_gas.read_sheet("settings", use_cache=False)
-    for idx, row in enumerate(values[1:], start=2):
-        if row and str(row[0]).strip() == "core_prompt":
-            res = genie_gas.post_json({
-                "sheet": "settings",
-                "action": "update",
-                "row_index": idx,
-                "row": ["core_prompt", core_prompt]
-            })
-            return jsonify({"ok": True, "res": res})
-    res = genie_gas.post_json({
-        "sheet": "settings",
-        "action": "append",
-        "rows": [["core_prompt", core_prompt]]
-    })
-    return jsonify({"ok": True, "res": res})
+    return jsonify({"ok": True})
 
 @genie_bp.route("/api/chat", methods=["POST"])
 def genie_chat():
@@ -341,7 +392,7 @@ def genie_chat():
     sys_prompt = (
         f"你是 Genie 個人生活與財務智能總管，目前香港時間：{get_hk_iso_str()}。"
         f"{core_prompt}\n"
-        f"以下是使用者近期的資料摘要供參考：\n{context_summary}\n"
+        f"以下是使用者近期的生活資料摘要供參考：\n{context_summary}\n"
         "請用自然、精簡且貼心的繁體中文回答。"
     )
 
@@ -350,7 +401,8 @@ def genie_chat():
         return jsonify({"ok": False, "error": ai_res.get("error", "對話失敗")}), 500
 
     return jsonify({"ok": True, "engine": ai_res.get("engine"), "reply": ai_res.get("text")})
-# === END: genie_app.py (第 2 段 - 對齊 GAS_Genie 寫入與更新 API) ===
+# === END: genie_app.py (第 2 段 - 對齊 Genie 8 張真實分頁 AI 解析與寫入) ===
+
 
 
 
@@ -451,19 +503,19 @@ GENIE_HTML_TOP = r"""<body>
 # === END: genie_app.py (第 4 段 - PIN 驗證彈窗、Core 設定彈窗與頂部導航列) ===
 
 
-# === START: genie_app.py (第 5 段 - Record 記帳與近期紀錄分頁 HTML) ===
+# === START: genie_app.py (第 5 段 - Record 記帳與五大生活分頁篩選 HTML) ===
 GENIE_HTML_RECORD = r"""<div class="container">
   <div id="page-record" class="page active">
     <div class="card">
       <div class="card-title">
-        <span>✨ AI 智慧一句記帳 / 備忘</span>
+        <span>✨ AI 智慧一句紀錄</span>
         <select id="aiEngine" style="width:auto;padding:4px 8px;font-size:12px;">
           <option value="gemini">Gemini</option>
           <option value="groq">Groq</option>
           <option value="openrouter">OpenRouter</option>
         </select>
       </div>
-      <textarea id="smartInput" placeholder="例如：今日午餐食拉麵 $98、聽日記得交電費、體重 65.2kg..."></textarea>
+      <textarea id="smartInput" placeholder="例如：午餐楊州炒飯 650kcal、地鐵葵興到黃大仙 $11 八達通、體重 56.3kg、晚間敷肌研面膜..."></textarea>
       <div class="row" style="margin-top:8px;">
         <button class="btn" style="flex:1;" onclick="aiParseInput()">AI 解析預覽</button>
         <button class="btn btn-sub" onclick="document.getElementById('smartInput').value=''">清除</button>
@@ -471,21 +523,21 @@ GENIE_HTML_RECORD = r"""<div class="container">
       <div id="previewBox" class="hidden" style="margin-top:12px;padding-top:12px;border-top:1px dashed var(--border);">
         <div class="row">
           <select id="recCat">
-            <option value="expense">💸 支出</option>
-            <option value="income">💰 收入</option>
-            <option value="memo">🗒️ 記事</option>
-            <option value="health">❤️ 健康</option>
-            <option value="todo">📌 待辦</option>
+            <option value="accounting">💰 記帳 (accounting)</option>
+            <option value="intake">🍽️ 飲食 (intake)</option>
+            <option value="inventory">📦 庫存 (Inventory)</option>
+            <option value="health">❤️ 健康 (medical)</option>
+            <option value="skincare">✨ 護膚 (skincare)</option>
           </select>
           <input type="date" id="recDate">
         </div>
         <div class="row">
-          <input type="text" id="recItem" placeholder="項目名稱">
-          <input type="number" id="recAmount" placeholder="金額" style="max-width:120px;">
+          <input type="text" id="recItem" placeholder="項目 / 食物 / 指標名稱">
+          <input type="number" id="recAmount" placeholder="金額 / 熱量 / 數量" style="max-width:140px;">
         </div>
         <div class="row">
-          <input type="text" id="recSub" placeholder="子分類（如：餐飲、交通）">
-          <input type="text" id="recNote" placeholder="備註">
+          <input type="text" id="recSub" placeholder="類別 / 份量 / 牌子 / 早晚">
+          <input type="text" id="recNote" placeholder="付款方式 / 營養 / 單位 / 數值">
         </div>
         <button class="btn" style="width:100%;background:var(--success);" onclick="confirmSaveRecord()">確認寫入 Google Sheet</button>
       </div>
@@ -495,17 +547,18 @@ GENIE_HTML_RECORD = r"""<div class="container">
       <div class="card-title"><span>📋 近期紀錄</span><span class="muted" id="recCount">0 筆</span></div>
       <div class="pill-group" id="recFilterGroup">
         <button class="pill active" onclick="filterRecords('all', this)">全部</button>
-        <button class="pill" onclick="filterRecords('expense', this)">支出</button>
-        <button class="pill" onclick="filterRecords('income', this)">收入</button>
-        <button class="pill" onclick="filterRecords('memo', this)">記事</button>
-        <button class="pill" onclick="filterRecords('health', this)">健康</button>
-        <button class="pill" onclick="filterRecords('star', this)">⭐ 星標</button>
+        <button class="pill" onclick="filterRecords('accounting', this)">💰 記帳</button>
+        <button class="pill" onclick="filterRecords('intake', this)">🍽️ 飲食</button>
+        <button class="pill" onclick="filterRecords('inventory', this)">📦 庫存</button>
+        <button class="pill" onclick="filterRecords('health', this)">❤️ 健康</button>
+        <button class="pill" onclick="filterRecords('skincare', this)">✨ 護膚</button>
       </div>
       <div id="recordList"><div class="muted">載入中...</div></div>
     </div>
   </div>
 """
-# === END: genie_app.py (第 5 段 - Record 記帳與近期紀錄分頁 HTML) ===
+# === END: genie_app.py (第 5 段 - Record 記帳與五大生活分頁篩選 HTML) ===
+
 
 
 # === START: genie_app.py (第 6 段 - Chat 對話、To-Do 待辦、Proj 專案分頁與底部導航列 HTML) ===
