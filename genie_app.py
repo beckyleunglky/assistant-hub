@@ -1094,19 +1094,19 @@ function openEditModal(idx) {
   const cat = r.category || "accounting";
   document.getElementById("editRowId").value = r.row_id || "";
   document.getElementById("editCategory").value = cat;
-  document.getElementById("editModalTitle").textContent = "✏️ 修改紀錄（" + (r.cat_label || cat) + "）";
+  document.getElementById("editModalTitle").textContent = "修改紀錄（" + (r.cat_label || cat) + "）";
   const box = document.getElementById("editDynamicFields");
 
   if (cat === "accounting") {
-    box.innerHTML = `<div class="row"><input type="date" id="ef_date" value="${f.date || ""}"><input type="text" id="ef_sub_cat" placeholder="消費類別" value="${f.sub_cat || ""}"></div><div class="row"><input type="text" id="ef_item" placeholder="項目名稱" value="${f.item || ""}"></div><div class="row"><input type="number" id="ef_qty" placeholder="數量" value="${f.qty ?? 1}"><input type="number" id="ef_unit_price" placeholder="單價" value="${f.unit_price ?? 0}"><input type="number" id="ef_amount" placeholder="總金額" value="${f.amount ?? 0}"></div><div class="row"><input type="text" id="ef_payment" placeholder="付款方式" value="${f.payment || ""}"></div>`;
+    box.innerHTML = '<div class="row"><input type="date" id="ef_date" value="' + (f.date || "") + '"><input type="text" id="ef_sub_cat" placeholder="消費類別" value="' + (f.sub_cat || "") + '"></div><div class="row"><input type="text" id="ef_item" placeholder="項目名稱" value="' + (f.item || "") + '"></div><div class="row"><input type="number" id="ef_qty" placeholder="數量" value="' + (f.qty ?? 1) + '"><input type="number" id="ef_unit_price" placeholder="單價" value="' + (f.unit_price ?? 0) + '"><input type="number" id="ef_amount" placeholder="總金額" value="' + (f.amount ?? 0) + '"></div><div class="row"><input type="text" id="ef_payment" placeholder="付款方式" value="' + (f.payment || "") + '"></div>';
   } else if (cat === "intake") {
-    box.innerHTML = `<div class="row"><input type="date" id="ef_date" value="${f.date || ""}"><input type="text" id="ef_time" placeholder="時間 HH:MM" value="${f.time || ""}"></div><div class="row"><input type="text" id="ef_item" placeholder="進食物" value="${f.item || ""}"><input type="text" id="ef_portion" placeholder="份量" value="${f.portion || ""}" style="max-width:120px;"></div><div class="row"><input type="text" id="ef_protein" placeholder="蛋白質" value="${f.protein || ""}"><input type="text" id="ef_iron" placeholder="鐵質" value="${f.iron || ""}"><input type="text" id="ef_kcal" placeholder="熱量" value="${f.kcal || ""}"></div>`;
+    box.innerHTML = '<div class="row"><input type="date" id="ef_date" value="' + (f.date || "") + '"><input type="text" id="ef_time" placeholder="時間 HH:MM" value="' + (f.time || "") + '"></div><div class="row"><input type="text" id="ef_item" placeholder="進食物" value="' + (f.item || "") + '"><input type="text" id="ef_portion" placeholder="份量" value="' + (f.portion || "") + '" style="max-width:120px;"></div><div class="row"><input type="text" id="ef_protein" placeholder="蛋白質" value="' + (f.protein || "") + '"><input type="text" id="ef_iron" placeholder="鐵質" value="' + (f.iron || "") + '"><input type="text" id="ef_kcal" placeholder="熱量" value="' + (f.kcal || "") + '"></div>';
   } else if (cat === "inventory") {
-    box.innerHTML = `<div class="row"><input type="date" id="ef_date" value="${f.date || ""}"><input type="text" id="ef_brand" placeholder="牌子" value="${f.brand || ""}"></div><div class="row"><input type="text" id="ef_item" placeholder="項目" value="${f.item || ""}"></div><div class="row"><input type="number" id="ef_qty" placeholder="出入庫數量" value="${f.qty ?? 0}"><input type="text" id="ef_unit" placeholder="單位" value="${f.unit || ""}"><input type="number" id="ef_remain" placeholder="剩餘" value="${f.remain ?? ""}"></div>`;
+    box.innerHTML = '<div class="row"><input type="date" id="ef_date" value="' + (f.date || "") + '"><input type="text" id="ef_brand" placeholder="牌子" value="' + (f.brand || "") + '"></div><div class="row"><input type="text" id="ef_item" placeholder="項目" value="' + (f.item || "") + '"></div><div class="row"><input type="number" id="ef_qty" placeholder="出入庫數量" value="' + (f.qty ?? 0) + '"><input type="text" id="ef_unit" placeholder="單位" value="' + (f.unit || "") + '"><input type="number" id="ef_remain" placeholder="剩餘" value="' + (f.remain ?? "") + '"></div>';
   } else if (cat === "health") {
-    box.innerHTML = `<div class="row"><input type="date" id="ef_date" value="${f.date || ""}"><input type="text" id="ef_sub_cat" placeholder="類別" value="${f.sub_cat || ""}"></div><div class="row"><input type="text" id="ef_item" placeholder="項目" value="${f.item || ""}"><input type="text" id="ef_value" placeholder="數值" value="${f.value || ""}"></div>`;
+    box.innerHTML = '<div class="row"><input type="date" id="ef_date" value="' + (f.date || "") + '"><input type="text" id="ef_sub_cat" placeholder="類別" value="' + (f.sub_cat || "") + '"></div><div class="row"><input type="text" id="ef_item" placeholder="項目" value="' + (f.item || "") + '"><input type="text" id="ef_value" placeholder="數值" value="' + (f.value || "") + '"></div>';
   } else {
-    box.innerHTML = `<div class="row"><input type="date" id="ef_date" value="${f.date || ""}"><input type="text" id="ef_ampm" placeholder="早/晚" value="${f.ampm || ""}"></div><div class="row"><input type="text" id="ef_product" placeholder="使用產品" value="${f.product || ""}"><input type="text" id="ef_mode" placeholder="儀器mode" value="${f.mode || ""}"></div><div class="row"><input type="text" id="ef_condition" placeholder="皮膚狀況" value="${f.condition || ""}"></div>`;
+    box.innerHTML = '<div class="row"><input type="date" id="ef_date" value="' + (f.date || "") + '"><input type="text" id="ef_ampm" placeholder="早/晚" value="' + (f.ampm || "") + '"></div><div class="row"><input type="text" id="ef_product" placeholder="使用產品" value="' + (f.product || "") + '"><input type="text" id="ef_mode" placeholder="儀器mode" value="' + (f.mode || "") + '"></div><div class="row"><input type="text" id="ef_condition" placeholder="皮膚狀況" value="' + (f.condition || "") + '"></div>';
   }
   document.getElementById("editRecMask").classList.remove("hidden");
 }
@@ -1150,12 +1150,11 @@ function renderRecords() {
   listEl.innerHTML = filtered.slice(0, 45).map(r => {
     const amt = Number(r.amount || 0);
     const amtText = amt ? "$" + amt.toLocaleString() : "";
-    return `<div class="list-item"><div style="flex:1;"><div style="font-weight:700;font-size:14px;"><span class="badge">${r.cat_label || r.category}</span> ${r.item || ""}</div><div class="muted" style="margin-top:3px;">${r.date || ""} ${r.sub_cat ? "· " + r.sub_cat : ""} ${r.note ? "· " + r.note : ""}</div></div><div style="display:flex;align-items:center;gap:6px;"><span style="font-weight:700;font-size:14px;">${amtText}</span><button class="icon-btn" style="padding:3px 7px;" onclick="openEditModal(${r._origIdx})">✏️</button></div></div>`;
+    return '<div class="list-item"><div style="flex:1;"><div style="font-weight:700;font-size:14px;"><span class="badge">' + (r.cat_label || r.category) + '</span> ' + (r.item || "") + '</div><div class="muted" style="margin-top:3px;">' + (r.date || "") + (r.sub_cat ? " · " + r.sub_cat : "") + (r.note ? " · " + r.note : "") + '</div></div><div style="display:flex;align-items:center;gap:6px;"><span style="font-weight:700;font-size:14px;">' + amtText + '</span><button class="icon-btn" style="padding:3px 7px;" onclick="openEditModal(' + r._origIdx + ')">編輯</button></div></div>';
   }).join("");
 }
 """
 # === END: genie_app.py (第 8B 段 - 前端 JS 獨立欄位編輯、刪除與近期紀錄渲染) ===
-
 
 
 # === START: genie_app.py (第 9 段 - 前端 JS 對話、To-Do、Project 與 Core 設定儲存) ===
@@ -1170,11 +1169,11 @@ async function sendChat() {
   if (!msg) return;
   input.value = "";
   const box = document.getElementById("chatBox");
-  box.innerHTML += `<div class="msg user">${msg}</div>`;
+  box.innerHTML += '<div class="msg user">' + msg + '</div>';
   box.scrollTop = box.scrollHeight;
 
   const summary = (DASH_DATA.records || []).slice(0, 15)
-    .map(r => `${r.date} [${r.category}] ${r.item} $${r.amount || 0}`).join("\n");
+    .map(r => r.date + ' [' + r.category + '] ' + r.item + ' $' + (r.amount || 0)).join("\n");
 
   try {
     const res = await fetch(BASE_PATH + "/api/chat", {
@@ -1182,14 +1181,13 @@ async function sendChat() {
       headers: apiHeaders(),
       body: JSON.stringify({
         message: msg,
-        engine: document.getElementById("aiEngine").value,
         core_prompt: (DASH_DATA.settings && DASH_DATA.settings.core_prompt) || "",
         context: summary
       })
     });
     const out = await res.json();
     const reply = out.ok ? out.reply : ("錯誤：" + (out.error || "無法回覆"));
-    box.innerHTML += `<div class="msg bot">${reply}</div>`;
+    box.innerHTML += '<div class="msg bot">' + reply + '</div>';
     box.scrollTop = box.scrollHeight;
   } catch (e) {
     box.innerHTML += '<div class="msg bot">連線失敗，請稍後再試。</div>';
@@ -1235,13 +1233,7 @@ function renderTodos() {
   }
   listEl.innerHTML = todos.map(t => {
     const isDone = Boolean(t.done);
-    return `<div class="list-item">
-      <div style="flex:1;${isDone ? "text-decoration:line-through;opacity:0.55;" : ""}">
-        <div style="font-weight:600;font-size:14px;">${t.text || ""}</div>
-        <div class="muted">${t.due ? "📅 " + t.due : ""} ${t.tag ? "#" + t.tag : ""}</div>
-      </div>
-      <button class="btn btn-sub btn-sm" onclick="toggleTodo('${t.row_id || ""}', ${isDone})">${isDone ? "↩️" : "✅"}</button>
-    </div>`;
+    return '<div class="list-item"><div style="flex:1;' + (isDone ? "text-decoration:line-through;opacity:0.55;" : "") + '"><div style="font-weight:600;font-size:14px;">' + (t.text || "") + '</div><div class="muted">' + (t.due ? "📅 " + t.due : "") + ' ' + (t.tag ? "#" + t.tag : "") + '</div></div><button class="btn btn-sub btn-sm" onclick="toggleTodo(\'' + (t.row_id || "") + '\', ' + isDone + ')">' + (isDone ? "↩️" : "✅") + '</button></div>';
   }).join("");
 }
 
@@ -1272,12 +1264,7 @@ function renderProjects() {
     listEl.innerHTML = '<div class="muted">暫無專案</div>';
     return;
   }
-  listEl.innerHTML = projs.map(p => `<div class="list-item">
-    <div style="flex:1;">
-      <div style="font-weight:700;font-size:14px;"><span class="badge">${p.status || "進行中"}</span> ${p.name || ""}</div>
-      <div class="muted" style="margin-top:3px;">${p.note || ""}</div>
-    </div>
-  </div>`).join("");
+  listEl.innerHTML = projs.map(p => '<div class="list-item"><div style="flex:1;"><div style="font-weight:700;font-size:14px;"><span class="badge">' + (p.status || "進行中") + '</span> ' + (p.name || "") + '</div><div class="muted" style="margin-top:3px;">' + (p.note || "") + '</div></div></div>').join("");
 }
 
 async function saveCoreSettings() {
@@ -1293,6 +1280,7 @@ async function saveCoreSettings() {
 }
 """
 # === END: genie_app.py (第 9 段 - 前端 JS 對話、To-Do、Project 與 Core 設定儲存) ===
+
 
 
 # === START: genie_app.py (第 10 段 - 前端初始化與 /app 頁面組裝路由) ===
