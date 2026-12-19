@@ -1077,9 +1077,8 @@ async function confirmSaveRecord() {
 }
 # === END: genie_app.py (第 8A 段 - 前端 JS 多筆純文字預覽與批量寫入) ===
 
-
 # === START: genie_app.py (第 8B 段 - 前端 JS 獨立欄位編輯、刪除與近期紀錄渲染) ===
-GENIE_JS_RECORD_LIST = r"""
+GENIE_JS_RECORD_LIST = r'''
 function filterRecords(type, btn) {
   CURRENT_FILTER = type;
   document.querySelectorAll("#recFilterGroup .pill").forEach(p => p.classList.remove("active"));
@@ -1153,15 +1152,13 @@ function renderRecords() {
     return '<div class="list-item"><div style="flex:1;"><div style="font-weight:700;font-size:14px;"><span class="badge">' + (r.cat_label || r.category) + '</span> ' + (r.item || "") + '</div><div class="muted" style="margin-top:3px;">' + (r.date || "") + (r.sub_cat ? " · " + r.sub_cat : "") + (r.note ? " · " + r.note : "") + '</div></div><div style="display:flex;align-items:center;gap:6px;"><span style="font-weight:700;font-size:14px;">' + amtText + '</span><button class="icon-btn" style="padding:3px 7px;" onclick="openEditModal(' + r._origIdx + ')">編輯</button></div></div>';
   }).join("");
 }
-"""
+'''
 # === END: genie_app.py (第 8B 段 - 前端 JS 獨立欄位編輯、刪除與近期紀錄渲染) ===
 
 
 # === START: genie_app.py (第 9 段 - 前端 JS 對話、To-Do、Project 與 Core 設定儲存) ===
-GENIE_JS_FEATURES = r"""
-function clearChat() {
-  document.getElementById("chatBox").innerHTML = '<div class="msg bot">對話已清空，請問有咩可以幫到你？</div>';
-}
+GENIE_JS_FEATURES = r'''
+function clearChat() { document.getElementById("chatBox").innerHTML = '<div class="msg bot">對話已清空，請問有咩可以幫到你？</div>'; }
 
 async function sendChat() {
   const input = document.getElementById("chatInput");
@@ -1171,43 +1168,20 @@ async function sendChat() {
   const box = document.getElementById("chatBox");
   box.innerHTML += '<div class="msg user">' + msg + '</div>';
   box.scrollTop = box.scrollHeight;
-
-  const summary = (DASH_DATA.records || []).slice(0, 15)
-    .map(r => r.date + ' [' + r.category + '] ' + r.item + ' $' + (r.amount || 0)).join("\n");
-
+  const summary = (DASH_DATA.records || []).slice(0, 15).map(r => r.date + ' [' + r.category + '] ' + r.item + ' $' + (r.amount || 0)).join("\n");
   try {
-    const res = await fetch(BASE_PATH + "/api/chat", {
-      method: "POST",
-      headers: apiHeaders(),
-      body: JSON.stringify({
-        message: msg,
-        core_prompt: (DASH_DATA.settings && DASH_DATA.settings.core_prompt) || "",
-        context: summary
-      })
-    });
+    const res = await fetch(BASE_PATH + "/api/chat", { method: "POST", headers: apiHeaders(), body: JSON.stringify({ message: msg, core_prompt: (DASH_DATA.settings && DASH_DATA.settings.core_prompt) || "", context: summary }) });
     const out = await res.json();
-    const reply = out.ok ? out.reply : ("錯誤：" + (out.error || "無法回覆"));
-    box.innerHTML += '<div class="msg bot">' + reply + '</div>';
+    box.innerHTML += '<div class="msg bot">' + (out.ok ? out.reply : ("錯誤：" + (out.error || "無法回覆"))) + '</div>';
     box.scrollTop = box.scrollHeight;
-  } catch (e) {
-    box.innerHTML += '<div class="msg bot">連線失敗，請稍後再試。</div>';
-  }
+  } catch (e) { box.innerHTML += '<div class="msg bot">連線失敗，請稍後再試。</div>'; }
 }
 
 async function addTodo() {
   const text = document.getElementById("todoText").value.trim();
   if (!text) return alert("請輸入待辦內容");
   setSync("新增中...");
-  await fetch(BASE_PATH + "/api/todo", {
-    method: "POST",
-    headers: apiHeaders(),
-    body: JSON.stringify({
-      sub_action: "add",
-      text,
-      due: document.getElementById("todoDue").value,
-      tag: document.getElementById("todoTag").value.trim()
-    })
-  });
+  await fetch(BASE_PATH + "/api/todo", { method: "POST", headers: apiHeaders(), body: JSON.stringify({ sub_action: "add", text, due: document.getElementById("todoDue").value, tag: document.getElementById("todoTag").value.trim() }) });
   document.getElementById("todoText").value = "";
   document.getElementById("todoTag").value = "";
   await loadDash(true);
@@ -1215,11 +1189,7 @@ async function addTodo() {
 
 async function toggleTodo(rowId, done) {
   setSync("更新中...");
-  await fetch(BASE_PATH + "/api/todo", {
-    method: "POST",
-    headers: apiHeaders(),
-    body: JSON.stringify({ sub_action: "toggle", row_id: rowId, done: !done })
-  });
+  await fetch(BASE_PATH + "/api/todo", { method: "POST", headers: apiHeaders(), body: JSON.stringify({ sub_action: "toggle", row_id: rowId, done: !done }) });
   await loadDash(true);
 }
 
@@ -1227,10 +1197,7 @@ function renderTodos() {
   const listEl = document.getElementById("todoList");
   const todos = DASH_DATA.todos || [];
   document.getElementById("todoCount").textContent = todos.length + " 項";
-  if (!todos.length) {
-    listEl.innerHTML = '<div class="muted">暫無待辦事項</div>';
-    return;
-  }
+  if (!todos.length) { listEl.innerHTML = '<div class="muted">暫無待辦事項</div>'; return; }
   listEl.innerHTML = todos.map(t => {
     const isDone = Boolean(t.done);
     return '<div class="list-item"><div style="flex:1;' + (isDone ? "text-decoration:line-through;opacity:0.55;" : "") + '"><div style="font-weight:600;font-size:14px;">' + (t.text || "") + '</div><div class="muted">' + (t.due ? "📅 " + t.due : "") + ' ' + (t.tag ? "#" + t.tag : "") + '</div></div><button class="btn btn-sub btn-sm" onclick="toggleTodo(\'' + (t.row_id || "") + '\', ' + isDone + ')">' + (isDone ? "↩️" : "✅") + '</button></div>';
@@ -1241,16 +1208,7 @@ async function addProject() {
   const name = document.getElementById("projName").value.trim();
   if (!name) return alert("請輸入專案名稱");
   setSync("建立中...");
-  await fetch(BASE_PATH + "/api/project", {
-    method: "POST",
-    headers: apiHeaders(),
-    body: JSON.stringify({
-      sub_action: "add",
-      name,
-      status: document.getElementById("projStatus").value,
-      note: document.getElementById("projNote").value.trim()
-    })
-  });
+  await fetch(BASE_PATH + "/api/project", { method: "POST", headers: apiHeaders(), body: JSON.stringify({ sub_action: "add", name, status: document.getElementById("projStatus").value, note: document.getElementById("projNote").value.trim() }) });
   document.getElementById("projName").value = "";
   document.getElementById("projNote").value = "";
   await loadDash(true);
@@ -1260,31 +1218,24 @@ function renderProjects() {
   const listEl = document.getElementById("projList");
   const projs = DASH_DATA.projects || [];
   document.getElementById("projCount").textContent = projs.length + " 個";
-  if (!projs.length) {
-    listEl.innerHTML = '<div class="muted">暫無專案</div>';
-    return;
-  }
+  if (!projs.length) { listEl.innerHTML = '<div class="muted">暫無專案</div>'; return; }
   listEl.innerHTML = projs.map(p => '<div class="list-item"><div style="flex:1;"><div style="font-weight:700;font-size:14px;"><span class="badge">' + (p.status || "進行中") + '</span> ' + (p.name || "") + '</div><div class="muted" style="margin-top:3px;">' + (p.note || "") + '</div></div></div>').join("");
 }
 
 async function saveCoreSettings() {
   const core_prompt = document.getElementById("corePromptInput").value.trim();
   setSync("儲存設定...");
-  await fetch(BASE_PATH + "/api/settings", {
-    method: "POST",
-    headers: apiHeaders(),
-    body: JSON.stringify({ core_prompt })
-  });
+  await fetch(BASE_PATH + "/api/settings", { method: "POST", headers: apiHeaders(), body: JSON.stringify({ core_prompt }) });
   toggleCore(false);
   await loadDash(true);
 }
-"""
+'''
 # === END: genie_app.py (第 9 段 - 前端 JS 對話、To-Do、Project 與 Core 設定儲存) ===
 
 
 
 # === START: genie_app.py (第 10 段 - 前端初始化與 /app 頁面組裝路由) ===
-GENIE_JS_INIT = r"""
+GENIE_JS_INIT = r'''
 document.addEventListener("DOMContentLoaded", () => {
   initTheme();
   const todayInput = document.getElementById("recDate");
@@ -1297,7 +1248,7 @@ document.addEventListener("DOMContentLoaded", () => {
 </script>
 </body>
 </html>
-"""
+'''
 
 @genie_bp.route("/app")
 def genie_app_page():
