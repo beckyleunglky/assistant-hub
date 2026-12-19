@@ -1168,7 +1168,7 @@ function renderRecords() {
 
 # === START: genie_app.py (第 9 段 - 前端 JS 對話、To-Do 分頁籤、Project 與 Core 設定儲存) ===
 GENIE_JS_FEATURES = r'''
-let CURRENT_TODO_LIST = "all";
+let CURRENT_TODO_LIST = "一般";
 
 function clearChat() { document.getElementById("chatBox").innerHTML = '<div class="msg bot">對話已清空，請問有咩可以幫到你？</div>'; }
 
@@ -1207,7 +1207,7 @@ async function createTodoList() {
 async function addTodo() {
   const text = document.getElementById("todoText").value.trim();
   if (!text) return alert("請輸入待辦內容");
-  const targetList = CURRENT_TODO_LIST === "all" ? "一般" : CURRENT_TODO_LIST;
+  const targetList = CURRENT_TODO_LIST || "一般";
   setSync("新增中...");
   await fetch(BASE_PATH + "/api/todo", { method: "POST", headers: apiHeaders(), body: JSON.stringify({ sub_action: "add", text, due: document.getElementById("todoDue").value, tag: targetList }) });
   document.getElementById("todoText").value = "";
@@ -1224,26 +1224,29 @@ function renderTodos() {
   const tabEl = document.getElementById("todoListTabs");
   const listEl = document.getElementById("todoList");
   const allTodos = DASH_DATA.todos || [];
-  const lists = ["all", ...new Set(["一般", ...allTodos.map(t => t.tag || "一般")])];
+  const serverLists = DASH_DATA.todo_lists || [];
+  const lists = [...new Set(["一般", ...serverLists, ...allTodos.map(t => t.tag || "一般")])];
+  if (!lists.includes(CURRENT_TODO_LIST)) CURRENT_TODO_LIST = lists[0] || "一般";
 
   if (tabEl) {
     tabEl.innerHTML = lists.map(l => {
-      const label = l === "all" ? "全部" : l;
       const act = CURRENT_TODO_LIST === l ? " active" : "";
-      return '<button type="button" class="pill' + act + '" onclick="selectTodoList(\'' + l.replace(/'/g, "\\'") + '\')">' + label + '</button>';
+      return '<button type="button" class="pill' + act + '" onclick="selectTodoList(\'' + l.replace(/'/g, "\\'") + '\')">' + l + '</button>';
     }).join("");
   }
 
   const titleEl = document.getElementById("todoCurrentTitle");
-  if (titleEl) titleEl.textContent = CURRENT_TODO_LIST === "all" ? "全部待辦" : ("📌 " + CURRENT_TODO_LIST);
+  if (titleEl) titleEl.textContent = "📌 " + CURRENT_TODO_LIST;
 
-  const filtered = CURRENT_TODO_LIST === "all" ? allTodos : allTodos.filter(t => (t.tag || "一般") === CURRENT_TODO_LIST);
+  const filtered = allTodos
+    .filter(t => (t.tag || "一般") === CURRENT_TODO_LIST)
+    .sort((a, b) => Number(Boolean(a.done)) - Number(Boolean(b.done)));
+
   document.getElementById("todoCount").textContent = filtered.length + " 項";
   if (!filtered.length) { listEl.innerHTML = '<div class="muted">此分頁暫無待辦事項</div>'; return; }
   listEl.innerHTML = filtered.map(t => {
     const isDone = Boolean(t.done);
-    const badgeHtml = CURRENT_TODO_LIST === "all" ? '<span class="badge" style="margin-right:4px;">' + (t.tag || "一般") + '</span>' : "";
-    return '<div class="list-item"><div style="flex:1;' + (isDone ? "text-decoration:line-through;opacity:0.55;" : "") + '"><div style="font-weight:600;font-size:14px;">' + badgeHtml + (t.text || "") + '</div><div class="muted">' + (t.due ? "📅 " + t.due : "") + '</div></div><button class="btn btn-sub btn-sm" onclick="toggleTodo(\'' + (t.row_id || "") + '\', ' + isDone + ')">' + (isDone ? "↩️" : "✅") + '</button></div>';
+    return '<div class="list-item"><div style="flex:1;' + (isDone ? "text-decoration:line-through;opacity:0.55;" : "") + '"><div style="font-weight:600;font-size:14px;">' + (t.text || "") + '</div><div class="muted">' + (t.due ? "📅 " + t.due : "") + '</div></div><button class="btn btn-sub btn-sm" onclick="toggleTodo(\'' + (t.row_id || "") + '\', ' + isDone + ')">' + (isDone ? "↩️" : "✅") + '</button></div>';
   }).join("");
 }
 
