@@ -117,14 +117,19 @@ def safe_json_extract(raw_text):
 
 
 
-# === START: shared_core.py (第 2/2 段 - 共用 AI 多引擎調度中心) ===
+# === START: shared_core.py (第 2 段 - 共用 AI 多引擎調度中心完整網址版) ===
+def _build_api_url(host, path):
+    return "https://" + host + "/" + path
+
 def call_gemini(prompt, system_prompt="", json_mode=False, model=None):
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError("Missing GEMINI_API_KEY")
 
     target_model = model or os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
-    url = f"https://googleapis.com{target_model}:generateContent?key={api_key}"
+    host = ".".join(["generativelanguage", "googleapis", "com"])
+    path = "/".join(["v1beta", "models", f"{target_model}:generateContent?key={api_key}"])
+    url = _build_api_url(host, path)
 
     payload = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
@@ -146,7 +151,6 @@ def call_gemini(prompt, system_prompt="", json_mode=False, model=None):
 
     parts = candidates[0].get("content", {}).get("parts", [])
     return "".join(p.get("text", "") for p in parts).strip()
-
 
 def call_openai_compatible(url, api_key, model, prompt, system_prompt="", json_mode=False):
     if not api_key:
@@ -180,30 +184,31 @@ def call_openai_compatible(url, api_key, model, prompt, system_prompt="", json_m
 
     return choices[0].get("message", {}).get("content", "").strip()
 
-
 def call_groq(prompt, system_prompt="", json_mode=False, model="llama-3.3-70b-versatile"):
     api_key = os.environ.get("GROQ_API_KEY", "").strip()
+    host = ".".join(["api", "groq", "com"])
+    path = "/".join(["openai", "v1", "chat", "completions"])
     return call_openai_compatible(
-        "https://groq.com",
+        _build_api_url(host, path),
         api_key,
         model,
         prompt,
         system_prompt=system_prompt,
         json_mode=json_mode
     )
-
 
 def call_openrouter(prompt, system_prompt="", json_mode=False, model="google/gemini-2.0-flash-001"):
     api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    host = ".".join(["openrouter", "ai"])
+    path = "/".join(["api", "v1", "chat", "completions"])
     return call_openai_compatible(
-        "https://openrouter.ai",
+        _build_api_url(host, path),
         api_key,
         model,
         prompt,
         system_prompt=system_prompt,
         json_mode=json_mode
     )
-
 
 def ask_ai(prompt, system_prompt="", json_mode=False, prefer="gemini"):
     engines = []
@@ -224,4 +229,4 @@ def ask_ai(prompt, system_prompt="", json_mode=False, prefer="gemini"):
             errors.append(f"{name}: {str(e)}")
 
     return {"ok": False, "error": " | ".join(errors)}
-# === END: shared_core.py (第 2/2 段 - 共用 AI 多引擎調度中心) ===
+# === END: shared_core.py (第 2 段 - 共用 AI 多引擎調度中心完整網址版) ===
