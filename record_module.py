@@ -1,5 +1,35 @@
-# === START: record_module.py (第 1 段 - 共用智慧一句寫入與查詢過往紀錄 AI 核心引擎) ===
+# === START: record_module.py (第 1 段 - 共用智慧一句寫入、查詢與數量單價總金額雙向計算) ===
 from shared_core import ask_ai, safe_json_extract, get_hk_date_str, get_hk_time_str
+
+def calc_qty_unit_total(qty, unit_price, amount):
+    try:
+        q = float(qty) if qty not in (None, "") else 1.0
+    except Exception:
+        q = 1.0
+    if q <= 0:
+        q = 1.0
+
+    try:
+        u = float(unit_price) if unit_price not in (None, "") else 0.0
+    except Exception:
+        u = 0.0
+
+    try:
+        a = float(amount) if amount not in (None, "") else 0.0
+    except Exception:
+        a = 0.0
+
+    if u > 0 and a <= 0:
+        a = round(q * u, 2)
+    elif a > 0 and u <= 0:
+        u = round(a / q, 2)
+    elif u > 0 and a > 0 and abs(q * u - a) > 0.05:
+        a = round(q * u, 2)
+
+    q_out = int(q) if q.is_integer() else round(q, 2)
+    u_out = int(u) if u.is_integer() else round(u, 2)
+    a_out = int(a) if a.is_integer() else round(a, 2)
+    return q_out, u_out, a_out
 
 def smart_parse_or_query(text, schema_hint, records_summary, prefer="gemini"):
     today = get_hk_date_str()
@@ -58,7 +88,10 @@ def build_records_context(records, limit=80):
         amt_s = f"${amt}" if amt else ""
         lines.append(f"{dt} [{cat}] {item} {amt_s} {sub} {note}".strip())
     return "\n".join(lines)
-# === END: record_module.py (第 1 段 - 共用智慧一句寫入與查詢過往紀錄 AI 核心引擎) ===
+# === END: record_module.py (第 1 段 - 共用智慧一句寫入、查詢與數量單價總金額雙向計算) ===
+
+
+
 
 # === START: record_module.py (第 2 段 - 共用雙模式預覽、小標題修改彈窗與數量單價總金額互算) ===
 EDIT_MODAL_HTML = r'''<div id="editRecMask" class="modal-mask hidden">
