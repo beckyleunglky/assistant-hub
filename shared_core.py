@@ -1,9 +1,10 @@
-# === START: shared_core.py (第 1/2 段 - 基礎工具與雙 GAS 試算表引擎) ===
+# === START: shared_core.py (第 1 段 - 雙 GAS 試算表引擎，支援 GET/POST 與並發讀取) ===
 import os
 import time
 import json
 import re
 import datetime
+from concurrent.futures import ThreadPoolExecutor
 import pytz
 import requests
 
@@ -21,9 +22,8 @@ def get_hk_time_str():
 def get_hk_iso_str():
     return get_hk_now().strftime("%Y-%m-%d %H:%M:%S")
 
-
 class GasClient:
-    def __init__(self, env_var_name, cache_ttl=15):
+    def __init__(self, env_var_name, cache_ttl=20):
         self.env_var_name = env_var_name
         self.cache_ttl = cache_ttl
         self._cache = {}
@@ -32,57 +32,69 @@ class GasClient:
     def url(self):
         return os.environ.get(self.env_var_name, "").strip()
 
-    def clear_cache(self, action=None):
-        if action:
-            keys_to_del = [k for k in self._cache if k.startswith(action)]
-            for k in keys_to_del:
-                self._cache.pop(k, None)
-        else:
-            self._cache.clear()
+    def clear_cache(self):
+        self._cache.clear()
 
-    def call(self, action, payload=None, use_cache=False, retries=2):
+    def get_params(self, params, use_cache=True):
         target_url = self.url
         if not target_url:
-            return {"ok": False, "error": f"Missing environment variable: {self.env_var_name}"}
+            return {"ok": False, "error": f"Missing {self.env_var_name}"}
 
-        body = {"action": action}
-        if payload and isinstance(payload, dict):
-            body.update(payload)
-
-        cache_key = f"{action}:{json.dumps(body, sort_keys=True, ensure_ascii=False)}"
+        cache_key = "GET:" + json.dumps(params, sort_keys=True, ensure_ascii=False)
         if use_cache and cache_key in self._cache:
-            ts, cached_data = self._cache[cache_key]
+            ts, cached = self._cache[cache_key]
             if time.time() - ts < self.cache_ttl:
-                return cached_data
+                return cached
 
-        last_err = ""
-        for attempt in range(retries + 1):
-            try:
-                resp = requests.post(
-                    target_url,
-                    json=body,
-                    headers={"Content-Type": "application/json"},
-                    timeout=25
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    if use_cache:
-                        self._cache[cache_key] = (time.time(), data)
-                    else:
-                        self.clear_cache()
-                    return data
-                last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
-            except Exception as e:
-                last_err = str(e)
-            if attempt < retries:
-                time.sleep(0.8 * (attempt + 1))
+        try:
+            resp = requests.get(target_url, params=params, timeout=25)
+            if resp.status_code == 200:
+                data = resp.json()
+                data["ok"] = True
+                if use_cache:
+                    self._cache[cache_key] = (time.time(), data)
+                return data
+            return {"ok": False, "error": f"HTTP {resp.status_code}"}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
 
-        return {"ok": False, "error": last_err or "GAS request failed"}
+    def read_sheet(self, sheet_name, use_cache=True):
+        res = self.get_params({"sheet": sheet_name}, use_cache=use_cache)
+        if not res.get("ok"):
+            return []
+        return res.get("values", [])
 
+    def read_multi_sheets(self, sheet_names, use_cache=True):
+        out = {}
+        with ThreadPoolExecutor(max_workers=len(sheet_names) or 1) as pool:
+            futures = {pool.submit(self.read_sheet, name, use_cache): name for name in sheet_names}
+            for fut, name in futures.items():
+                try:
+                    out[name] = fut.result()
+                except Exception:
+                    out[name] = []
+        return out
+
+    def post_json(self, payload):
+        target_url = self.url
+        if not target_url:
+            return {"ok": False, "error": f"Missing {self.env_var_name}"}
+        try:
+            resp = requests.post(
+                target_url,
+                json=payload,
+                headers={"Content-Type": "application/json"},
+                timeout=25
+            )
+            if resp.status_code == 200:
+                self.clear_cache()
+                return resp.json()
+            return {"ok": False, "error": f"HTTP {resp.status_code}: {resp.text[:150]}"}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
 
 genie_gas = GasClient("GENIE_GAS_URL")
 ops_gas = GasClient("OPS_GAS_URL")
-
 
 def safe_json_extract(raw_text):
     if not raw_text:
@@ -99,7 +111,8 @@ def safe_json_extract(raw_text):
         except Exception:
             return None
     return None
-# === END: shared_core.py (第 1/2 段 - 基礎工具與雙 GAS 試算表引擎) ===
+# === END: shared_core.py (第 1 段 - 雙 GAS 試算表引擎，支援 GET/POST 與並發讀取) ===
+
 
 
 
