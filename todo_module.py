@@ -4,6 +4,7 @@ from shared_core import get_hk_date_str, get_hk_iso_str
 def parse_todo_sheet(values, sheet_name):
     todos = []
     todo_lists = ["一般"]
+    deleted_lists = set()
     if not values or len(values) < 2:
         return todos, todo_lists
 
@@ -20,19 +21,15 @@ def parse_todo_sheet(values, sheet_name):
             or row_dict.get("done")
             or ""
         ).strip().lower()
-        if status_raw == "deleted":
-            continue
 
         list_name = str(
-            row_dict.get("List")
+            row_dict.get("LIST")
+            or row_dict.get("List")
             or row_dict.get("list")
             or row_dict.get("dept")
             or row_dict.get("部門")
             or "一般"
         ).strip() or "一般"
-
-        if list_name not in todo_lists:
-            todo_lists.append(list_name)
 
         text_val = str(
             row_dict.get("事項內容")
@@ -43,11 +40,26 @@ def parse_todo_sheet(values, sheet_name):
             or ""
         ).strip()
 
-        if not text_val or text_val == "__LIST__":
+        if text_val == "__LIST__":
+            if status_raw == "deleted":
+                deleted_lists.add(list_name)
+                if list_name in todo_lists and list_name != "一般":
+                    todo_lists.remove(list_name)
+            else:
+                deleted_lists.discard(list_name)
+                if list_name not in todo_lists:
+                    todo_lists.append(list_name)
             continue
+
+        if status_raw == "deleted" or not text_val:
+            continue
+
+        if list_name not in deleted_lists and list_name not in todo_lists:
+            todo_lists.append(list_name)
 
         due_val = str(
             row_dict.get("執行時間(YYYY-MM-DD HH:mm)")
+            or row_dict.get("執行時間(YYYY-MM-DD HH:MM)")
             or row_dict.get("到期日")
             or row_dict.get("due")
             or row_dict.get("date")
@@ -63,6 +75,7 @@ def parse_todo_sheet(values, sheet_name):
             "done": is_done
         })
 
+    todos = [t for t in todos if t["tag"] not in deleted_lists]
     todos.reverse()
     return todos, todo_lists
 
@@ -121,7 +134,7 @@ def handle_todo_action(gas_client, default_sheet, body):
                 row.append("todo")
             elif "建立時間" in h or hl == "created_at":
                 row.append(created_at)
-            elif h in ("List", "部門", "負責人") or hl in ("list", "dept", "owner"):
+            elif h in ("LIST", "List", "部門", "負責人") or hl in ("list", "dept", "owner"):
                 row.append(tag_val)
             elif hl == "done" or h == "完成":
                 row.append("")
@@ -137,6 +150,7 @@ def handle_todo_action(gas_client, default_sheet, body):
     })
     return {"ok": True, "res": res}
 # === END: todo_module.py (第 1 段 - 共用 To-Do 後端讀取、分頁建立、新增與狀態切換引擎) ===
+
 
 # === START: todo_module.py (第 2 段 - 共用 To-Do 前端 HTML 卡片與 JS 渲染邏輯) ===
 TODO_HTML_CARD = r'''<div class="card">
