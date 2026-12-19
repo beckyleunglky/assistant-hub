@@ -1,6 +1,9 @@
-# === START: ops_app.py (第 1 段 - 藍圖設定、PIN 驗證與引入共用模組不含 Notes) ===
+# === START: ops_app.py (第 1 段 - 藍圖設定、PIN 驗證、真實綠色 PNG 圖示與 SW 路由) ===
 import os
 import json
+import zlib
+import struct
+import traceback
 from flask import Blueprint, request, jsonify, redirect, Response
 from shared_core import (
     ops_gas,
@@ -29,6 +32,22 @@ from cal_module import (
 
 ops_bp = Blueprint("ops", __name__)
 
+def _make_ops_png_192():
+    w, h = 192, 192
+    bg = (6, 78, 59, 255)
+    fg = (16, 185, 129, 255)
+    raw = bytearray()
+    for y in range(h):
+        raw.append(0)
+        in_y = 44 <= y <= 148
+        for x in range(w):
+            in_x = 44 <= x <= 148
+            raw.extend(fg if (in_x and in_y) else bg)
+    def chunk(tag, data):
+        return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xffffffff)
+    ihdr = struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b"")
+
 def _check_ops_pin(req):
     expected_pin = os.environ.get("OPS_PIN", "").strip()
     if not expected_pin:
@@ -41,12 +60,24 @@ def _check_ops_pin(req):
         provided_pin = req.args.get("pin", "").strip()
     return provided_pin == expected_pin
 
+def _safe_num(val, default=0):
+    if val in (None, ""):
+        return default
+    try:
+        s = str(val).replace("$", "").replace(",", "").strip()
+        f = float(s)
+        return int(f) if f.is_integer() else round(f, 2)
+    except Exception:
+        return default
+
 def _rows_to_dicts(values, sheet_name):
-    if not values or len(values) < 2:
+    if not values or not isinstance(values, list) or len(values) < 2:
         return []
     headers = [str(h).strip() for h in values[0]]
     items = []
     for idx, row in enumerate(values[1:], start=2):
+        if not isinstance(row, list):
+            continue
         row_obj = {"row_id": f"{sheet_name}:{idx}", "_row_index": idx, "_sheet": sheet_name}
         for col_i, h in enumerate(headers):
             val = row[col_i] if col_i < len(row) else ""
@@ -64,7 +95,7 @@ def _build_ops_records(sheets):
         dept_s = str(r.get("維修部門") or "")
         item_s = str(r.get("項目") or "")
         loc_s = str(r.get("位置") or "")
-        fee_s = r.get("費用") if r.get("費用") != "" else 0
+        fee_s = _safe_num(r.get("費用"), 0)
         person_s = str(r.get("維修人") or "")
         note_parts = [p for p in [loc_s, f"師傅:{person_s}" if person_s else ""] if p]
         records.append({
@@ -88,9 +119,9 @@ def _build_ops_records(sheets):
         d_str = str(r.get("日期") or "")[:10]
         dept_s = str(r.get("部門") or "")
         item_s = str(r.get("項目") or "")
-        qty_s = r.get("數量") if r.get("數量") != "" else 1
-        unit_p = r.get("單價") if r.get("單價") != "" else 0
-        tot_a = r.get("總金額") if r.get("總金額") != "" else unit_p
+        qty_s = _safe_num(r.get("數量"), 1)
+        unit_p = _safe_num(r.get("單價"), 0)
+        tot_a = _safe_num(r.get("總金額"), unit_p)
         records.append({
             "row_id": r["row_id"],
             "category": "purchasing",
@@ -111,8 +142,8 @@ def _build_ops_records(sheets):
             continue
         d_str = str(r.get("日期") or "")[:10]
         item_s = str(r.get("項目") or "")
-        loc_s = str(r.get("位置(選填)") or "")
-        qty_s = r.get("數量") if r.get("數量") != "" else 0
+        loc_s = str(r.get("位置(選填)") or r.get("位置") or "")
+        qty_s = _safe_num(r.get("數量"), 0)
         unit_s = str(r.get("單位") or "")
         tot_s = r.get("總數") if r.get("總數") != "" else ""
         note_txt = f"{qty_s}{unit_s}" + (f" (總數:{tot_s}{unit_s})" if tot_s != "" else "")
@@ -131,21 +162,24 @@ def _build_ops_records(sheets):
             }
         })
 
-    records.sort(key=lambda x: x.get("date") or "", reverse=True)
+    records.sort(key=lambda x: str(x.get("date") or ""), reverse=True)
     return records
 
 @ops_bp.route("/")
 def ops_root():
     return redirect("/ops/app")
 
+@ops_bp.route("/sw.js")
+def ops_sw():
+    js = "self.addEventListener('install', e => self.skipWaiting()); self.addEventListener('activate', e => e.waitUntil(clients.claim())); self.addEventListener('fetch', e => {});"
+    return Response(js, mimetype="application/javascript")
+
+@ops_bp.route("/icon.png")
+def ops_icon_png():
+    return Response(_make_ops_png_192(), mimetype="image/png")
+
 @ops_bp.route("/manifest.json")
 def ops_manifest():
-    shield_svg = (
-        "<svg xmlns='http://w3.org' viewBox='0 0 100 100'>"
-        "<rect width='100' height='100' rx='22' fill='%23064e3b'/>"
-        "<text x='50' y='68' font-size='54' text-anchor='middle'>🏢</text>"
-        "</svg>"
-    )
     manifest = {
         "name": "Ops 行政總管",
         "short_name": "Ops",
@@ -155,8 +189,8 @@ def ops_manifest():
         "background_color": "#064e3b",
         "theme_color": "#059669",
         "icons": [
-            {"src": "data:image/svg+xml," + shield_svg, "sizes": "192x192", "type": "image/svg+xml", "purpose": "any maskable"},
-            {"src": "data:image/svg+xml," + shield_svg, "sizes": "512x512", "type": "image/svg+xml", "purpose": "any maskable"}
+            {"src": "/ops/icon.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+            {"src": "/ops/icon.png", "sizes": "512x512", "type": "image/png", "purpose": "any"}
         ]
     }
     return Response(json.dumps(manifest, ensure_ascii=False), mimetype="application/manifest+json")
@@ -172,39 +206,43 @@ def ops_dash():
     if not _check_ops_pin(request):
         return jsonify({"ok": False, "error": "Unauthorized"}), 401
 
-    force = request.args.get("force") == "1"
-    if force:
-        ops_gas.clear_cache()
+    try:
+        force = request.args.get("force") == "1"
+        if force:
+            ops_gas.clear_cache()
 
-    if not ops_gas.url:
-        return jsonify({"ok": False, "error": "Missing OPS_GAS_URL"}), 500
+        if not ops_gas.url:
+            return jsonify({"ok": False, "error": "Missing OPS_GAS_URL"}), 500
 
-    target_sheets = ["Maintenance", "Purchasing", "Inventory", "to-do", "Tags"]
-    sheets = ops_gas.read_multi_sheets(target_sheets, use_cache=not force)
+        target_sheets = ["Maintenance", "Purchasing", "Inventory", "to-do", "Tags"]
+        sheets = ops_gas.read_multi_sheets(target_sheets, use_cache=not force)
 
-    records = _build_ops_records(sheets)
-    todos, todo_lists = parse_todo_sheet(sheets.get("to-do", []), "to-do")
-    events = fetch_cal_events(ops_gas, days=14, use_cache=not force)
+        records = _build_ops_records(sheets)
+        todos, todo_lists = parse_todo_sheet(sheets.get("to-do", []), "to-do")
+        events = fetch_cal_events(ops_gas, days=30, use_cache=not force)
 
-    tags = []
-    for tg in _rows_to_dicts(sheets.get("Tags", []), "Tags"):
-        if tg.get("Tag名稱"):
-            tags.append({
-                "id": tg.get("TagID") or "",
-                "name": tg.get("Tag名稱") or "",
-                "template": tg.get("預設欄位模板") or "",
-                "category": tg.get("分類") or ""
-            })
+        tags = []
+        for tg in _rows_to_dicts(sheets.get("Tags", []), "Tags"):
+            if tg.get("Tag名稱"):
+                tags.append({
+                    "id": tg.get("TagID") or "",
+                    "name": tg.get("Tag名稱") or "",
+                    "template": tg.get("預設欄位模板") or "",
+                    "category": tg.get("分類") or ""
+                })
 
-    return jsonify({
-        "ok": True,
-        "records": records,
-        "todos": todos,
-        "todo_lists": todo_lists,
-        "events": events,
-        "tags": tags
-    })
-# === END: ops_app.py (第 1 段 - 藍圖設定、PIN 驗證與引入共用模組不含 Notes) ===
+        return jsonify({
+            "ok": True,
+            "records": records,
+            "todos": todos,
+            "todo_lists": todo_lists,
+            "events": events,
+            "tags": tags
+        })
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e), "trace": traceback.format_exc()[-400:]}), 500
+# === END: ops_app.py (第 1 段 - 藍圖設定、PIN 驗證、真實綠色 PNG 圖示與 SW 路由) ===
+
 
 
 # === START: ops_app.py (第 2 段 - Ops 維修採購庫存解析寫入查詢、編輯刪除、Tags、To-Do 與 Calendar API) ===
@@ -735,7 +773,9 @@ async function loadDash(force = false) {
 # === END: ops_app.py (第 5 段 - 前端 JS 核心狀態、PIN 驗證、Tag 快捷與儀表板載入) ===
 
 
-# === START: ops_app.py (第 6 段 - 前端 JS 維修採購庫存預覽、小標題編輯與 /app 路由組裝) ===
+
+
+# === START: ops_app.py (第 6 段 - 前端 JS 維修採購庫存預覽、小標題編輯、SW 註冊與 /app 路由組裝) ===
 OPS_JS_RECORD = r'''
 const OPS_EDIT_SCHEMAS = {
   maintenance: [
@@ -858,6 +898,9 @@ function renderRecords() {
 
 document.addEventListener("DOMContentLoaded", () => {
   initTheme();
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/ops/sw.js").catch(() => {});
+  }
   if (APP_PIN) {
     document.getElementById("pinMask").classList.add("hidden");
     loadDash(false);
@@ -880,7 +923,5 @@ def ops_app_page():
         + OPS_JS_RECORD
     )
     return Response(full_html, mimetype="text/html")
-# === END: ops_app.py (第 6 段 - 前端 JS 維修採購庫存預覽、小標題編輯與 /app 路由組裝) ===
-
-
+# === END: ops_app.py (第 6 段 - 前端 JS 維修採購庫存預覽、小標題編輯、SW 註冊與 /app 路由組裝) ===
 
