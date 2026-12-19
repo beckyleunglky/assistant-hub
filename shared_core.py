@@ -116,8 +116,7 @@ def safe_json_extract(raw_text):
 
 
 
-
-# === START: shared_core.py (第 2 段 - 共用 AI 多引擎調度中心完整網址版) ===
+# === START: shared_core.py (第 2 段 - 共用 AI 多引擎與多模型自動備援中心) ===
 def _build_api_url(host, path):
     return "https://" + host + "/" + path
 
@@ -126,33 +125,37 @@ def call_gemini(prompt, system_prompt="", json_mode=False, model=None):
     if not api_key:
         raise RuntimeError("Missing GEMINI_API_KEY")
 
-    target_model = model or os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+    env_model = os.environ.get("GEMINI_MODEL", "").strip()
+    models = [m for m in [model, env_model, "gemini-2.0-flash", "gemini-1.5-flash", "gemini-1.5-flash-8b"] if m]
     host = ".".join(["generativelanguage", "googleapis", "com"])
-    path = "/".join(["v1beta", "models", f"{target_model}:generateContent?key={api_key}"])
-    url = _build_api_url(host, path)
 
-    payload = {
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.4}
-    }
-    if system_prompt:
-        payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
-    if json_mode:
-        payload["generationConfig"]["responseMimeType"] = "application/json"
+    last_err = ""
+    for m in dict.fromkeys(models):
+        path = "/".join(["v1beta", "models", f"{m}:generateContent?key={api_key}"])
+        url = _build_api_url(host, path)
+        payload = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.4}
+        }
+        if system_prompt:
+            payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+        if json_mode:
+            payload["generationConfig"]["responseMimeType"] = "application/json"
 
-    resp = requests.post(url, json=payload, timeout=30)
-    if resp.status_code != 200:
-        raise RuntimeError(f"Gemini HTTP {resp.status_code}: {resp.text[:200]}")
+        resp = requests.post(url, json=payload, timeout=30)
+        if resp.status_code == 200:
+            data = resp.json()
+            candidates = data.get("candidates", [])
+            if candidates:
+                parts = candidates[0].get("content", {}).get("parts", [])
+                txt = "".join(p.get("text", "") for p in parts).strip()
+                if txt:
+                    return txt
+        last_err = f"{m} HTTP {resp.status_code}: {resp.text[:120]}"
 
-    data = resp.json()
-    candidates = data.get("candidates", [])
-    if not candidates:
-        raise RuntimeError("Gemini returned empty candidates")
+    raise RuntimeError(last_err or "Gemini all models failed")
 
-    parts = candidates[0].get("content", {}).get("parts", [])
-    return "".join(p.get("text", "") for p in parts).strip()
-
-def call_openai_compatible(url, api_key, model, prompt, system_prompt="", json_mode=False):
+def call_openai_compatible(url, api_key, models, prompt, system_prompt="", json_mode=False):
     if not api_key:
         raise RuntimeError("Missing API Key")
 
@@ -161,57 +164,62 @@ def call_openai_compatible(url, api_key, model, prompt, system_prompt="", json_m
         messages.append({"role": "system", "content": system_prompt})
     messages.append({"role": "user", "content": prompt})
 
-    payload = {
-        "model": model,
-        "messages": messages,
-        "temperature": 0.4
-    }
-    if json_mode:
-        payload["response_format"] = {"type": "json_object"}
-
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json"
     }
-    resp = requests.post(url, json=payload, headers=headers, timeout=30)
-    if resp.status_code != 200:
-        raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
 
-    data = resp.json()
-    choices = data.get("choices", [])
-    if not choices:
-        raise RuntimeError("API returned empty choices")
+    last_err = ""
+    for m in dict.fromkeys(models):
+        payload = {
+            "model": m,
+            "messages": messages,
+            "temperature": 0.4
+        }
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
 
-    return choices[0].get("message", {}).get("content", "").strip()
+        resp = requests.post(url, json=payload, headers=headers, timeout=30)
+        if resp.status_code == 200:
+            data = resp.json()
+            choices = data.get("choices", [])
+            if choices:
+                txt = choices[0].get("message", {}).get("content", "").strip()
+                if txt:
+                    return txt
+        last_err = f"{m} HTTP {resp.status_code}: {resp.text[:120]}"
 
-def call_groq(prompt, system_prompt="", json_mode=False, model="llama-3.3-70b-versatile"):
+    raise RuntimeError(last_err or "All models failed")
+
+def call_groq(prompt, system_prompt="", json_mode=False):
     api_key = os.environ.get("GROQ_API_KEY", "").strip()
     host = ".".join(["api", "groq", "com"])
     path = "/".join(["openai", "v1", "chat", "completions"])
+    models = ["llama-3.1-8b-instant", "llama-3.3-70b-versatile", "gemma2-9b-it", "mixtral-8x7b-32768"]
     return call_openai_compatible(
         _build_api_url(host, path),
         api_key,
-        model,
+        models,
         prompt,
         system_prompt=system_prompt,
         json_mode=json_mode
     )
 
-def call_openrouter(prompt, system_prompt="", json_mode=False, model="google/gemini-2.0-flash-001"):
+def call_openrouter(prompt, system_prompt="", json_mode=False):
     api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
     host = ".".join(["openrouter", "ai"])
     path = "/".join(["api", "v1", "chat", "completions"])
+    models = ["google/gemini-2.0-flash-lite-001", "openai/gpt-4o-mini", "meta-llama/llama-3.1-8b-instruct:free"]
     return call_openai_compatible(
         _build_api_url(host, path),
         api_key,
-        model,
+        models,
         prompt,
         system_prompt=system_prompt,
         json_mode=json_mode
     )
 
 def ask_ai(prompt, system_prompt="", json_mode=False, prefer="gemini"):
-    engines = []
     if prefer == "groq":
         engines = [("groq", call_groq), ("gemini", call_gemini), ("openrouter", call_openrouter)]
     elif prefer == "openrouter":
@@ -229,4 +237,4 @@ def ask_ai(prompt, system_prompt="", json_mode=False, prefer="gemini"):
             errors.append(f"{name}: {str(e)}")
 
     return {"ok": False, "error": " | ".join(errors)}
-# === END: shared_core.py (第 2 段 - 共用 AI 多引擎調度中心完整網址版) ===
+# === END: shared_core.py (第 2 段 - 共用 AI 多引擎與多模型自動備援中心) ===
