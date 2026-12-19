@@ -1,7 +1,9 @@
-# === START: genie_app.py (第 1 段 - 藍圖設定、PIN 驗證與香港時區時間還原) ===
+# === START: genie_app.py (第 1 段 - 藍圖設定、PIN 驗證、真實 PNG 圖示與 SW 路由) ===
 import os
 import re
 import json
+import zlib
+import struct
 from flask import Blueprint, request, jsonify, redirect, Response
 from shared_core import (
     genie_gas,
@@ -31,6 +33,23 @@ from record_module import (
 )
 
 genie_bp = Blueprint("genie", __name__)
+
+def _make_star_png_192():
+    w, h = 192, 192
+    bg = (15, 23, 42, 255)
+    fg = (251, 191, 36, 255)
+    raw = bytearray()
+    for y in range(h):
+        raw.append(0)
+        dy = abs(y - 96) / 72.0
+        for x in range(w):
+            dx = abs(x - 96) / 72.0
+            is_star = (dx ** 0.55 + dy ** 0.55) <= 1.0 if (dx <= 1.0 and dy <= 1.0) else False
+            raw.extend(fg if is_star else bg)
+    def chunk(tag, data):
+        return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xffffffff)
+    ihdr = struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b"")
 
 def _check_genie_pin(req):
     expected_pin = os.environ.get("GENIE_PIN", "").strip()
@@ -194,18 +213,17 @@ def _build_genie_records(sheets):
 def genie_root():
     return redirect("/genie/app")
 
+@genie_bp.route("/sw.js")
+def genie_sw():
+    js = "self.addEventListener('install', e => self.skipWaiting()); self.addEventListener('activate', e => e.waitUntil(clients.claim())); self.addEventListener('fetch', e => {});"
+    return Response(js, mimetype="application/javascript")
+
+@genie_bp.route("/icon.png")
+def genie_icon_png():
+    return Response(_make_star_png_192(), mimetype="image/png")
+
 @genie_bp.route("/manifest.json")
 def genie_manifest():
-    star_svg = (
-        "<svg xmlns='http://w3.org' viewBox='0 0 100 100'>"
-        "<defs><linearGradient id='g' x1='0%' y1='0%' x2='100%' y2='100%'>"
-        "<stop offset='0%' stop-color='%23fde047'/><stop offset='100%' stop-color='%23f59e0b'/>"
-        "</linearGradient></defs>"
-        "<rect width='100' height='100' rx='22' fill='%230f172a'/>"
-        "<path d='M50 14 C52 38 62 48 86 50 C62 52 52 62 50 86 C48 62 38 52 14 50 C38 48 48 38 50 14 Z' fill='url(%23g)'/>"
-        "<circle cx='74' cy='26' r='4' fill='%23fef08a'/>"
-        "</svg>"
-    )
     manifest = {
         "name": "Genie 生活總管",
         "short_name": "Genie",
@@ -215,22 +233,11 @@ def genie_manifest():
         "background_color": "#0f172a",
         "theme_color": "#0f172a",
         "icons": [
-            {
-                "src": "data:image/svg+xml," + star_svg,
-                "sizes": "192x192",
-                "type": "image/svg+xml",
-                "purpose": "any maskable"
-            },
-            {
-                "src": "data:image/svg+xml," + star_svg,
-                "sizes": "512x512",
-                "type": "image/svg+xml",
-                "purpose": "any maskable"
-            }
+            {"src": "/genie/icon.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+            {"src": "/genie/icon.png", "sizes": "512x512", "type": "image/png", "purpose": "any"}
         ]
     }
     return Response(json.dumps(manifest, ensure_ascii=False), mimetype="application/manifest+json")
-
 
 @genie_bp.route("/api/auth", methods=["POST"])
 def genie_auth():
@@ -284,7 +291,8 @@ def genie_dash():
         "notes": notes,
         "tags": tags
     })
-# === END: genie_app.py (第 1 段 - 藍圖設定、PIN 驗證與香港時區時間還原) ===
+# === END: genie_app.py (第 1 段 - 藍圖設定、PIN 驗證、真實 PNG 圖示與 SW 路由) ===
+
 
 
 
@@ -1040,10 +1048,14 @@ function renderRecords() {
 
 
 
-# === START: genie_app.py (第 9 段 - 前端初始化與 /app 頁面組裝路由) ===
+
+# === START: genie_app.py (第 9 段 - 前端初始化、SW 註冊與 /app 頁面組裝路由) ===
 GENIE_JS_INIT = r'''
 document.addEventListener("DOMContentLoaded", () => {
   initTheme();
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/genie/sw.js").catch(() => {});
+  }
   const todayInput = document.getElementById("recDate");
   if (todayInput) todayInput.value = new Date().toISOString().slice(0, 10);
   if (APP_PIN) {
@@ -1072,5 +1084,5 @@ def genie_app_page():
         + GENIE_JS_INIT
     )
     return Response(full_html, mimetype="text/html")
-# === END: genie_app.py (第 9 段 - 前端初始化與 /app 頁面組裝路由) ===
+# === END: genie_app.py (第 9 段 - 前端初始化、SW 註冊與 /app 頁面組裝路由) ===
 
