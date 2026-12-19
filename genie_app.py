@@ -1,5 +1,6 @@
-# === START: genie_app.py (第 1 段 - 藍圖設定、PIN 驗證與對齊 Genie 8 張真實分頁讀取) ===
+# === START: genie_app.py (第 1 段 - 藍圖設定、PIN 驗證與對齊 Genie 8 張分頁完整欄位讀取) ===
 import os
+import re
 import json
 from flask import Blueprint, request, jsonify, redirect, Response
 from shared_core import (
@@ -24,6 +25,16 @@ def _check_genie_pin(req):
     if not provided_pin:
         provided_pin = req.args.get("pin", "").strip()
     return provided_pin == expected_pin
+
+def _clean_time_str(val):
+    s = str(val or "").strip()
+    m = re.search(r"T(\d{2}:\d{2})", s)
+    if m:
+        return m.group(1)
+    m2 = re.search(r"(\d{1,2}:\d{2})", s)
+    if m2:
+        return m2.group(1).zfill(5)
+    return ""
 
 def _rows_to_dicts(values, sheet_name):
     if not values or len(values) < 2:
@@ -97,92 +108,115 @@ def genie_dash():
     for r in reversed(_rows_to_dicts(sheets.get("accounting", []), "accounting")):
         if not r.get("項目") and not r.get("日期"):
             continue
-        pay_way = r.get("付款方式") or ""
-        qty = r.get("數量") or ""
-        note_parts = [p for p in [f"x{qty}" if qty else "", pay_way] if p]
+        d_str = str(r.get("日期") or "")[:10]
+        cat_s = str(r.get("消費類別") or "")
+        item_s = str(r.get("項目") or "")
+        qty_s = r.get("數量") if r.get("數量") != "" else 1
+        unit_p = r.get("單價") if r.get("單價") != "" else 0
+        tot_a = r.get("總金額") if r.get("總金額") != "" else unit_p
+        pay_s = str(r.get("付款方式") or "")
         records.append({
             "row_id": r["row_id"],
             "category": "accounting",
             "cat_label": "💰 記帳",
-            "date": str(r.get("日期") or "")[:10],
-            "item": str(r.get("項目") or ""),
-            "amount": r.get("總金額") or r.get("單價") or 0,
-            "sub_cat": str(r.get("消費類別") or ""),
-            "note": " · ".join(note_parts),
-            "star": False
+            "date": d_str,
+            "item": item_s,
+            "amount": tot_a,
+            "sub_cat": cat_s,
+            "note": f"數量:{qty_s}" + (f" · {pay_s}" if pay_s else ""),
+            "fields": {
+                "date": d_str, "sub_cat": cat_s, "item": item_s,
+                "qty": qty_s, "unit_price": unit_p, "amount": tot_a, "payment": pay_s
+            }
         })
 
     for r in reversed(_rows_to_dicts(sheets.get("intake", []), "intake")):
         if not r.get("進食物"):
             continue
-        nutri = []
-        if r.get("份量"):
-            nutri.append(str(r["份量"]))
-        if r.get("蛋白質"):
-            nutri.append(f"蛋:{r['蛋白質']}")
-        if r.get("熱量"):
-            nutri.append(str(r["熱量"]))
+        d_str = str(r.get("日期") or "")[:10]
+        t_str = _clean_time_str(r.get("時間"))
+        food_s = str(r.get("進食物") or "")
+        portion_s = str(r.get("份量") or "")
+        prot_s = str(r.get("蛋白質") or "")
+        iron_s = str(r.get("鐵質") or "")
+        kcal_s = str(r.get("熱量") or "")
+        nutri = [x for x in [portion_s, f"蛋:{prot_s}" if prot_s else "", f"鐵:{iron_s}" if iron_s else "", kcal_s] if x]
         records.append({
             "row_id": r["row_id"],
             "category": "intake",
             "cat_label": "🍽️ 飲食",
-            "date": str(r.get("日期") or "")[:10],
-            "item": str(r.get("進食物") or ""),
+            "date": d_str,
+            "item": food_s,
             "amount": 0,
-            "sub_cat": str(r.get("時間") or "")[:5],
+            "sub_cat": t_str,
             "note": " · ".join(nutri),
-            "star": False
+            "fields": {
+                "date": d_str, "time": t_str, "item": food_s,
+                "portion": portion_s, "protein": prot_s, "iron": iron_s, "kcal": kcal_s
+            }
         })
 
     for r in reversed(_rows_to_dicts(sheets.get("Inventory", []), "Inventory")):
         if not r.get("項目"):
             continue
-        brand = str(r.get("牌子") or "")
-        delta = str(r.get("出入庫數量") or "")
-        unit = str(r.get("單位") or "")
-        rem = str(r.get("剩餘") or "")
-        note_txt = f"{brand} ({delta}{unit}, 剩:{rem}{unit})".strip()
+        d_str = str(r.get("日期") or "")[:10]
+        item_s = str(r.get("項目") or "")
+        brand_s = str(r.get("牌子") or "")
+        delta_s = r.get("出入庫數量") if r.get("出入庫數量") != "" else 0
+        unit_s = str(r.get("單位") or "")
+        rem_s = r.get("剩餘") if r.get("剩餘") != "" else ""
         records.append({
             "row_id": r["row_id"],
             "category": "inventory",
             "cat_label": "📦 庫存",
-            "date": str(r.get("日期") or "")[:10],
-            "item": str(r.get("項目") or ""),
+            "date": d_str,
+            "item": item_s,
             "amount": 0,
-            "sub_cat": brand or "庫存",
-            "note": note_txt,
-            "star": False
+            "sub_cat": brand_s or "庫存",
+            "note": f"{delta_s}{unit_s}" + (f" (剩:{rem_s}{unit_s})" if rem_s != "" else ""),
+            "fields": {
+                "date": d_str, "item": item_s, "brand": brand_s,
+                "qty": delta_s, "unit": unit_s, "remain": rem_s
+            }
         })
 
     for r in reversed(_rows_to_dicts(sheets.get("medical record", []), "medical record")):
         if not r.get("項目"):
             continue
+        d_str = str(r.get("日期") or "")[:10]
+        cat_s = str(r.get("類別") or "")
+        item_s = str(r.get("項目") or "")
+        val_s = str(r.get("數值") or "")
         records.append({
             "row_id": r["row_id"],
             "category": "health",
             "cat_label": "❤️ 健康",
-            "date": str(r.get("日期") or "")[:10],
-            "item": f"{r.get('項目')}: {r.get('數值') or ''}",
+            "date": d_str,
+            "item": f"{item_s}: {val_s}",
             "amount": 0,
-            "sub_cat": str(r.get("類別") or ""),
+            "sub_cat": cat_s,
             "note": "",
-            "star": False
+            "fields": {"date": d_str, "sub_cat": cat_s, "item": item_s, "value": val_s}
         })
 
     for r in reversed(_rows_to_dicts(sheets.get("skincare", []), "skincare")):
         if not r.get("使用產品") and not r.get("使用儀器mode"):
             continue
-        prod = str(r.get("使用產品") or r.get("使用儀器mode") or "")
+        d_str = str(r.get("日期") or "")[:10]
+        ampm_s = str(r.get("早/晚") or "")
+        prod_s = str(r.get("使用產品") or "")
+        mode_s = str(r.get("使用儀器mode") or "")
+        cond_s = str(r.get("皮膚狀況") or "")
         records.append({
             "row_id": r["row_id"],
             "category": "skincare",
             "cat_label": "✨ 護膚",
-            "date": str(r.get("日期") or "")[:10],
-            "item": prod,
+            "date": d_str,
+            "item": prod_s or mode_s,
             "amount": 0,
-            "sub_cat": str(r.get("早/晚") or ""),
-            "note": str(r.get("皮膚狀況") or ""),
-            "star": False
+            "sub_cat": ampm_s,
+            "note": cond_s,
+            "fields": {"date": d_str, "ampm": ampm_s, "product": prod_s, "mode": mode_s, "condition": cond_s}
         })
 
     records.sort(key=lambda x: x.get("date") or "", reverse=True)
@@ -234,11 +268,10 @@ def genie_dash():
         "tags": tags,
         "settings": {}
     })
-# === END: genie_app.py (第 1 段 - 藍圖設定、PIN 驗證與對齊 Genie 8 張真實分頁讀取) ===
+# === END: genie_app.py (第 1 段 - 藍圖設定、PIN 驗證與對齊 Genie 8 張分頁完整欄位讀取) ===
 
 
-
-# === START: genie_app.py (第 2A 段 - AI 多筆拆解、批量寫入與修改已讀取紀錄 API) ===
+# === START: genie_app.py (第 2A 段 - AI 多筆拆解、批量寫入、獨立欄位編輯與刪除 API) ===
 def _update_row_by_id(row_id, new_cells):
     if not row_id or ":" not in str(row_id):
         return {"ok": False, "error": "Invalid row_id"}
@@ -249,6 +282,8 @@ def _update_row_by_id(row_id, new_cells):
         return {"ok": False, "error": "Row not found"}
     cur = list(values[row_index - 1])
     for i, val in enumerate(new_cells):
+        if val is None:
+            continue
         if i < len(cur):
             cur[i] = val
         else:
@@ -307,24 +342,42 @@ def genie_record():
     body = request.get_json(silent=True) or {}
     sub = body.get("sub_action")
 
+    if sub == "delete_record":
+        row_id = str(body.get("row_id") or "")
+        if ":" not in row_id:
+            return jsonify({"ok": False, "error": "Invalid row_id"}), 400
+        sheet, idx_str = row_id.split(":", 1)
+        res = genie_gas.post_json({"sheet": sheet, "action": "delete", "row_index": int(idx_str)})
+        return jsonify({"ok": True, "res": res})
+
     if sub == "edit_record":
         row_id = str(body.get("row_id") or "")
         sheet = row_id.split(":", 1)[0] if ":" in row_id else ""
-        date_s = str(body.get("date") or get_hk_date_str())
-        item_s = str(body.get("item") or "")
-        sub_s = str(body.get("sub_cat") or "")
-        amt_s = body.get("amount") or 0
-        note_s = str(body.get("note") or "")
+        f = body.get("fields") or {}
         if sheet == "accounting":
-            res = _update_row_by_id(row_id, [date_s, sub_s, item_s, 1, amt_s, amt_s, note_s])
+            res = _update_row_by_id(row_id, [
+                f.get("date", ""), f.get("sub_cat", ""), f.get("item", ""),
+                f.get("qty", 1), f.get("unit_price", 0), f.get("amount", 0), f.get("payment", "")
+            ])
         elif sheet == "intake":
-            res = _update_row_by_id(row_id, [date_s, get_hk_time_str(), item_s, sub_s, note_s])
+            res = _update_row_by_id(row_id, [
+                f.get("date", ""), f.get("time", ""), f.get("item", ""),
+                f.get("portion", ""), f.get("protein", ""), f.get("iron", ""), f.get("kcal", "")
+            ])
         elif sheet == "Inventory":
-            res = _update_row_by_id(row_id, [date_s, item_s, sub_s, amt_s, note_s])
+            res = _update_row_by_id(row_id, [
+                f.get("date", ""), f.get("item", ""), f.get("brand", ""),
+                f.get("qty", 0), f.get("unit", ""), f.get("remain", "")
+            ])
         elif sheet == "medical record":
-            res = _update_row_by_id(row_id, [date_s, sub_s, item_s, note_s])
+            res = _update_row_by_id(row_id, [
+                f.get("date", ""), f.get("sub_cat", ""), f.get("item", ""), f.get("value", "")
+            ])
         elif sheet == "skincare":
-            res = _update_row_by_id(row_id, [date_s, sub_s, item_s, "", note_s])
+            res = _update_row_by_id(row_id, [
+                f.get("date", ""), f.get("ampm", ""), f.get("product", ""),
+                f.get("mode", ""), f.get("condition", "")
+            ])
         else:
             return jsonify({"ok": False, "error": "未知工作表"}), 400
         return jsonify({"ok": True, "res": res})
@@ -369,7 +422,8 @@ def genie_record():
         genie_gas.post_json({"sheet": sheet_name, "action": "append", "rows": rows})
 
     return jsonify({"ok": True, "saved_count": sum(len(v) for v in grouped.values())})
-# === END: genie_app.py (第 2A 段 - AI 多筆拆解、批量寫入與修改已讀取紀錄 API) ===
+# === END: genie_app.py (第 2A 段 - AI 多筆拆解、批量寫入、獨立欄位編輯與刪除 API) ===
+
 
 
 # === START: genie_app.py (第 2B 段 - Tags 增刪改、To-Do、Project 與 Chat API) ===
@@ -601,25 +655,19 @@ GENIE_HTML_TOP = r"""<body>
 # === END: genie_app.py (第 4 段 - PIN 驗證彈窗、Core 設定彈窗、Tag 管理彈窗與頂部導航列) ===
 
 
-# === START: genie_app.py (第 5 段 - 極簡 Record 介面與純文字多行預覽框 HTML) ===
+# === START: genie_app.py (第 5 段 - Record 極簡介面與動態獨立欄位編輯刪除彈窗 HTML) ===
 GENIE_HTML_RECORD = r"""<div id="editRecMask" class="modal-mask hidden">
   <div class="modal-box" style="max-width:440px;">
-    <div style="font-size:16px;font-weight:800;margin-bottom:10px;">✏️ 修改紀錄內容</div>
+    <div style="font-size:16px;font-weight:800;margin-bottom:10px;" id="editModalTitle">✏️ 修改紀錄內容</div>
     <input type="hidden" id="editRowId">
-    <div class="row">
-      <input type="date" id="editRecDate">
-      <input type="text" id="editRecSub" placeholder="類別 / 份量 / 牌子 / 早晚">
-    </div>
-    <div class="row">
-      <input type="text" id="editRecItem" placeholder="項目 / 食物 / 指標">
-      <input type="text" id="editRecAmt" placeholder="金額 / 數量">
-    </div>
-    <div class="row">
-      <input type="text" id="editRecNote" placeholder="付款方式 / 營養 / 單位 / 數值">
-    </div>
-    <div class="row" style="margin-top:10px;margin-bottom:0;justify-content:flex-end;">
-      <button class="btn btn-sub btn-sm" onclick="closeEditModal()">取消</button>
-      <button class="btn btn-sm" style="background:var(--success);" onclick="saveEditedRecord()">儲存修改</button>
+    <input type="hidden" id="editCategory">
+    <div id="editDynamicFields"></div>
+    <div class="row" style="margin-top:12px;margin-bottom:0;justify-content:space-between;align-items:center;">
+      <button class="btn btn-danger btn-sm" onclick="deleteCurrentRecord()">🗑️ 刪除</button>
+      <div style="display:flex;gap:8px;">
+        <button class="btn btn-sub btn-sm" onclick="closeEditModal()">取消</button>
+        <button class="btn btn-sm" style="background:var(--success);" onclick="saveEditedRecord()">儲存修改</button>
+      </div>
     </div>
   </div>
 </div>
@@ -664,8 +712,7 @@ GENIE_HTML_RECORD = r"""<div id="editRecMask" class="modal-mask hidden">
     </div>
   </div>
 """
-# === END: genie_app.py (第 5 段 - 極簡 Record 介面與純文字多行預覽框 HTML) ===
-
+# === END: genie_app.py (第 5 段 - Record 極簡介面與動態獨立欄位編輯刪除彈窗 HTML) ===
 
 
 
@@ -962,7 +1009,7 @@ async function loadDash(force = false) {
 # === END: genie_app.py (第 7 段 - 前端 JS 核心狀態、PIN 驗證與分類摺疊 Tag 快捷) ===
 
 
-# === START: genie_app.py (第 8 段 - 前端 JS 多筆純文字預覽、批量寫入與編輯舊紀錄) ===
+# === START: genie_app.py (第 8A 段 - 前端 JS 多筆純文字預覽與批量寫入) ===
 GENIE_JS_RECORD = r"""
 let PARSED_ITEMS = [];
 
@@ -977,50 +1024,26 @@ function formatItemsToLines(items) {
   return items.map(it => {
     const c = it.category || "accounting";
     const d = it.date || new Date().toISOString().slice(0, 10);
-    if (c === "intake") {
-      return `[intake] ${d} | ${it.item || ""} | ${it.sub_cat || "1份"} | 蛋:${it.protein || ""} | 鐵:${it.iron || ""} | ${it.kcal || ""}`;
-    }
-    if (c === "inventory") {
-      return `[inventory] ${d} | ${it.item || ""} | ${it.sub_cat || ""} | ${it.qty || 1} | ${it.note || "件"}`;
-    }
-    if (c === "health") {
-      return `[health] ${d} | ${it.item || ""} | ${it.sub_cat || "Body Measurement"} | ${it.note || ""}`;
-    }
-    if (c === "skincare") {
-      return `[skincare] ${d} | ${it.item || ""} | ${it.sub_cat || "晚"} | ${it.note || ""}`;
-    }
+    if (c === "intake") return `[intake] ${d} | ${it.item || ""} | ${it.sub_cat || "1份"} | 蛋:${it.protein || ""} | 鐵:${it.iron || ""} | ${it.kcal || ""}`;
+    if (c === "inventory") return `[inventory] ${d} | ${it.item || ""} | ${it.sub_cat || ""} | ${it.qty || 1} | ${it.note || "件"}`;
+    if (c === "health") return `[health] ${d} | ${it.item || ""} | ${it.sub_cat || "Body Measurement"} | ${it.note || ""}`;
+    if (c === "skincare") return `[skincare] ${d} | ${it.item || ""} | ${it.sub_cat || "晚"} | ${it.note || ""}`;
     return `[accounting] ${d} | ${it.item || ""} | ${it.sub_cat || "食"} | ${it.amount || 0} | ${it.note || "八達通"}`;
   }).join("\n");
 }
 
 function parseLinesToItems(rawText) {
-  const lines = rawText.split("\n").map(l => l.trim()).filter(Boolean);
-  return lines.map(line => {
+  return rawText.split("\n").map(l => l.trim()).filter(Boolean).map(line => {
     const m = line.match(/^\[([a-zA-Z]+)\]\s*([^|]+)\|(.*)$/);
-    if (!m) {
-      return { category: "accounting", date: new Date().toISOString().slice(0, 10), item: line, amount: 0 };
-    }
+    if (!m) return { category: "accounting", date: new Date().toISOString().slice(0, 10), item: line, amount: 0 };
     const cat = m[1].trim().toLowerCase();
     const date = m[2].trim();
-    const parts = m[3].split("|").map(p => p.trim());
-    if (cat === "intake") {
-      return {
-        category: "intake", date, item: parts[0] || "", sub_cat: parts[1] || "1份",
-        protein: (parts[2] || "").replace(/^蛋:/, ""),
-        iron: (parts[3] || "").replace(/^鐵:/, ""),
-        kcal: parts[4] || ""
-      };
-    }
-    if (cat === "inventory") {
-      return { category: "inventory", date, item: parts[0] || "", sub_cat: parts[1] || "", qty: Number(parts[2] || 1), note: parts[3] || "件" };
-    }
-    if (cat === "health") {
-      return { category: "health", date, item: parts[0] || "", sub_cat: parts[1] || "Body Measurement", note: parts[2] || "" };
-    }
-    if (cat === "skincare") {
-      return { category: "skincare", date, item: parts[0] || "", sub_cat: parts[1] || "晚", note: parts[2] || "" };
-    }
-    return { category: "accounting", date, item: parts[0] || "", sub_cat: parts[1] || "食", amount: Number(parts[2] || 0), note: parts[3] || "八達通" };
+    const p = m[3].split("|").map(x => x.trim());
+    if (cat === "intake") return { category: "intake", date, item: p[0] || "", sub_cat: p[1] || "1份", protein: (p[2] || "").replace(/^蛋:/, ""), iron: (p[3] || "").replace(/^鐵:/, ""), kcal: p[4] || "" };
+    if (cat === "inventory") return { category: "inventory", date, item: p[0] || "", sub_cat: p[1] || "", qty: Number(p[2] || 1), note: p[3] || "件" };
+    if (cat === "health") return { category: "health", date, item: p[0] || "", sub_cat: p[1] || "Body Measurement", note: p[2] || "" };
+    if (cat === "skincare") return { category: "skincare", date, item: p[0] || "", sub_cat: p[1] || "晚", note: p[2] || "" };
+    return { category: "accounting", date, item: p[0] || "", sub_cat: p[1] || "食", amount: Number(p[2] || 0), note: p[3] || "八達通" };
   });
 }
 
@@ -1029,49 +1052,34 @@ async function aiParseInput() {
   if (!text) return alert("請先輸入內容");
   setSync("解析中...");
   try {
-    const res = await fetch(BASE_PATH + "/api/parse", {
-      method: "POST",
-      headers: apiHeaders(),
-      body: JSON.stringify({ text })
-    });
+    const res = await fetch(BASE_PATH + "/api/parse", { method: "POST", headers: apiHeaders(), body: JSON.stringify({ text }) });
     const out = await res.json();
-    if (!out.ok) {
-      setSync("解析失敗", false);
-      return alert(out.error || "解析失敗");
-    }
+    if (!out.ok) { setSync("解析失敗", false); return alert(out.error || "解析失敗"); }
     PARSED_ITEMS = out.items || [];
     document.getElementById("previewTitle").textContent = `📋 解析結果（共 ${PARSED_ITEMS.length} 項）`;
     document.getElementById("previewTextArea").value = formatItemsToLines(PARSED_ITEMS);
     document.getElementById("previewBox").classList.remove("hidden");
     setSync("已解析");
-  } catch (e) {
-    setSync("解析錯誤", false);
-  }
+  } catch (e) { setSync("解析錯誤", false); }
 }
 
 async function confirmSaveRecord() {
-  const raw = document.getElementById("previewTextArea").value.trim();
-  const items = parseLinesToItems(raw);
+  const items = parseLinesToItems(document.getElementById("previewTextArea").value.trim());
   if (!items.length) return alert("預覽內容不能為空");
   setSync("寫入中...");
   try {
-    const res = await fetch(BASE_PATH + "/api/record", {
-      method: "POST",
-      headers: apiHeaders(),
-      body: JSON.stringify({ items })
-    });
+    const res = await fetch(BASE_PATH + "/api/record", { method: "POST", headers: apiHeaders(), body: JSON.stringify({ items }) });
     const out = await res.json();
-    if (!out.ok) {
-      setSync("寫入失敗", false);
-      return alert(out.error || "寫入失敗");
-    }
+    if (!out.ok) { setSync("寫入失敗", false); return alert(out.error || "寫入失敗"); }
     clearPreviewBox();
     await loadDash(true);
-  } catch (e) {
-    setSync("連線失敗", false);
-  }
+  } catch (e) { setSync("連線失敗", false); }
 }
+# === END: genie_app.py (第 8A 段 - 前端 JS 多筆純文字預覽與批量寫入) ===
 
+
+# === START: genie_app.py (第 8B 段 - 前端 JS 獨立欄位編輯、刪除與近期紀錄渲染) ===
+GENIE_JS_RECORD_LIST = r"""
 function filterRecords(type, btn) {
   CURRENT_FILTER = type;
   document.querySelectorAll("#recFilterGroup .pill").forEach(p => p.classList.remove("active"));
@@ -1082,37 +1090,53 @@ function filterRecords(type, btn) {
 function openEditModal(idx) {
   const r = (DASH_DATA.records || [])[idx];
   if (!r) return;
+  const f = r.fields || {};
+  const cat = r.category || "accounting";
   document.getElementById("editRowId").value = r.row_id || "";
-  document.getElementById("editRecDate").value = (r.date || "").slice(0, 10);
-  document.getElementById("editRecSub").value = r.sub_cat || "";
-  document.getElementById("editRecItem").value = r.item || "";
-  document.getElementById("editRecAmt").value = r.amount || "";
-  document.getElementById("editRecNote").value = r.note || "";
+  document.getElementById("editCategory").value = cat;
+  document.getElementById("editModalTitle").textContent = `✏️ 修改紀錄（${r.cat_label || cat}）`;
+  const box = document.getElementById("editDynamicFields");
+
+  if (cat === "accounting") {
+    box.innerHTML = `<div class="row"><input type="date" id="ef_date" value="${f.date || ""}"><input type="text" id="ef_sub_cat" placeholder="消費類別" value="${f.sub_cat || ""}"></div><div class="row"><input type="text" id="ef_item" placeholder="項目名稱" value="${f.item || ""}"></div><div class="row"><input type="number" id="ef_qty" placeholder="數量" value="${f.qty ?? 1}"><input type="number" id="ef_unit_price" placeholder="單價" value="${f.unit_price ?? 0}"><input type="number" id="ef_amount" placeholder="總金額" value="${f.amount ?? 0}"></div><div class="row"><input type="text" id="ef_payment" placeholder="付款方式" value="${f.payment || ""}"></div>`;
+  } else if (cat === "intake") {
+    box.innerHTML = `<div class="row"><input type="date" id="ef_date" value="${f.date || ""}"><input type="text" id="ef_time" placeholder="時間 HH:MM" value="${f.time || ""}"></div><div class="row"><input type="text" id="ef_item" placeholder="進食物" value="${f.item || ""}"><input type="text" id="ef_portion" placeholder="份量" value="${f.portion || ""}" style="max-width:120px;"></div><div class="row"><input type="text" id="ef_protein" placeholder="蛋白質" value="${f.protein || ""}"><input type="text" id="ef_iron" placeholder="鐵質" value="${f.iron || ""}"><input type="text" id="ef_kcal" placeholder="熱量" value="${f.kcal || ""}"></div>`;
+  } else if (cat === "inventory") {
+    box.innerHTML = `<div class="row"><input type="date" id="ef_date" value="${f.date || ""}"><input type="text" id="ef_brand" placeholder="牌子" value="${f.brand || ""}"></div><div class="row"><input type="text" id="ef_item" placeholder="項目" value="${f.item || ""}"></div><div class="row"><input type="number" id="ef_qty" placeholder="出入庫數量" value="${f.qty ?? 0}"><input type="text" id="ef_unit" placeholder="單位" value="${f.unit || ""}"><input type="number" id="ef_remain" placeholder="剩餘" value="${f.remain ?? ""}"></div>`;
+  } else if (cat === "health") {
+    box.innerHTML = `<div class="row"><input type="date" id="ef_date" value="${f.date || ""}"><input type="text" id="ef_sub_cat" placeholder="類別" value="${f.sub_cat || ""}"></div><div class="row"><input type="text" id="ef_item" placeholder="項目" value="${f.item || ""}"><input type="text" id="ef_value" placeholder="數值" value="${f.value || ""}"></div>`;
+  } else {
+    box.innerHTML = `<div class="row"><input type="date" id="ef_date" value="${f.date || ""}"><input type="text" id="ef_ampm" placeholder="早/晚" value="${f.ampm || ""}"></div><div class="row"><input type="text" id="ef_product" placeholder="使用產品" value="${f.product || ""}"><input type="text" id="ef_mode" placeholder="儀器mode" value="${f.mode || ""}"></div><div class="row"><input type="text" id="ef_condition" placeholder="皮膚狀況" value="${f.condition || ""}"></div>`;
+  }
   document.getElementById("editRecMask").classList.remove("hidden");
 }
 
-function closeEditModal() {
-  document.getElementById("editRecMask").classList.add("hidden");
-}
+function closeEditModal() { document.getElementById("editRecMask").classList.add("hidden"); }
 
 async function saveEditedRecord() {
-  const payload = {
-    sub_action: "edit_record",
-    row_id: document.getElementById("editRowId").value,
-    date: document.getElementById("editRecDate").value,
-    sub_cat: document.getElementById("editRecSub").value.trim(),
-    item: document.getElementById("editRecItem").value.trim(),
-    amount: document.getElementById("editRecAmt").value.trim(),
-    note: document.getElementById("editRecNote").value.trim()
-  };
-  setSync("更新紀錄...");
-  const res = await fetch(BASE_PATH + "/api/record", {
-    method: "POST",
-    headers: apiHeaders(),
-    body: JSON.stringify(payload)
-  });
+  const cat = document.getElementById("editCategory").value;
+  const g = id => (document.getElementById(id) ? document.getElementById(id).value.trim() : "");
+  let fields = {};
+  if (cat === "accounting") fields = { date: g("ef_date"), sub_cat: g("ef_sub_cat"), item: g("ef_item"), qty: Number(g("ef_qty") || 1), unit_price: Number(g("ef_unit_price") || 0), amount: Number(g("ef_amount") || 0), payment: g("ef_payment") };
+  else if (cat === "intake") fields = { date: g("ef_date"), time: g("ef_time"), item: g("ef_item"), portion: g("ef_portion"), protein: g("ef_protein"), iron: g("ef_iron"), kcal: g("ef_kcal") };
+  else if (cat === "inventory") fields = { date: g("ef_date"), item: g("ef_item"), brand: g("ef_brand"), qty: Number(g("ef_qty") || 0), unit: g("ef_unit"), remain: g("ef_remain") };
+  else if (cat === "health") fields = { date: g("ef_date"), sub_cat: g("ef_sub_cat"), item: g("ef_item"), value: g("ef_value") };
+  else fields = { date: g("ef_date"), ampm: g("ef_ampm"), product: g("ef_product"), mode: g("ef_mode"), condition: g("ef_condition") };
+
+  setSync("更新中...");
+  const res = await fetch(BASE_PATH + "/api/record", { method: "POST", headers: apiHeaders(), body: JSON.stringify({ sub_action: "edit_record", row_id: document.getElementById("editRowId").value, fields }) });
   const out = await res.json();
   if (!out.ok) return alert(out.error || "更新失敗");
+  closeEditModal();
+  await loadDash(true);
+}
+
+async function deleteCurrentRecord() {
+  if (!confirm("確定要永久刪除這筆紀錄？")) return;
+  setSync("刪除中...");
+  const res = await fetch(BASE_PATH + "/api/record", { method: "POST", headers: apiHeaders(), body: JSON.stringify({ sub_action: "delete_record", row_id: document.getElementById("editRowId").value }) });
+  const out = await res.json();
+  if (!out.ok) return alert(out.error || "刪除失敗");
   closeEditModal();
   await loadDash(true);
 }
@@ -1122,30 +1146,15 @@ function renderRecords() {
   const all = (DASH_DATA.records || []).map((r, i) => ({ ...r, _origIdx: i }));
   const filtered = all.filter(r => CURRENT_FILTER === "all" || r.category === CURRENT_FILTER);
   document.getElementById("recCount").textContent = filtered.length + " 筆";
-  if (!filtered.length) {
-    listEl.innerHTML = '<div class="muted">暫無符合條件的紀錄</div>';
-    return;
-  }
+  if (!filtered.length) { listEl.innerHTML = '<div class="muted">暫無符合條件的紀錄</div>'; return; }
   listEl.innerHTML = filtered.slice(0, 45).map(r => {
     const amt = Number(r.amount || 0);
     const amtText = amt ? "$" + amt.toLocaleString() : "";
-    return `<div class="list-item">
-      <div style="flex:1;">
-        <div style="font-weight:700;font-size:14px;">
-          <span class="badge">${r.cat_label || r.category}</span> ${r.item || ""}
-        </div>
-        <div class="muted" style="margin-top:3px;">${r.date || ""} ${r.sub_cat ? "· " + r.sub_cat : ""} ${r.note ? "· " + r.note : ""}</div>
-      </div>
-      <div style="display:flex;align-items:center;gap:6px;">
-        <span style="font-weight:700;font-size:14px;">${amtText}</span>
-        <button class="icon-btn" style="padding:3px 7px;" onclick="openEditModal(${r._origIdx})">✏️</button>
-      </div>
-    </div>`;
+    return `<div class="list-item"><div style="flex:1;"><div style="font-weight:700;font-size:14px;"><span class="badge">${r.cat_label || r.category}</span> ${r.item || ""}</div><div class="muted" style="margin-top:3px;">${r.date || ""} ${r.sub_cat ? "· " + r.sub_cat : ""} ${r.note ? "· " + r.note : ""}</div></div><div style="display:flex;align-items:center;gap:6px;"><span style="font-weight:700;font-size:14px;">${amtText}</span><button class="icon-btn" style="padding:3px 7px;" onclick="openEditModal(${r._origIdx})">✏️</button></div></div>`;
   }).join("");
 }
 """
-# === END: genie_app.py (第 8 段 - 前端 JS 多筆純文字預覽、批量寫入與編輯舊紀錄) ===
-
+# === END: genie_app.py (第 8B 段 - 前端 JS 獨立欄位編輯、刪除與近期紀錄渲染) ===
 
 
 
@@ -1285,6 +1294,7 @@ async function saveCoreSettings() {
 """
 # === END: genie_app.py (第 9 段 - 前端 JS 對話、To-Do、Project 與 Core 設定儲存) ===
 
+
 # === START: genie_app.py (第 10 段 - 前端初始化與 /app 頁面組裝路由) ===
 GENIE_JS_INIT = r"""
 document.addEventListener("DOMContentLoaded", () => {
@@ -1310,9 +1320,9 @@ def genie_app_page():
         + GENIE_HTML_TABS
         + GENIE_JS_CORE
         + GENIE_JS_RECORD
+        + GENIE_JS_RECORD_LIST
         + GENIE_JS_FEATURES
         + GENIE_JS_INIT
     )
     return Response(full_html, mimetype="text/html")
 # === END: genie_app.py (第 10 段 - 前端初始化與 /app 頁面組裝路由) ===
-
