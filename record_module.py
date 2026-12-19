@@ -60,7 +60,23 @@ def build_records_context(records, limit=80):
     return "\n".join(lines)
 # === END: record_module.py (第 1 段 - 共用智慧一句寫入與查詢過往紀錄 AI 核心引擎) ===
 
-# === START: record_module.py (第 2 段 - 共用智慧輸入與預覽/查詢雙模式前端 JS 與小標題表單工具) ===
+# === START: record_module.py (第 2 段 - 共用雙模式預覽、小標題修改彈窗與數量單價總金額互算) ===
+EDIT_MODAL_HTML = r'''<div id="editRecMask" class="modal-mask hidden">
+  <div class="modal-box" style="max-width:440px;">
+    <div style="font-size:16px;font-weight:800;margin-bottom:10px;" id="editModalTitle">✏️ 修改紀錄內容</div>
+    <input type="hidden" id="editRowId">
+    <input type="hidden" id="editCategory">
+    <div id="editDynamicFields"></div>
+    <div class="row" style="margin-top:12px;margin-bottom:0;justify-content:space-between;align-items:center;">
+      <button class="btn btn-danger btn-sm" onclick="deleteCurrentRecord()">🗑️ 刪除</button>
+      <div style="display:flex;gap:8px;">
+        <button class="btn btn-sub btn-sm" onclick="closeEditModal()">取消</button>
+        <button class="btn btn-sm" style="background:var(--success);" onclick="saveEditedRecord()">儲存修改</button>
+      </div>
+    </div>
+  </div>
+</div>'''
+
 RECORD_JS_COMMON = r'''
 let PARSED_ITEMS = [];
 
@@ -75,6 +91,48 @@ function clearPreviewBox() {
 
 function labeledField(label, inputHtml) {
   return '<div style="flex:1;min-width:0;"><div class="muted" style="font-size:11px;margin-bottom:3px;font-weight:600;">' + label + '</div>' + inputHtml + '</div>';
+}
+
+function syncQtyPriceTotal(changed) {
+  const qEl = document.getElementById("ef_qty");
+  const uEl = document.getElementById("ef_unit_price");
+  const aEl = document.getElementById("ef_amount");
+  if (!qEl || !uEl || !aEl) return;
+  const q = parseFloat(qEl.value) || 0;
+  const u = parseFloat(uEl.value) || 0;
+  const a = parseFloat(aEl.value) || 0;
+
+  if (changed === "qty" || changed === "unit_price") {
+    if (q > 0 && u > 0) {
+      aEl.value = Number((q * u).toFixed(2));
+    } else if (changed === "qty" && q > 0 && a > 0 && u === 0) {
+      uEl.value = Number((a / q).toFixed(2));
+    }
+  } else if (changed === "amount") {
+    if (q > 0 && a > 0) {
+      uEl.value = Number((a / q).toFixed(2));
+    }
+  }
+}
+
+function renderLabeledSchema(schemaRows, fields) {
+  return schemaRows.map(rowSpec => {
+    const cols = rowSpec.map(col => {
+      const key = col[0], label = col[1], type = col[2] || "text";
+      const val = fields[key] !== undefined && fields[key] !== null ? fields[key] : "";
+      let extra = "";
+      if (key === "qty" || key === "unit_price" || key === "amount") {
+        extra = ' oninput="syncQtyPriceTotal(\'' + key + '\')"';
+      }
+      return labeledField(label, '<input type="' + type + '" id="ef_' + key + '" value="' + String(val).replace(/"/g, "&quot;") + '"' + extra + '>');
+    }).join("");
+    return '<div class="row">' + cols + '</div>';
+  }).join("");
+}
+
+function closeEditModal() {
+  const m = document.getElementById("editRecMask");
+  if (m) m.classList.add("hidden");
 }
 
 async function aiParseInput() {
@@ -144,6 +202,6 @@ async function confirmSaveRecord() {
   }
 }
 '''
-# === END: record_module.py (第 2 段 - 共用智慧輸入與預覽/查詢雙模式前端 JS 與小標題表單工具) ===
+# === END: record_module.py (第 2 段 - 共用雙模式預覽、小標題修改彈窗與數量單價總金額互算) ===
 
 
