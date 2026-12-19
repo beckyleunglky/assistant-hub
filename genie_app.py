@@ -601,8 +601,7 @@ GENIE_HTML_TOP = r"""<body>
 # === END: genie_app.py (第 4 段 - PIN 驗證彈窗、Core 設定彈窗、Tag 管理彈窗與頂部導航列) ===
 
 
-
-# === START: genie_app.py (第 5 段 - Record 多筆文字預覽框與編輯舊紀錄彈窗 HTML) ===
+# === START: genie_app.py (第 5 段 - 極簡 Record 介面與純文字多行預覽框 HTML) ===
 GENIE_HTML_RECORD = r"""<div id="editRecMask" class="modal-mask hidden">
   <div class="modal-box" style="max-width:440px;">
     <div style="font-size:16px;font-weight:800;margin-bottom:10px;">✏️ 修改紀錄內容</div>
@@ -628,17 +627,9 @@ GENIE_HTML_RECORD = r"""<div id="editRecMask" class="modal-mask hidden">
 <div class="container">
   <div id="page-record" class="page active">
     <div class="card">
-      <div class="card-title">
-        <span>✨ AI 智慧一句紀錄</span>
-        <select id="aiEngine" style="width:auto;padding:4px 8px;font-size:12px;">
-          <option value="gemini">Gemini</option>
-          <option value="groq">Groq</option>
-          <option value="openrouter">OpenRouter</option>
-        </select>
-      </div>
       <div id="tagBarWrap" style="margin-bottom:8px;">
         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
-          <span class="muted">🏷️ 常用字眼（點選分類展開）</span>
+          <span class="muted">🏷️ 常用字眼</span>
           <button class="btn btn-sub btn-sm" style="padding:3px 8px;font-size:11px;" onclick="toggleTagModal(true)">+ 管理 Tag</button>
         </div>
         <div class="pill-group" id="tagCatList" style="margin-bottom:6px;"></div>
@@ -646,17 +637,16 @@ GENIE_HTML_RECORD = r"""<div id="editRecMask" class="modal-mask hidden">
       </div>
       <textarea id="smartInput" placeholder="輸入內容..."></textarea>
       <div class="row" style="margin-top:8px;">
-        <button class="btn" style="flex:1;" onclick="aiParseInput()">AI 解析預覽</button>
-        <button class="btn btn-sub" onclick="openManualPreview()">手動填寫</button>
+        <button class="btn" style="flex:1;" onclick="aiParseInput()">解析預覽</button>
         <button class="btn btn-sub" onclick="clearPreviewBox()">清除</button>
       </div>
       <div id="previewBox" class="hidden" style="margin-top:12px;padding-top:12px;border-top:1px dashed var(--border);">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-          <span style="font-size:13px;font-weight:700;" id="previewTitle">📋 解析結果預覽（共 0 項）</span>
-          <span class="muted">可直接修改下方文字</span>
+          <span style="font-size:13px;font-weight:700;" id="previewTitle">📋 解析結果（共 0 項）</span>
+          <span class="muted">可直接改字</span>
         </div>
         <textarea id="previewTextArea" style="min-height:115px;font-size:13px;line-height:1.55;"></textarea>
-        <button class="btn" style="width:100%;margin-top:8px;background:var(--success);" onclick="confirmSaveRecord()">確認批量寫入 Google Sheet</button>
+        <button class="btn" style="width:100%;margin-top:8px;background:var(--success);" onclick="confirmSaveRecord()">確認寫入 Google Sheet</button>
       </div>
     </div>
 
@@ -674,7 +664,7 @@ GENIE_HTML_RECORD = r"""<div id="editRecMask" class="modal-mask hidden">
     </div>
   </div>
 """
-# === END: genie_app.py (第 5 段 - Record 多筆文字預覽框與編輯舊紀錄彈窗 HTML) ===
+# === END: genie_app.py (第 5 段 - 極簡 Record 介面與純文字多行預覽框 HTML) ===
 
 
 
@@ -972,8 +962,7 @@ async function loadDash(force = false) {
 # === END: genie_app.py (第 7 段 - 前端 JS 核心狀態、PIN 驗證與分類摺疊 Tag 快捷) ===
 
 
-
-# === START: genie_app.py (第 8 段 - 前端 JS 多筆文字預覽、批量寫入與編輯舊紀錄) ===
+# === START: genie_app.py (第 8 段 - 前端 JS 多筆純文字預覽、批量寫入與編輯舊紀錄) ===
 GENIE_JS_RECORD = r"""
 let PARSED_ITEMS = [];
 
@@ -1035,36 +1024,26 @@ function parseLinesToItems(rawText) {
   });
 }
 
-function openManualPreview() {
-  const today = new Date().toISOString().slice(0, 10);
-  const txt = document.getElementById("smartInput").value.trim() || "項目名稱";
-  PARSED_ITEMS = [{ category: "accounting", date: today, item: txt, sub_cat: "食", amount: 0, note: "八達通" }];
-  document.getElementById("previewTitle").textContent = "📋 手動編輯預覽（可複製多行）";
-  document.getElementById("previewTextArea").value = formatItemsToLines(PARSED_ITEMS);
-  document.getElementById("previewBox").classList.remove("hidden");
-}
-
 async function aiParseInput() {
   const text = document.getElementById("smartInput").value.trim();
-  const engine = document.getElementById("aiEngine").value;
   if (!text) return alert("請先輸入內容");
-  setSync("AI 解析中...");
+  setSync("解析中...");
   try {
     const res = await fetch(BASE_PATH + "/api/parse", {
       method: "POST",
       headers: apiHeaders(),
-      body: JSON.stringify({ text, engine })
+      body: JSON.stringify({ text })
     });
     const out = await res.json();
     if (!out.ok) {
       setSync("解析失敗", false);
-      return alert(out.error || "AI 解析失敗");
+      return alert(out.error || "解析失敗");
     }
     PARSED_ITEMS = out.items || [];
-    document.getElementById("previewTitle").textContent = `📋 解析結果預覽（共 ${PARSED_ITEMS.length} 項）`;
+    document.getElementById("previewTitle").textContent = `📋 解析結果（共 ${PARSED_ITEMS.length} 項）`;
     document.getElementById("previewTextArea").value = formatItemsToLines(PARSED_ITEMS);
     document.getElementById("previewBox").classList.remove("hidden");
-    setSync("已解析 (" + (out.engine || engine) + ")");
+    setSync("已解析");
   } catch (e) {
     setSync("解析錯誤", false);
   }
@@ -1074,7 +1053,7 @@ async function confirmSaveRecord() {
   const raw = document.getElementById("previewTextArea").value.trim();
   const items = parseLinesToItems(raw);
   if (!items.length) return alert("預覽內容不能為空");
-  setSync("批量寫入中...");
+  setSync("寫入中...");
   try {
     const res = await fetch(BASE_PATH + "/api/record", {
       method: "POST",
@@ -1165,7 +1144,8 @@ function renderRecords() {
   }).join("");
 }
 """
-# === END: genie_app.py (第 8 段 - 前端 JS 多筆文字預覽、批量寫入與編輯舊紀錄) ===
+# === END: genie_app.py (第 8 段 - 前端 JS 多筆純文字預覽、批量寫入與編輯舊紀錄) ===
+
 
 
 
