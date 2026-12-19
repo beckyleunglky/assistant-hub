@@ -1,15 +1,18 @@
 # === START: cal_module.py (共用 Google Calendar 日程讀取、新增與前端卡片模組) ===
 def fetch_cal_events(gas_client, days=14, use_cache=True):
     events = []
-    cal_res = gas_client.get_json({"action": "cal_list", "days": days}, use_cache=use_cache)
-    if isinstance(cal_res, dict) and cal_res.get("ok"):
-        for ev in cal_res.get("events", []):
-            events.append({
-                "id": ev.get("id") or "",
-                "title": ev.get("title") or "",
-                "start": str(ev.get("start") or "")[:16].replace("T", " "),
-                "desc": ev.get("desc") or ""
-            })
+    try:
+        cal_res = gas_client.post_json({"action": "cal_list", "days": days})
+        if isinstance(cal_res, dict) and cal_res.get("ok"):
+            for ev in cal_res.get("events", []):
+                events.append({
+                    "id": ev.get("id") or "",
+                    "title": ev.get("title") or "",
+                    "start": str(ev.get("start") or "")[:16].replace("T", " "),
+                    "desc": ev.get("desc") or ""
+                })
+    except Exception:
+        pass
     return events
 
 def handle_cal_action(gas_client, body):
@@ -72,5 +75,3 @@ function renderEvents() {
 }
 '''
 # === END: cal_module.py (共用 Google Calendar 日程讀取、新增與前端卡片模組) ===
-
-
