@@ -1,4 +1,4 @@
-# === START: ops_app.py (第 1 段 - 藍圖設定、PIN 驗證、PWA 與儀表板讀取 API) ===
+# === START: ops_app.py (第 1 段 - 藍圖設定、PIN 驗證與對齊 GAS_Ops 儀表板讀取) ===
 import os
 import json
 from flask import Blueprint, request, jsonify, redirect, Response
@@ -24,6 +24,20 @@ def _check_ops_pin(req):
     if not provided_pin:
         provided_pin = req.args.get("pin", "").strip()
     return provided_pin == expected_pin
+
+def _rows_to_dicts(values, sheet_name):
+    if not values or len(values) < 2:
+        return []
+    headers = [str(h).strip() for h in values[0]]
+    items = []
+    for idx, row in enumerate(values[1:], start=2):
+        row_obj = {"row_id": f"{sheet_name}:{idx}", "_row_index": idx, "_sheet": sheet_name}
+        for col_i, h in enumerate(headers):
+            val = row[col_i] if col_i < len(row) else ""
+            row_obj[h] = val
+            row_obj[h.lower()] = val
+        items.append(row_obj)
+    return items
 
 @ops_bp.route("/")
 def ops_root():
@@ -64,15 +78,111 @@ def ops_dash():
     if force:
         ops_gas.clear_cache()
 
-    res = ops_gas.call("get_dashboard", use_cache=not force)
-    if not res.get("ok"):
-        return jsonify({"ok": False, "error": res.get("error", "讀取 Ops 試算表失敗")}), 500
+    if not ops_gas.url:
+        return jsonify({"ok": False, "error": "Missing OPS_GAS_URL"}), 500
 
-    return jsonify(res)
-# === END: ops_app.py (第 1 段 - 藍圖設定、PIN 驗證、PWA 與儀表板讀取 API) ===
+    sheets = ops_gas.read_multi_sheets(
+        ["Maintenance", "Purchase", "Inventory", "Admin", "Todo"],
+        use_cache=not force
+    )
+    cal_res = ops_gas.get_params({"action": "get_cal"}, use_cache=not force)
+
+    cat_map = {
+        "Maintenance": "repair",
+        "Purchase": "purchase",
+        "Inventory": "inventory",
+        "Admin": "admin"
+    }
+    records = []
+    for sheet_name, cat_code in cat_map.items():
+        for r in reversed(_rows_to_dicts(sheets.get(sheet_name, []), sheet_name)):
+            records.append({
+                "row_id": r.get("row_id"),
+                "category": cat_code,
+                "date": str(r.get("date") or r.get("日期") or "")[:10],
+                "item": r.get("item") or r.get("title") or r.get("項目") or r.get("名稱") or "",
+                "qty": r.get("qty") or r.get("quantity") or r.get("數量") or 1,
+                "amount": r.get("amount") or r.get("cost") or r.get("price") or r.get("金額") or 0,
+                "location": r.get("location") or r.get("dept") or r.get("地點") or r.get("部門") or "",
+                "status": r.get("status") or r.get("狀態") or "待處理",
+                "note": r.get("note") or r.get("備註") or ""
+            })
+
+    todos = []
+    for t in reversed(_rows_to_dicts(sheets.get("Todo", []), "Todo")):
+        todos.append({
+            "row_id": t.get("row_id"),
+            "text": t.get("text") or t.get("task") or t.get("item") or t.get("事項") or "",
+            "due": str(t.get("due") or t.get("date") or t.get("到期日") or "")[:10],
+            "dept": t.get("dept") or t.get("owner") or t.get("部門") or t.get("負責人") or "",
+            "priority": t.get("priority") or t.get("優先級") or "一般",
+            "done": str(t.get("done") or t.get("status") or t.get("完成") or "").lower() in ("true", "1", "done", "已完成")
+        })
+
+    calendar = []
+    raw_events = cal_res.get("events", []) if isinstance(cal_res, dict) else []
+    for ev in raw_events:
+        start_str = str(ev.get("start") or "")
+        calendar.append({
+            "id": ev.get("id") or "",
+            "title": ev.get("title") or "",
+            "date": start_str[:10],
+            "time": start_str[11:16] if len(start_str) >= 16 else "",
+            "note": ev.get("desc") or ev.get("location") or ""
+        })
+
+    return jsonify({
+        "ok": True,
+        "records": records,
+        "todos": todos,
+        "calendar": calendar,
+        "tools": []
+    })
+# === END: ops_app.py (第 1 段 - 藍圖設定、PIN 驗證與對齊 GAS_Ops 儀表板讀取) ===
 
 
-# === START: ops_app.py (第 2 段 - Ops AI 解析、維修/採購/庫存寫入、To-Do、日程與 Tools API) ===
+# === START: ops_app.py (第 2 段 - 對齊 GAS_Ops 寫入、更新與 Google Calendar 事件新增) ===
+def _build_ops_sheet_row(sheet_name, field_map):
+    values = ops_gas.read_sheet(sheet_name, use_cache=True)
+    if not values or not values[0]:
+        return list(field_map.values())
+    headers = [str(h).strip() for h in values[0]]
+    row = []
+    for h in headers:
+        hl = h.lower()
+        val = ""
+        for k, v in field_map.items():
+            if hl == k.lower() or h == k:
+                val = v
+                break
+        row.append(val)
+    return row
+
+def _update_ops_cell_by_row_id(row_id, updates_map):
+    if not row_id or ":" not in str(row_id):
+        return {"ok": False, "error": "Invalid row_id"}
+    sheet_name, idx_str = str(row_id).split(":", 1)
+    row_index = int(idx_str)
+    values = ops_gas.read_sheet(sheet_name, use_cache=False)
+    if not values or len(values) < row_index:
+        return {"ok": False, "error": "Row not found"}
+    headers = [str(h).strip() for h in values[0]]
+    current_row = list(values[row_index - 1])
+    while len(current_row) < len(headers):
+        current_row.append("")
+    for col_i, h in enumerate(headers):
+        hl = h.lower()
+        for k, v in updates_map.items():
+            if hl == k.lower() or h == k:
+                current_row[col_i] = v
+                break
+    return ops_gas.post_json({
+        "sheet": sheet_name,
+        "action": "update",
+        "row_index": row_index,
+        "row": current_row
+    })
+
 @ops_bp.route("/api/parse", methods=["POST"])
 def ops_parse():
     if not _check_ops_pin(request):
@@ -89,7 +199,7 @@ def ops_parse():
     sys_prompt = (
         f"你是 Ops 公司行政與物業秘書解析助手。今天香港日期是 {today}，時間 {now_time}。"
         "請分析輸入內容，判斷屬於哪一類並回傳嚴格 JSON 格式："
-        '{"category":"repair|purchase|inventory|admin|calendar|todo",'
+        '{"category":"repair|purchase|inventory|admin",'
         '"date":"YYYY-MM-DD","item":"項目或事項名稱","qty":1,"amount":0,'
         '"location":"地點或部門","status":"待處理","note":"備註"}'
         "若無金額或數量則維持預設值，只輸出 JSON，不要加 Markdown 標記。"
@@ -111,10 +221,48 @@ def ops_record():
         return jsonify({"ok": False, "error": "Unauthorized"}), 401
 
     body = request.get_json(silent=True) or {}
-    res = ops_gas.call("add_record", body, use_cache=False)
-    if not res.get("ok"):
-        return jsonify({"ok": False, "error": res.get("error", "寫入 Ops 紀錄失敗")}), 500
-    return jsonify(res)
+    cat = str(body.get("category") or "admin").lower()
+    sheet_map = {
+        "repair": "Maintenance",
+        "purchase": "Purchase",
+        "inventory": "Inventory",
+        "admin": "Admin"
+    }
+    target_sheet = sheet_map.get(cat, "Admin")
+    date_val = body.get("date") or get_hk_date_str()
+    item_val = body.get("item") or ""
+    qty_val = body.get("qty") or 1
+    amt_val = body.get("amount") or 0
+    loc_val = body.get("location") or ""
+    status_val = body.get("status") or "待處理"
+    note_val = body.get("note") or ""
+
+    fmap = {
+        "date": date_val,
+        "日期": date_val,
+        "item": item_val,
+        "title": item_val,
+        "項目": item_val,
+        "名稱": item_val,
+        "qty": qty_val,
+        "quantity": qty_val,
+        "數量": qty_val,
+        "amount": amt_val,
+        "cost": amt_val,
+        "price": amt_val,
+        "金額": amt_val,
+        "location": loc_val,
+        "dept": loc_val,
+        "地點": loc_val,
+        "部門": loc_val,
+        "status": status_val,
+        "狀態": status_val,
+        "note": note_val,
+        "備註": note_val
+    }
+    row = _build_ops_sheet_row(target_sheet, fmap)
+    res = ops_gas.post_json({"sheet": target_sheet, "action": "append", "rows": [row]})
+    return jsonify({"ok": True, "res": res})
 
 @ops_bp.route("/api/todo", methods=["POST"])
 def ops_todo():
@@ -122,10 +270,35 @@ def ops_todo():
         return jsonify({"ok": False, "error": "Unauthorized"}), 401
 
     body = request.get_json(silent=True) or {}
-    res = ops_gas.call("todo_action", body, use_cache=False)
-    if not res.get("ok"):
-        return jsonify({"ok": False, "error": res.get("error", "Ops To-Do 操作失敗")}), 500
-    return jsonify(res)
+    if body.get("sub_action") == "toggle":
+        done_val = "TRUE" if body.get("done") else ""
+        res = _update_ops_cell_by_row_id(
+            body.get("row_id"),
+            {"done": done_val, "status": "已完成" if body.get("done") else "待辦", "完成": done_val}
+        )
+        return jsonify({"ok": True, "res": res})
+
+    fmap = {
+        "text": body.get("text") or "",
+        "task": body.get("text") or "",
+        "item": body.get("text") or "",
+        "事項": body.get("text") or "",
+        "due": body.get("due") or "",
+        "date": body.get("due") or "",
+        "到期日": body.get("due") or "",
+        "dept": body.get("dept") or "",
+        "owner": body.get("dept") or "",
+        "部門": body.get("dept") or "",
+        "負責人": body.get("dept") or "",
+        "priority": body.get("priority") or "一般",
+        "優先級": body.get("priority") or "一般",
+        "done": "",
+        "status": "待辦",
+        "完成": ""
+    }
+    row = _build_ops_sheet_row("Todo", fmap)
+    res = ops_gas.post_json({"sheet": "Todo", "action": "append", "rows": [row]})
+    return jsonify({"ok": True, "res": res})
 
 @ops_bp.route("/api/calendar", methods=["POST"])
 def ops_calendar():
@@ -133,22 +306,31 @@ def ops_calendar():
         return jsonify({"ok": False, "error": "Unauthorized"}), 401
 
     body = request.get_json(silent=True) or {}
-    res = ops_gas.call("calendar_action", body, use_cache=False)
-    if not res.get("ok"):
-        return jsonify({"ok": False, "error": res.get("error", "日程同步失敗")}), 500
-    return jsonify(res)
+    title = str(body.get("title") or "").strip()
+    date_str = str(body.get("date") or get_hk_date_str()).strip()
+    time_str = str(body.get("time") or "09:00").strip()
+    note_str = str(body.get("note") or "").strip()
+
+    start_iso = f"{date_str}T{time_str}:00+08:00"
+    end_iso = f"{date_str}T{time_str}:00+08:00"
+
+    res = ops_gas.post_json({
+        "action": "cal_add",
+        "title": title,
+        "start": start_iso,
+        "end": end_iso,
+        "desc": note_str
+    })
+    return jsonify({"ok": True, "res": res})
 
 @ops_bp.route("/api/tools", methods=["POST"])
 def ops_tools():
     if not _check_ops_pin(request):
         return jsonify({"ok": False, "error": "Unauthorized"}), 401
+    return jsonify({"ok": True})
+# === END: ops_app.py (第 2 段 - 對齊 GAS_Ops 寫入、更新與 Google Calendar 事件新增) ===
 
-    body = request.get_json(silent=True) or {}
-    res = ops_gas.call("tools_action", body, use_cache=False)
-    if not res.get("ok"):
-        return jsonify({"ok": False, "error": res.get("error", "Tools 操作失敗")}), 500
-    return jsonify(res)
-# === END: ops_app.py (第 2 段 - Ops AI 解析、維修/採購/庫存寫入、To-Do、日程與 Tools API) ===
+
 
 
 # === START: ops_app.py (第 3 段 - Ops 網頁前端 HTML 頭部與青綠色雙主題 CSS 樣式) ===
