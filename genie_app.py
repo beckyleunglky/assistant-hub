@@ -222,18 +222,22 @@ def genie_dash():
     records.sort(key=lambda x: x.get("date") or "", reverse=True)
 
     todos = []
+    todo_lists = ["一般"]
     for t in reversed(_rows_to_dicts(sheets.get("to-do", []), "to-do")):
         status_raw = str(t.get("狀態(todo/done)") or "").strip().lower()
         if status_raw == "deleted":
             continue
+        list_name = str(t.get("List") or "一般").strip() or "一般"
+        if list_name not in todo_lists:
+            todo_lists.append(list_name)
         text_val = str(t.get("事項內容") or "").strip()
-        if not text_val:
+        if not text_val or text_val == "__LIST__":
             continue
         todos.append({
             "row_id": t["row_id"],
             "text": text_val,
             "due": str(t.get("執行時間(YYYY-MM-DD HH:mm)") or "")[:16],
-            "tag": str(t.get("List") or ""),
+            "tag": list_name,
             "done": status_raw == "done"
         })
 
@@ -264,11 +268,13 @@ def genie_dash():
         "ok": True,
         "records": records,
         "todos": todos,
+        "todo_lists": todo_lists,
         "projects": list(proj_map.values()),
         "tags": tags,
         "settings": {}
     })
 # === END: genie_app.py (第 1 段 - 藍圖設定、PIN 驗證與對齊 Genie 8 張分頁完整欄位讀取) ===
+
 
 
 # === START: genie_app.py (第 2A 段 - AI 多筆拆解、批量寫入、獨立欄位編輯與刪除 API) ===
@@ -716,8 +722,8 @@ GENIE_HTML_RECORD = r"""<div id="editRecMask" class="modal-mask hidden">
 
 
 
-# === START: genie_app.py (第 6 段 - Chat 對話、To-Do 待辦、Proj 專案分頁與底部導航列 HTML) ===
-GENIE_HTML_TABS = r"""  <div id="page-chat" class="page">
+# === START: genie_app.py (第 6 段 - Chat 對話、To-Do 分頁籤、Proj 專案分頁與底部導航列 HTML) ===
+GENIE_HTML_TABS = r'''  <div id="page-chat" class="page">
     <div class="card">
       <div class="card-title"><span>💬 Genie 智能管家對話</span><button class="btn btn-sub btn-sm" onclick="clearChat()">清空對話</button></div>
       <div class="chat-box" id="chatBox">
@@ -732,19 +738,21 @@ GENIE_HTML_TABS = r"""  <div id="page-chat" class="page">
 
   <div id="page-todo" class="page">
     <div class="card">
-      <div class="card-title"><span>📌 新增待辦事項</span></div>
-      <div class="row">
-        <input type="text" id="todoText" placeholder="待辦內容...">
-        <input type="date" id="todoDue" style="max-width:145px;">
+      <div class="card-title">
+        <span>📌 待辦分頁</span>
+        <button class="btn btn-sub btn-sm" style="padding:3px 8px;font-size:11px;" onclick="createTodoList()">+ 新分頁</button>
       </div>
-      <div class="row" style="margin-bottom:0;">
-        <input type="text" id="todoTag" placeholder="標籤（選填）">
+      <div class="pill-group" id="todoListTabs" style="margin-bottom:10px;"></div>
+      <div class="row">
+        <input type="text" id="todoText" placeholder="在目前分頁新增待辦..." onkeydown="if(event.key==='Enter')addTodo()">
+        <input type="date" id="todoDue" style="max-width:140px;">
         <button class="btn" style="width:auto;" onclick="addTodo()">新增</button>
       </div>
-    </div>
-    <div class="card">
-      <div class="card-title"><span>待辦清單</span><span class="muted" id="todoCount">0 項</span></div>
-      <div id="todoList"><div class="muted">載入中...</div></div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;padding-top:8px;border-top:1px solid var(--border);">
+        <span style="font-size:13px;font-weight:700;" id="todoCurrentTitle">全部待辦</span>
+        <span class="muted" id="todoCount">0 項</span>
+      </div>
+      <div id="todoList" style="margin-top:6px;"><div class="muted">載入中...</div></div>
     </div>
   </div>
 
@@ -777,8 +785,9 @@ GENIE_HTML_TABS = r"""  <div id="page-chat" class="page">
   <button class="nav-btn" onclick="switchTab('todo', this)"><span class="ico">📌</span>To-Do</button>
   <button class="nav-btn" onclick="switchTab('proj', this)"><span class="ico">📂</span>Proj</button>
 </nav>
-"""
-# === END: genie_app.py (第 6 段 - Chat 對話、To-Do 待辦、Proj 專案分頁與底部導航列 HTML) ===
+'''
+# === END: genie_app.py (第 6 段 - Chat 對話、To-Do 分頁籤、Proj 專案分頁與底部導航列 HTML) ===
+
 
 
 # === START: genie_app.py (第 7 段 - 前端 JS 核心狀態、PIN 驗證與分類摺疊 Tag 快捷) ===
@@ -1157,8 +1166,10 @@ function renderRecords() {
 # === END: genie_app.py (第 8B 段 - 前端 JS 獨立欄位編輯、刪除與近期紀錄渲染) ===
 
 
-# === START: genie_app.py (第 9 段 - 前端 JS 對話、To-Do、Project 與 Core 設定儲存) ===
+# === START: genie_app.py (第 9 段 - 前端 JS 對話、To-Do 分頁籤、Project 與 Core 設定儲存) ===
 GENIE_JS_FEATURES = r'''
+let CURRENT_TODO_LIST = "all";
+
 function clearChat() { document.getElementById("chatBox").innerHTML = '<div class="msg bot">對話已清空，請問有咩可以幫到你？</div>'; }
 
 async function sendChat() {
@@ -1178,13 +1189,28 @@ async function sendChat() {
   } catch (e) { box.innerHTML += '<div class="msg bot">連線失敗，請稍後再試。</div>'; }
 }
 
+function selectTodoList(listName) {
+  CURRENT_TODO_LIST = listName;
+  renderTodos();
+}
+
+async function createTodoList() {
+  const name = prompt("請輸入新 To-Do 分頁名稱（例如：Travel、工作、購物）：");
+  if (!name || !name.trim()) return;
+  const cleanName = name.trim();
+  setSync("建立分頁...");
+  await fetch(BASE_PATH + "/api/todo", { method: "POST", headers: apiHeaders(), body: JSON.stringify({ sub_action: "add", text: "__LIST__", due: "", tag: cleanName }) });
+  CURRENT_TODO_LIST = cleanName;
+  await loadDash(true);
+}
+
 async function addTodo() {
   const text = document.getElementById("todoText").value.trim();
   if (!text) return alert("請輸入待辦內容");
+  const targetList = CURRENT_TODO_LIST === "all" ? "一般" : CURRENT_TODO_LIST;
   setSync("新增中...");
-  await fetch(BASE_PATH + "/api/todo", { method: "POST", headers: apiHeaders(), body: JSON.stringify({ sub_action: "add", text, due: document.getElementById("todoDue").value, tag: document.getElementById("todoTag").value.trim() }) });
+  await fetch(BASE_PATH + "/api/todo", { method: "POST", headers: apiHeaders(), body: JSON.stringify({ sub_action: "add", text, due: document.getElementById("todoDue").value, tag: targetList }) });
   document.getElementById("todoText").value = "";
-  document.getElementById("todoTag").value = "";
   await loadDash(true);
 }
 
@@ -1195,13 +1221,29 @@ async function toggleTodo(rowId, done) {
 }
 
 function renderTodos() {
+  const tabEl = document.getElementById("todoListTabs");
   const listEl = document.getElementById("todoList");
-  const todos = DASH_DATA.todos || [];
-  document.getElementById("todoCount").textContent = todos.length + " 項";
-  if (!todos.length) { listEl.innerHTML = '<div class="muted">暫無待辦事項</div>'; return; }
-  listEl.innerHTML = todos.map(t => {
+  const allTodos = DASH_DATA.todos || [];
+  const lists = ["all", ...new Set(["一般", ...allTodos.map(t => t.tag || "一般")])];
+
+  if (tabEl) {
+    tabEl.innerHTML = lists.map(l => {
+      const label = l === "all" ? "全部" : l;
+      const act = CURRENT_TODO_LIST === l ? " active" : "";
+      return '<button type="button" class="pill' + act + '" onclick="selectTodoList(\'' + l.replace(/'/g, "\\'") + '\')">' + label + '</button>';
+    }).join("");
+  }
+
+  const titleEl = document.getElementById("todoCurrentTitle");
+  if (titleEl) titleEl.textContent = CURRENT_TODO_LIST === "all" ? "全部待辦" : ("📌 " + CURRENT_TODO_LIST);
+
+  const filtered = CURRENT_TODO_LIST === "all" ? allTodos : allTodos.filter(t => (t.tag || "一般") === CURRENT_TODO_LIST);
+  document.getElementById("todoCount").textContent = filtered.length + " 項";
+  if (!filtered.length) { listEl.innerHTML = '<div class="muted">此分頁暫無待辦事項</div>'; return; }
+  listEl.innerHTML = filtered.map(t => {
     const isDone = Boolean(t.done);
-    return '<div class="list-item"><div style="flex:1;' + (isDone ? "text-decoration:line-through;opacity:0.55;" : "") + '"><div style="font-weight:600;font-size:14px;">' + (t.text || "") + '</div><div class="muted">' + (t.due ? "📅 " + t.due : "") + ' ' + (t.tag ? "#" + t.tag : "") + '</div></div><button class="btn btn-sub btn-sm" onclick="toggleTodo(\'' + (t.row_id || "") + '\', ' + isDone + ')">' + (isDone ? "↩️" : "✅") + '</button></div>';
+    const badgeHtml = CURRENT_TODO_LIST === "all" ? '<span class="badge" style="margin-right:4px;">' + (t.tag || "一般") + '</span>' : "";
+    return '<div class="list-item"><div style="flex:1;' + (isDone ? "text-decoration:line-through;opacity:0.55;" : "") + '"><div style="font-weight:600;font-size:14px;">' + badgeHtml + (t.text || "") + '</div><div class="muted">' + (t.due ? "📅 " + t.due : "") + '</div></div><button class="btn btn-sub btn-sm" onclick="toggleTodo(\'' + (t.row_id || "") + '\', ' + isDone + ')">' + (isDone ? "↩️" : "✅") + '</button></div>';
   }).join("");
 }
 
@@ -1231,7 +1273,8 @@ async function saveCoreSettings() {
   await loadDash(true);
 }
 '''
-# === END: genie_app.py (第 9 段 - 前端 JS 對話、To-Do、Project 與 Core 設定儲存) ===
+# === END: genie_app.py (第 9 段 - 前端 JS 對話、To-Do 分頁籤、Project 與 Core 設定儲存) ===
+
 
 
 
