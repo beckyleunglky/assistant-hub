@@ -1094,7 +1094,7 @@ function openEditModal(idx) {
   const cat = r.category || "accounting";
   document.getElementById("editRowId").value = r.row_id || "";
   document.getElementById("editCategory").value = cat;
-  document.getElementById("editModalTitle").textContent = `✏️ 修改紀錄（${r.cat_label || cat}）`;
+  document.getElementById("editModalTitle").textContent = "✏️ 修改紀錄（" + (r.cat_label || cat) + "）";
   const box = document.getElementById("editDynamicFields");
 
   if (cat === "accounting") {
