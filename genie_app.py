@@ -17,6 +17,12 @@ from todo_module import (
     TODO_HTML_CARD,
     TODO_JS_LOGIC,
 )
+from notes_module import (
+    parse_notes_sheet,
+    handle_notes_action,
+    NOTES_HTML_CARD,
+    NOTES_JS_LOGIC,
+)
 
 genie_bp = Blueprint("genie", __name__)
 
@@ -104,7 +110,7 @@ def genie_dash():
         "medical record",
         "skincare",
         "to-do",
-        "chat_logs",
+        "notes",
         "tags"
     ]
     sheets = genie_gas.read_multi_sheets(target_sheets, use_cache=not force)
@@ -228,19 +234,7 @@ def genie_dash():
     records.sort(key=lambda x: x.get("date") or "", reverse=True)
 
     todos, todo_lists = parse_todo_sheet(sheets.get("to-do", []), "to-do")
-
-    proj_map = {}
-    for c in _rows_to_dicts(sheets.get("chat_logs", []), "chat_logs"):
-        pid = str(c.get("ProjectID") or "").strip()
-        pname = str(c.get("Project名") or pid).strip()
-        if pid and pid not in proj_map:
-            proj_map[pid] = {
-                "row_id": c["row_id"],
-                "project_id": pid,
-                "name": pname,
-                "status": "進行中",
-                "note": str(c.get("人設指令") or "")[:80]
-            }
+    notes = parse_notes_sheet(sheets.get("notes", []), "notes")
 
     tags = []
     for tg in _rows_to_dicts(sheets.get("tags", []), "tags"):
@@ -257,9 +251,8 @@ def genie_dash():
         "records": records,
         "todos": todos,
         "todo_lists": todo_lists,
-        "projects": list(proj_map.values()),
-        "tags": tags,
-        "settings": {}
+        "notes": notes,
+        "tags": tags
     })
 # === END: genie_app.py (第 1 段 - 藍圖設定、PIN 驗證與對齊 Genie 8 張分頁完整欄位讀取) ===
 
@@ -419,8 +412,7 @@ def genie_record():
 # === END: genie_app.py (第 2A 段 - AI 多筆拆解、批量寫入、獨立欄位編輯與刪除 API) ===
 
 
-
-# === START: genie_app.py (第 2B 段 - Tags 增刪改、To-Do 共用呼叫、Project 與 Chat API) ===
+# === START: genie_app.py (第 2B 段 - Tags 增刪改、To-Do 與 Notes 共用呼叫 API) ===
 @genie_bp.route("/api/tags", methods=["POST"])
 def genie_tags():
     if not _check_genie_pin(request):
@@ -473,57 +465,21 @@ def genie_todo():
         return jsonify(out), 400
     return jsonify(out)
 
-@genie_bp.route("/api/project", methods=["POST"])
-def genie_project():
+@genie_bp.route("/api/notes", methods=["POST"])
+def genie_notes():
     if not _check_genie_pin(request):
         return jsonify({"ok": False, "error": "Unauthorized"}), 401
 
     body = request.get_json(silent=True) or {}
-    name = str(body.get("name") or "").strip()
-    note = str(body.get("note") or "").strip()
-    pid = name.lower().replace(" ", "_")[:20] or "proj"
-    row = [pid, name, note, "u", f"建立新專案：{name}", get_hk_iso_str()[:16]]
-    res = genie_gas.post_json({"sheet": "chat_logs", "action": "append", "rows": [row]})
-    return jsonify({"ok": True, "res": res})
-
-@genie_bp.route("/api/settings", methods=["POST"])
-def genie_settings():
-    if not _check_genie_pin(request):
-        return jsonify({"ok": False, "error": "Unauthorized"}), 401
-    return jsonify({"ok": True})
-
-@genie_bp.route("/api/chat", methods=["POST"])
-def genie_chat():
-    if not _check_genie_pin(request):
-        return jsonify({"ok": False, "error": "Unauthorized"}), 401
-
-    body = request.get_json(silent=True) or {}
-    message = str(body.get("message", "")).strip()
-    prefer = str(body.get("engine", "gemini")).strip().lower()
-    core_prompt = str(body.get("core_prompt", "")).strip()
-    context_summary = str(body.get("context", "")).strip()
-
-    if not message:
-        return jsonify({"ok": False, "error": "請輸入對話內容"}), 400
-
-    sys_prompt = (
-        f"你是 Genie 個人生活與財務智能總管，目前香港時間：{get_hk_iso_str()}。"
-        f"{core_prompt}\n"
-        f"以下是使用者近期的生活資料摘要供參考：\n{context_summary}\n"
-        "請用自然、精簡且貼心的繁體中文回答。"
-    )
-
-    ai_res = ask_ai(message, system_prompt=sys_prompt, json_mode=False, prefer=prefer)
-    if not ai_res.get("ok"):
-        return jsonify({"ok": False, "error": ai_res.get("error", "對話失敗")}), 500
-
-    return jsonify({"ok": True, "engine": ai_res.get("engine"), "reply": ai_res.get("text")})
-# === END: genie_app.py (第 2B 段 - Tags 增刪改、To-Do 共用呼叫、Project 與 Chat API) ===
+    out = handle_notes_action(genie_gas, "notes", body)
+    if not out.get("ok"):
+        return jsonify(out), 400
+    return jsonify(out)
+# === END: genie_app.py (第 2B 段 - Tags 增刪改、To-Do 與 Notes 共用呼叫 API) ===
 
 
-
-# === START: genie_app.py (第 3 段 - HTML 頭部與雙主題 CSS 樣式) ===
-GENIE_HTML_HEAD = r"""<!DOCTYPE html>
+# === START: genie_app.py (第 3 段 - HTML 頭部與雙主題 CSS 樣式 3 分頁版) ===
+GENIE_HTML_HEAD = r'''<!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
 <meta charset="UTF-8">
@@ -562,7 +518,7 @@ textarea { resize: vertical; min-height: 76px; }
 .list-item { padding: 10px 0; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
 .list-item:last-child { border-bottom: none; padding-bottom: 0; }
 .badge { display: inline-block; padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 600; background: var(--primary-soft); color: var(--primary); }
-.bottom-nav { position: fixed; bottom: 0; left: 0; right: 0; z-index: 40; background: var(--card); border-top: 1px solid var(--border); display: grid; grid-template-columns: repeat(4, 1fr); height: 62px; }
+.bottom-nav { position: fixed; bottom: 0; left: 0; right: 0; z-index: 40; background: var(--card); border-top: 1px solid var(--border); display: grid; grid-template-columns: repeat(3, 1fr); height: 62px; }
 .nav-btn { border: none; background: transparent; color: var(--muted); display: flex; flex-direction: column; align-items: center; justify-content: center; font-size: 11px; font-weight: 600; gap: 3px; cursor: pointer; }
 .nav-btn span.ico { font-size: 18px; }
 .nav-btn.active { color: var(--primary); }
@@ -570,20 +526,17 @@ textarea { resize: vertical; min-height: 76px; }
 .page.active { display: block; }
 .modal-mask { position: fixed; inset: 0; background: rgba(15,23,42,0.75); z-index: 100; display: flex; align-items: center; justify-content: center; padding: 16px; }
 .modal-box { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 20px; width: 100%; max-width: 380px; }
-.chat-box { max-height: 52vh; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; margin-bottom: 10px; }
-.msg { padding: 10px 12px; border-radius: 12px; font-size: 14px; line-height: 1.5; white-space: pre-wrap; max-width: 88%; }
-.msg.user { align-self: flex-end; background: var(--primary); color: #fff; }
-.msg.bot { align-self: flex-start; background: var(--bg); border: 1px solid var(--border); }
 .muted { color: var(--muted); font-size: 12px; }
 .hidden { display: none !important; }
 </style>
 </head>
-"""
-# === END: genie_app.py (第 3 段 - HTML 頭部與雙主題 CSS 樣式) ===
+'''
+# === END: genie_app.py (第 3 段 - HTML 頭部與雙主題 CSS 樣式 3 分頁版) ===
 
 
-# === START: genie_app.py (第 4 段 - PIN 驗證彈窗、Core 設定彈窗、Tag 管理彈窗與頂部導航列) ===
-GENIE_HTML_TOP = r"""<body>
+
+# === START: genie_app.py (第 4 段 - PIN 驗證彈窗、Tag 管理彈窗與極簡頂部導航列) ===
+GENIE_HTML_TOP = r'''<body>
 
 <div id="pinMask" class="modal-mask">
   <div class="modal-box">
@@ -592,18 +545,6 @@ GENIE_HTML_TOP = r"""<body>
     <input type="password" id="pinInput" inputmode="numeric" placeholder="輸入 PIN 碼" style="margin-bottom:10px;text-align:center;font-size:18px;letter-spacing:4px;" onkeydown="if(event.key==='Enter')submitPin()">
     <button class="btn" style="width:100%;" onclick="submitPin()">解鎖進入</button>
     <div id="pinErr" class="muted" style="color:var(--danger);margin-top:8px;text-align:center;"></div>
-  </div>
-</div>
-
-<div id="coreMask" class="modal-mask hidden">
-  <div class="modal-box" style="max-width:460px;">
-    <div style="font-size:16px;font-weight:800;margin-bottom:8px;">⚙️ Core 核心設定與工具</div>
-    <div class="muted" style="margin-bottom:6px;">AI 個人化指示（System Prompt）</div>
-    <textarea id="corePromptInput" placeholder="例如：請用廣東話回覆，記帳一律以港幣計算..."></textarea>
-    <div class="row" style="margin-top:10px;justify-content:flex-end;">
-      <button class="btn btn-sub btn-sm" onclick="toggleCore(false)">關閉</button>
-      <button class="btn btn-sm" onclick="saveCoreSettings()">儲存設定</button>
-    </div>
   </div>
 </div>
 
@@ -628,14 +569,14 @@ GENIE_HTML_TOP = r"""<body>
 <div class="topbar">
   <div class="brand">🧞 Genie <span class="badge" id="syncBadge">就緒</span></div>
   <div class="top-actions">
-    <a href="https://google.com" target="_blank" class="icon-btn">✨ Gemini</a>
-    <button class="icon-btn" onclick="toggleCore(true)">⚙️</button>
     <button class="icon-btn" onclick="toggleTheme()" id="themeBtn">🌙</button>
     <button class="icon-btn" onclick="loadDash(true)">🔄</button>
   </div>
 </div>
-"""
-# === END: genie_app.py (第 4 段 - PIN 驗證彈窗、Core 設定彈窗、Tag 管理彈窗與頂部導航列) ===
+'''
+# === END: genie_app.py (第 4 段 - PIN 驗證彈窗、Tag 管理彈窗與極簡頂部導航列) ===
+
+
 
 
 # === START: genie_app.py (第 5 段 - Record 極簡介面與動態獨立欄位編輯刪除彈窗 HTML) ===
@@ -699,63 +640,30 @@ GENIE_HTML_RECORD = r"""<div id="editRecMask" class="modal-mask hidden">
 
 
 
-# === START: genie_app.py (第 6 段 - Chat 對話、共用 To-Do 卡片、Proj 專案分頁與底部導航列 HTML) ===
-GENIE_HTML_TABS = r'''  <div id="page-chat" class="page">
-    <div class="card">
-      <div class="card-title"><span>💬 Genie 智能管家對話</span><button class="btn btn-sub btn-sm" onclick="clearChat()">清空對話</button></div>
-      <div class="chat-box" id="chatBox">
-        <div class="msg bot">你好！我係 Genie，你可以問我近期開支統計、行程安排或者任何生活問題。</div>
-      </div>
-      <div class="row" style="margin-bottom:0;">
-        <input type="text" id="chatInput" placeholder="輸入訊息..." onkeydown="if(event.key==='Enter')sendChat()">
-        <button class="btn" style="width:auto;" onclick="sendChat()">發送</button>
-      </div>
-    </div>
-  </div>
-
-  <div id="page-todo" class="page">
+# === START: genie_app.py (第 6 段 - 共用 To-Do 與 Notes 分頁及底部 3 分頁導航列 HTML) ===
+GENIE_HTML_TABS = r'''  <div id="page-todo" class="page">
 ''' + TODO_HTML_CARD + r'''
   </div>
 
-  <div id="page-proj" class="page">
-    <div class="card">
-      <div class="card-title"><span>📂 新增專案 / 目標</span></div>
-      <div class="row">
-        <input type="text" id="projName" placeholder="專案名稱">
-        <select id="projStatus" style="max-width:130px;">
-          <option value="進行中">進行中</option>
-          <option value="規劃中">規劃中</option>
-          <option value="已完成">已完成</option>
-        </select>
-      </div>
-      <div class="row" style="margin-bottom:0;">
-        <input type="text" id="projNote" placeholder="專案目標或備註">
-        <button class="btn" style="width:auto;" onclick="addProject()">建立</button>
-      </div>
-    </div>
-    <div class="card">
-      <div class="card-title"><span>專案總覽</span><span class="muted" id="projCount">0 個</span></div>
-      <div id="projList"><div class="muted">載入中...</div></div>
-    </div>
+  <div id="page-notes" class="page">
+''' + NOTES_HTML_CARD + r'''
   </div>
 </div>
 
 <nav class="bottom-nav">
   <button class="nav-btn active" onclick="switchTab('record', this)"><span class="ico">📝</span>Record</button>
-  <button class="nav-btn" onclick="switchTab('chat', this)"><span class="ico">💬</span>Chat</button>
   <button class="nav-btn" onclick="switchTab('todo', this)"><span class="ico">📌</span>To-Do</button>
-  <button class="nav-btn" onclick="switchTab('proj', this)"><span class="ico">📂</span>Proj</button>
+  <button class="nav-btn" onclick="switchTab('notes', this)"><span class="ico">📂</span>Notes</button>
 </nav>
 '''
-# === END: genie_app.py (第 6 段 - Chat 對話、共用 To-Do 卡片、Proj 專案分頁與底部導航列 HTML) ===
+# === END: genie_app.py (第 6 段 - 共用 To-Do 與 Notes 分頁及底部 3 分頁導航列 HTML) ===
 
 
-
-# === START: genie_app.py (第 7 段 - 前端 JS 核心狀態、PIN 驗證與分類摺疊 Tag 快捷) ===
-GENIE_JS_CORE = r"""<script>
+# === START: genie_app.py (第 7 段 - 前端 JS 核心狀態、PIN 驗證、Tag 快捷與儀表板載入) ===
+GENIE_JS_CORE = r'''<script>
 const BASE_PATH = "/genie";
 let APP_PIN = localStorage.getItem("genie_pin") || "";
-let DASH_DATA = { records: [], todos: [], projects: [], tags: [], settings: {} };
+let DASH_DATA = { records: [], todos: [], todo_lists: [], notes: [], tags: [] };
 let CURRENT_FILTER = "all";
 let ACTIVE_TAG_CAT = "";
 
@@ -791,17 +699,6 @@ function switchTab(tab, btn) {
   if (btn) btn.classList.add("active");
 }
 
-function toggleCore(show) {
-  const m = document.getElementById("coreMask");
-  if (!m) return;
-  if (show) {
-    document.getElementById("corePromptInput").value = (DASH_DATA.settings && DASH_DATA.settings.core_prompt) || "";
-    m.classList.remove("hidden");
-  } else {
-    m.classList.add("hidden");
-  }
-}
-
 function toggleTagModal(show) {
   const m = document.getElementById("tagMask");
   if (!m) return;
@@ -828,7 +725,7 @@ function toggleTagCategory(cat) {
   const matched = tags.map((t, i) => ({ ...t, _idx: i }))
     .filter(t => (t.category || "未分類") === cat);
   chipEl.innerHTML = matched.map(t =>
-    `<button type="button" class="pill" style="padding:4px 10px;" onclick="applyTagTemplate(${t._idx})">${t.name}</button>`
+    '<button type="button" class="pill" style="padding:4px 10px;" onclick="applyTagTemplate(' + t._idx + ')">' + t.name + '</button>'
   ).join("");
   chipEl.classList.remove("hidden");
 }
@@ -869,7 +766,7 @@ function renderTags() {
   const cats = [...new Set(tags.map(t => t.category || "未分類"))];
   catEl.innerHTML = cats.map(c => {
     const isAct = ACTIVE_TAG_CAT === c ? " active" : "";
-    return `<button type="button" class="pill${isAct}" style="padding:4px 12px;" onclick="toggleTagCategory('${c.replace(/'/g, "\\'")}')">${c}</button>`;
+    return '<button type="button" class="pill' + isAct + '" style="padding:4px 12px;" onclick="toggleTagCategory(\'' + c.replace(/'/g, "\\'") + '\')">' + c + '</button>';
   }).join("");
 }
 
@@ -881,13 +778,7 @@ function renderTagManageList() {
     listEl.innerHTML = '<div class="muted">暫無 Tag 模板</div>';
     return;
   }
-  listEl.innerHTML = tags.map(t => `<div class="list-item">
-    <div style="flex:1;">
-      <div style="font-weight:700;font-size:13px;">${t.name} <span class="badge">${t.category || "未分類"}</span></div>
-      <div class="muted" style="margin-top:2px;">${t.template || ""}</div>
-    </div>
-    <button class="btn btn-danger btn-sm" onclick="deleteTag('${t.id}')">刪除</button>
-  </div>`).join("");
+  listEl.innerHTML = tags.map(t => '<div class="list-item"><div style="flex:1;"><div style="font-weight:700;font-size:13px;">' + t.name + ' <span class="badge">' + (t.category || "未分類") + '</span></div><div class="muted" style="margin-top:2px;">' + (t.template || "") + '</div></div><button class="btn btn-danger btn-sm" onclick="deleteTag(\'' + t.id + '\')">刪除</button></div>').join("");
 }
 
 async function addNewTag() {
@@ -962,21 +853,22 @@ async function loadDash(force = false) {
     DASH_DATA = {
       records: data.records || [],
       todos: data.todos || [],
-      projects: data.projects || [],
-      tags: data.tags || [],
-      settings: data.settings || {}
+      todo_lists: data.todo_lists || [],
+      notes: data.notes || [],
+      tags: data.tags || []
     };
     renderTags();
     renderRecords();
     renderTodos();
-    renderProjects();
+    renderNotes();
     setSync("已同步");
   } catch (e) {
     setSync("離線", false);
   }
 }
-"""
-# === END: genie_app.py (第 7 段 - 前端 JS 核心狀態、PIN 驗證與分類摺疊 Tag 快捷) ===
+'''
+# === END: genie_app.py (第 7 段 - 前端 JS 核心狀態、PIN 驗證、Tag 快捷與儀表板載入) ===
+
 
 
 # === START: genie_app.py (第 8A 段 - 前端 JS 多筆純文字預覽與批量寫入) ===
@@ -1127,58 +1019,7 @@ function renderRecords() {
 # === END: genie_app.py (第 8B 段 - 前端 JS 獨立欄位編輯、刪除與近期紀錄渲染) ===
 
 
-# === START: genie_app.py (第 9 段 - 前端 JS 對話、Project 與 Core 設定儲存) ===
-GENIE_JS_FEATURES = r'''
-function clearChat() { document.getElementById("chatBox").innerHTML = '<div class="msg bot">對話已清空，請問有咩可以幫到你？</div>'; }
-
-async function sendChat() {
-  const input = document.getElementById("chatInput");
-  const msg = input.value.trim();
-  if (!msg) return;
-  input.value = "";
-  const box = document.getElementById("chatBox");
-  box.innerHTML += '<div class="msg user">' + msg + '</div>';
-  box.scrollTop = box.scrollHeight;
-  const summary = (DASH_DATA.records || []).slice(0, 15).map(r => r.date + ' [' + r.category + '] ' + r.item + ' $' + (r.amount || 0)).join("\n");
-  try {
-    const res = await fetch(BASE_PATH + "/api/chat", { method: "POST", headers: apiHeaders(), body: JSON.stringify({ message: msg, core_prompt: (DASH_DATA.settings && DASH_DATA.settings.core_prompt) || "", context: summary }) });
-    const out = await res.json();
-    box.innerHTML += '<div class="msg bot">' + (out.ok ? out.reply : ("錯誤：" + (out.error || "無法回覆"))) + '</div>';
-    box.scrollTop = box.scrollHeight;
-  } catch (e) { box.innerHTML += '<div class="msg bot">連線失敗，請稍後再試。</div>'; }
-}
-
-async function addProject() {
-  const name = document.getElementById("projName").value.trim();
-  if (!name) return alert("請輸入專案名稱");
-  setSync("建立中...");
-  await fetch(BASE_PATH + "/api/project", { method: "POST", headers: apiHeaders(), body: JSON.stringify({ sub_action: "add", name, status: document.getElementById("projStatus").value, note: document.getElementById("projNote").value.trim() }) });
-  document.getElementById("projName").value = "";
-  document.getElementById("projNote").value = "";
-  await loadDash(true);
-}
-
-function renderProjects() {
-  const listEl = document.getElementById("projList");
-  const projs = DASH_DATA.projects || [];
-  document.getElementById("projCount").textContent = projs.length + " 個";
-  if (!projs.length) { listEl.innerHTML = '<div class="muted">暫無專案</div>'; return; }
-  listEl.innerHTML = projs.map(p => '<div class="list-item"><div style="flex:1;"><div style="font-weight:700;font-size:14px;"><span class="badge">' + (p.status || "進行中") + '</span> ' + (p.name || "") + '</div><div class="muted" style="margin-top:3px;">' + (p.note || "") + '</div></div></div>').join("");
-}
-
-async function saveCoreSettings() {
-  const core_prompt = document.getElementById("corePromptInput").value.trim();
-  setSync("儲存設定...");
-  await fetch(BASE_PATH + "/api/settings", { method: "POST", headers: apiHeaders(), body: JSON.stringify({ core_prompt }) });
-  toggleCore(false);
-  await loadDash(true);
-}
-'''
-# === END: genie_app.py (第 9 段 - 前端 JS 對話、Project 與 Core 設定儲存) ===
-
-
-
-# === START: genie_app.py (第 10 段 - 前端初始化與 /app 頁面組裝路由) ===
+# === START: genie_app.py (第 9 段 - 前端初始化與 /app 頁面組裝路由) ===
 GENIE_JS_INIT = r'''
 document.addEventListener("DOMContentLoaded", () => {
   initTheme();
@@ -1205,9 +1046,8 @@ def genie_app_page():
         + GENIE_JS_RECORD
         + GENIE_JS_RECORD_LIST
         + TODO_JS_LOGIC
-        + GENIE_JS_FEATURES
+        + NOTES_JS_LOGIC
         + GENIE_JS_INIT
     )
     return Response(full_html, mimetype="text/html")
-# === END: genie_app.py (第 10 段 - 前端初始化與 /app 頁面組裝路由) ===
-
+# === END: genie_app.py (第 9 段 - 前端初始化與 /app 頁面組裝路由) ===
