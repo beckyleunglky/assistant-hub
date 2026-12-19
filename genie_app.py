@@ -1,4 +1,4 @@
-# === START: genie_app.py (第 1/4 段 - 藍圖設定、PIN 驗證、PWA 與儀表板讀取 API) ===
+# === START: genie_app.py (第 1 段 - 藍圖設定、PIN 驗證與對齊 GAS_Genie 儀表板讀取) ===
 import os
 import json
 from flask import Blueprint, request, jsonify, redirect, Response
@@ -13,7 +13,6 @@ from shared_core import (
 
 genie_bp = Blueprint("genie", __name__)
 
-
 def _check_genie_pin(req):
     expected_pin = os.environ.get("GENIE_PIN", "").strip()
     if not expected_pin:
@@ -26,11 +25,23 @@ def _check_genie_pin(req):
         provided_pin = req.args.get("pin", "").strip()
     return provided_pin == expected_pin
 
+def _rows_to_dicts(values, sheet_name):
+    if not values or len(values) < 2:
+        return []
+    headers = [str(h).strip() for h in values[0]]
+    items = []
+    for idx, row in enumerate(values[1:], start=2):
+        row_obj = {"row_id": f"{sheet_name}:{idx}", "_row_index": idx, "_sheet": sheet_name}
+        for col_i, h in enumerate(headers):
+            val = row[col_i] if col_i < len(row) else ""
+            row_obj[h] = val
+            row_obj[h.lower()] = val
+        items.append(row_obj)
+    return items
 
 @genie_bp.route("/")
 def genie_root():
     return redirect("/genie/app")
-
 
 @genie_bp.route("/manifest.json")
 def genie_manifest():
@@ -52,13 +63,11 @@ def genie_manifest():
     }
     return Response(json.dumps(manifest, ensure_ascii=False), mimetype="application/manifest+json")
 
-
 @genie_bp.route("/api/auth", methods=["POST"])
 def genie_auth():
     if _check_genie_pin(request):
         return jsonify({"ok": True})
     return jsonify({"ok": False, "error": "PIN 碼錯誤"}), 401
-
 
 @genie_bp.route("/api/dash", methods=["GET"])
 def genie_dash():
@@ -69,125 +78,280 @@ def genie_dash():
     if force:
         genie_gas.clear_cache()
 
-    res = genie_gas.call("get_dashboard", use_cache=not force)
-    if not res.get("ok"):
-        return jsonify({"ok": False, "error": res.get("error", "讀取試算表失敗")}), 500
+    if not genie_gas.url:
+        return jsonify({"ok": False, "error": "Missing GENIE_GAS_URL"}), 500
 
-    return jsonify(res)
-# === END: genie_app.py (第 1/4 段 - 藍圖設定、PIN 驗證、PWA 與儀表板讀取 API) ===
+    sheets = genie_gas.read_multi_sheets(["intake", "todo", "project", "settings"], use_cache=not force)
 
+    raw_records = _rows_to_dicts(sheets.get("intake", []), "intake")
+    records = []
+    for r in reversed(raw_records):
+        records.append({
+            "row_id": r.get("row_id"),
+            "category": r.get("category") or r.get("type") or r.get("分類") or "memo",
+            "date": str(r.get("date") or r.get("日期") or "")[:10],
+            "item": r.get("item") or r.get("title") or r.get("內容") or r.get("項目") or "",
+            "amount": r.get("amount") or r.get("金額") or 0,
+            "sub_cat": r.get("sub_cat") or r.get("tag") or r.get("子分類") or "",
+            "note": r.get("note") or r.get("備註") or "",
+            "star": str(r.get("star") or r.get("星標") or "").lower() in ("true", "1", "yes", "⭐")
+        })
 
-# === START: shared_core.py (第 2/2 段 - 共用 AI 多引擎調度中心) ===
-def call_gemini(prompt, system_prompt="", json_mode=False, model=None):
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError("Missing GEMINI_API_KEY")
+    raw_todos = _rows_to_dicts(sheets.get("todo", []), "todo")
+    todos = []
+    for t in reversed(raw_todos):
+        todos.append({
+            "row_id": t.get("row_id"),
+            "text": t.get("text") or t.get("task") or t.get("item") or t.get("事項") or "",
+            "due": str(t.get("due") or t.get("date") or t.get("到期日") or "")[:10],
+            "tag": t.get("tag") or t.get("project") or t.get("標籤") or "",
+            "done": str(t.get("done") or t.get("status") or t.get("完成") or "").lower() in ("true", "1", "done", "已完成")
+        })
 
-    target_model = model or os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
-    base = "https://" + "https://googleapis.com"
-    url = f"{base}{target_model}:generateContent?key={api_key}"
+    raw_projs = _rows_to_dicts(sheets.get("project", []), "project")
+    projects = []
+    for p in reversed(raw_projs):
+        projects.append({
+            "row_id": p.get("row_id"),
+            "name": p.get("name") or p.get("project") or p.get("title") or p.get("專案") or "",
+            "status": p.get("status") or p.get("狀態") or "進行中",
+            "note": p.get("note") or p.get("goal") or p.get("備註") or ""
+        })
 
-    payload = {
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.4}
-    }
-    if system_prompt:
-        payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
-    if json_mode:
-        payload["generationConfig"]["responseMimeType"] = "application/json"
+    settings = {}
+    for s in _rows_to_dicts(sheets.get("settings", []), "settings"):
+        k = str(s.get("key") or s.get("name") or "").strip()
+        if k:
+            settings[k] = s.get("value") or s.get("val") or ""
 
-    resp = requests.post(url, json=payload, timeout=30)
-    if resp.status_code != 200:
-        raise RuntimeError(f"Gemini HTTP {resp.status_code}: {resp.text[:200]}")
-
-    data = resp.json()
-    candidates = data.get("candidates", [])
-    if not candidates:
-        raise RuntimeError("Gemini returned empty candidates")
-
-    parts = candidates[0].get("content", {}).get("parts", [])
-    return "".join(p.get("text", "") for p in parts).strip()
-
-
-def call_openai_compatible(url, api_key, model, prompt, system_prompt="", json_mode=False):
-    if not api_key:
-        raise RuntimeError("Missing API Key")
-
-    messages = []
-    if system_prompt:
-        messages.append({"role": "system", "content": system_prompt})
-    messages.append({"role": "user", "content": prompt})
-
-    payload = {
-        "model": model,
-        "messages": messages,
-        "temperature": 0.4
-    }
-    if json_mode:
-        payload["response_format"] = {"type": "json_object"}
-
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json"
-    }
-    resp = requests.post(url, json=payload, headers=headers, timeout=30)
-    if resp.status_code != 200:
-        raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
-
-    data = resp.json()
-    choices = data.get("choices", [])
-    if not choices:
-        raise RuntimeError("API returned empty choices")
-
-    return choices[0].get("message", {}).get("content", "").strip()
+    return jsonify({
+        "ok": True,
+        "records": records,
+        "todos": todos,
+        "projects": projects,
+        "settings": settings
+    })
+# === END: genie_app.py (第 1 段 - 藍圖設定、PIN 驗證與對齊 GAS_Genie 儀表板讀取) ===
 
 
-def call_groq(prompt, system_prompt="", json_mode=False, model="llama-3.3-70b-versatile"):
-    api_key = os.environ.get("GROQ_API_KEY", "").strip()
-    url = "https://" + "https://groq.com"
-    return call_openai_compatible(
-        url,
-        api_key,
-        model,
-        prompt,
-        system_prompt=system_prompt,
-        json_mode=json_mode
+# === START: genie_app.py (第 2 段 - 對齊 GAS_Genie 寫入與更新 API) ===
+def _build_sheet_row(sheet_name, field_map):
+    values = genie_gas.read_sheet(sheet_name, use_cache=True)
+    if not values or not values[0]:
+        return list(field_map.values())
+    headers = [str(h).strip() for h in values[0]]
+    row = []
+    for h in headers:
+        hl = h.lower()
+        val = ""
+        for k, v in field_map.items():
+            if hl == k.lower() or h == k:
+                val = v
+                break
+        row.append(val)
+    return row
+
+def _update_sheet_cell_by_row_id(row_id, updates_map):
+    if not row_id or ":" not in str(row_id):
+        return {"ok": False, "error": "Invalid row_id"}
+    sheet_name, idx_str = str(row_id).split(":", 1)
+    row_index = int(idx_str)
+    values = genie_gas.read_sheet(sheet_name, use_cache=False)
+    if not values or len(values) < row_index:
+        return {"ok": False, "error": "Row not found"}
+    headers = [str(h).strip() for h in values[0]]
+    current_row = list(values[row_index - 1])
+    while len(current_row) < len(headers):
+        current_row.append("")
+    for col_i, h in enumerate(headers):
+        hl = h.lower()
+        for k, v in updates_map.items():
+            if hl == k.lower() or h == k:
+                current_row[col_i] = v
+                break
+    return genie_gas.post_json({
+        "sheet": sheet_name,
+        "action": "update",
+        "row_index": row_index,
+        "row": current_row
+    })
+
+@genie_bp.route("/api/parse", methods=["POST"])
+def genie_parse():
+    if not _check_genie_pin(request):
+        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+
+    body = request.get_json(silent=True) or {}
+    text = str(body.get("text", "")).strip()
+    prefer = str(body.get("engine", "gemini")).strip().lower()
+    if not text:
+        return jsonify({"ok": False, "error": "請輸入內容"}), 400
+
+    today = get_hk_date_str()
+    now_time = get_hk_time_str()
+    sys_prompt = (
+        f"你是 Genie 個人生活與財務解析助手。今天香港日期是 {today}，時間 {now_time}。"
+        "請分析使用者輸入的句子，判斷屬於哪一類並回傳嚴格 JSON 格式："
+        '{"category":"expense|income|memo|health|todo",'
+        '"date":"YYYY-MM-DD","item":"項目名稱","amount":0,'
+        '"sub_cat":"子分類","note":"備註","reply":"簡短確認回覆"}'
+        "若無法判斷金額則 amount 為 0，只輸出 JSON，不要加任何 Markdown 標記。"
     )
 
+    ai_res = ask_ai(text, system_prompt=sys_prompt, json_mode=True, prefer=prefer)
+    if not ai_res.get("ok"):
+        return jsonify({"ok": False, "error": ai_res.get("error", "AI 解析失敗")}), 500
 
-def call_openrouter(prompt, system_prompt="", json_mode=False, model="google/gemini-2.0-flash-001"):
-    api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
-    url = "https://" + "openrouter.ai/api/v1/chat/completions"
-    return call_openai_compatible(
-        url,
-        api_key,
-        model,
-        prompt,
-        system_prompt=system_prompt,
-        json_mode=json_mode
+    parsed = safe_json_extract(ai_res.get("text", ""))
+    if not parsed:
+        return jsonify({"ok": False, "error": "AI 回傳格式無法解析", "raw": ai_res.get("text")}), 500
+
+    return jsonify({"ok": True, "engine": ai_res.get("engine"), "data": parsed})
+
+@genie_bp.route("/api/record", methods=["POST"])
+def genie_record():
+    if not _check_genie_pin(request):
+        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+
+    body = request.get_json(silent=True) or {}
+    if body.get("sub_action") == "toggle_star":
+        star_val = "TRUE" if body.get("star") else ""
+        res = _update_sheet_cell_by_row_id(
+            body.get("row_id"),
+            {"star": star_val, "星標": star_val}
+        )
+        return jsonify({"ok": True, "res": res})
+
+    fmap = {
+        "date": body.get("date") or get_hk_date_str(),
+        "日期": body.get("date") or get_hk_date_str(),
+        "category": body.get("category") or "memo",
+        "type": body.get("category") or "memo",
+        "分類": body.get("category") or "memo",
+        "item": body.get("item") or "",
+        "title": body.get("item") or "",
+        "項目": body.get("item") or "",
+        "內容": body.get("item") or "",
+        "amount": body.get("amount") or 0,
+        "金額": body.get("amount") or 0,
+        "sub_cat": body.get("sub_cat") or "",
+        "tag": body.get("sub_cat") or "",
+        "子分類": body.get("sub_cat") or "",
+        "note": body.get("note") or "",
+        "備註": body.get("note") or "",
+        "star": "",
+        "星標": ""
+    }
+    row = _build_sheet_row("intake", fmap)
+    res = genie_gas.post_json({"sheet": "intake", "action": "append", "rows": [row]})
+    return jsonify({"ok": True, "res": res})
+
+@genie_bp.route("/api/todo", methods=["POST"])
+def genie_todo():
+    if not _check_genie_pin(request):
+        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+
+    body = request.get_json(silent=True) or {}
+    if body.get("sub_action") == "toggle":
+        done_val = "TRUE" if body.get("done") else ""
+        res = _update_sheet_cell_by_row_id(
+            body.get("row_id"),
+            {"done": done_val, "status": "已完成" if body.get("done") else "待辦", "完成": done_val}
+        )
+        return jsonify({"ok": True, "res": res})
+
+    fmap = {
+        "text": body.get("text") or "",
+        "task": body.get("text") or "",
+        "item": body.get("text") or "",
+        "事項": body.get("text") or "",
+        "due": body.get("due") or "",
+        "date": body.get("due") or "",
+        "到期日": body.get("due") or "",
+        "tag": body.get("tag") or "",
+        "project": body.get("tag") or "",
+        "標籤": body.get("tag") or "",
+        "done": "",
+        "status": "待辦",
+        "完成": ""
+    }
+    row = _build_sheet_row("todo", fmap)
+    res = genie_gas.post_json({"sheet": "todo", "action": "append", "rows": [row]})
+    return jsonify({"ok": True, "res": res})
+
+@genie_bp.route("/api/project", methods=["POST"])
+def genie_project():
+    if not _check_genie_pin(request):
+        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+
+    body = request.get_json(silent=True) or {}
+    fmap = {
+        "name": body.get("name") or "",
+        "project": body.get("name") or "",
+        "title": body.get("name") or "",
+        "專案": body.get("name") or "",
+        "status": body.get("status") or "進行中",
+        "狀態": body.get("status") or "進行中",
+        "note": body.get("note") or "",
+        "goal": body.get("note") or "",
+        "備註": body.get("note") or ""
+    }
+    row = _build_sheet_row("project", fmap)
+    res = genie_gas.post_json({"sheet": "project", "action": "append", "rows": [row]})
+    return jsonify({"ok": True, "res": res})
+
+@genie_bp.route("/api/settings", methods=["POST"])
+def genie_settings():
+    if not _check_genie_pin(request):
+        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+
+    body = request.get_json(silent=True) or {}
+    core_prompt = str(body.get("core_prompt", "")).strip()
+    values = genie_gas.read_sheet("settings", use_cache=False)
+    for idx, row in enumerate(values[1:], start=2):
+        if row and str(row[0]).strip() == "core_prompt":
+            res = genie_gas.post_json({
+                "sheet": "settings",
+                "action": "update",
+                "row_index": idx,
+                "row": ["core_prompt", core_prompt]
+            })
+            return jsonify({"ok": True, "res": res})
+    res = genie_gas.post_json({
+        "sheet": "settings",
+        "action": "append",
+        "rows": [["core_prompt", core_prompt]]
+    })
+    return jsonify({"ok": True, "res": res})
+
+@genie_bp.route("/api/chat", methods=["POST"])
+def genie_chat():
+    if not _check_genie_pin(request):
+        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+
+    body = request.get_json(silent=True) or {}
+    message = str(body.get("message", "")).strip()
+    prefer = str(body.get("engine", "gemini")).strip().lower()
+    core_prompt = str(body.get("core_prompt", "")).strip()
+    context_summary = str(body.get("context", "")).strip()
+
+    if not message:
+        return jsonify({"ok": False, "error": "請輸入對話內容"}), 400
+
+    sys_prompt = (
+        f"你是 Genie 個人生活與財務智能總管，目前香港時間：{get_hk_iso_str()}。"
+        f"{core_prompt}\n"
+        f"以下是使用者近期的資料摘要供參考：\n{context_summary}\n"
+        "請用自然、精簡且貼心的繁體中文回答。"
     )
 
+    ai_res = ask_ai(message, system_prompt=sys_prompt, json_mode=False, prefer=prefer)
+    if not ai_res.get("ok"):
+        return jsonify({"ok": False, "error": ai_res.get("error", "對話失敗")}), 500
 
-def ask_ai(prompt, system_prompt="", json_mode=False, prefer="gemini"):
-    engines = []
-    if prefer == "groq":
-        engines = [("groq", call_groq), ("gemini", call_gemini), ("openrouter", call_openrouter)]
-    elif prefer == "openrouter":
-        engines = [("openrouter", call_openrouter), ("gemini", call_gemini), ("groq", call_groq)]
-    else:
-        engines = [("gemini", call_gemini), ("groq", call_groq), ("openrouter", call_openrouter)]
+    return jsonify({"ok": True, "engine": ai_res.get("engine"), "reply": ai_res.get("text")})
+# === END: genie_app.py (第 2 段 - 對齊 GAS_Genie 寫入與更新 API) ===
 
-    errors = []
-    for name, fn in engines:
-        try:
-            res = fn(prompt, system_prompt=system_prompt, json_mode=json_mode)
-            if res:
-                return {"ok": True, "engine": name, "text": res}
-        except Exception as e:
-            errors.append(f"{name}: {str(e)}")
-
-    return {"ok": False, "error": " | ".join(errors)}
-# === END: shared_core.py (第 2/2 段 - 共用 AI 多引擎調度中心) ===
 
 
 # === START: genie_app.py (第 3 段 - HTML 頭部與雙主題 CSS 樣式) ===
