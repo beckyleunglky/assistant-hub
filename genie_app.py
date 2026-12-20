@@ -1,4 +1,4 @@
-# === START: genie_app.py (第 1 段 - 藍圖設定、PIN 驗證、真實 PNG 圖示與 SW 路由) ===
+# === START: genie_app.py (第 1A 段 - 藍圖設定、PIN 驗證與引入庫存模組) ===
 import os
 import re
 import json
@@ -30,6 +30,12 @@ from record_module import (
     build_records_context,
     EDIT_MODAL_HTML,
     RECORD_JS_COMMON,
+)
+from inventory_module import (
+    get_latest_inventory_summary,
+    build_inventory_prompt_block,
+    calc_next_inventory_rows,
+    INVENTORY_JS_HELPER,
 )
 
 genie_bp = Blueprint("genie", __name__)
@@ -208,7 +214,11 @@ def _build_genie_records(sheets):
 
     records.sort(key=lambda x: x.get("date") or "", reverse=True)
     return records
+# === END: genie_app.py (第 1A 段 - 藍圖設定、PIN 驗證與引入庫存模組) ===
 
+
+
+# === START: genie_app.py (第 1B 段 - SW、PNG 圖示、Manifest 與 /api/dash 路由) ===
 @genie_bp.route("/")
 def genie_root():
     return redirect("/genie/app")
@@ -270,6 +280,7 @@ def genie_dash():
     sheets = genie_gas.read_multi_sheets(target_sheets, use_cache=not force)
 
     records = _build_genie_records(sheets)
+    inv_summary = get_latest_inventory_summary(sheets.get("Inventory", []), sub_col_name="牌子")
     todos, todo_lists = parse_todo_sheet(sheets.get("to-do", []), "to-do")
     notes = parse_notes_sheet(sheets.get("notes", []), "notes")
 
@@ -286,12 +297,15 @@ def genie_dash():
     return jsonify({
         "ok": True,
         "records": records,
+        "inventory_summary": inv_summary,
         "todos": todos,
         "todo_lists": todo_lists,
         "notes": notes,
         "tags": tags
     })
-# === END: genie_app.py (第 1 段 - 藍圖設定、PIN 驗證、真實 PNG 圖示與 SW 路由) ===
+# === END: genie_app.py (第 1B 段 - SW、PNG 圖示、Manifest 與 /api/dash 路由) ===
+
+
 
 
 
