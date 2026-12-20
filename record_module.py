@@ -1,4 +1,4 @@
-# === START: record_module.py (第 1 段 - 共用智慧一句寫入、查詢與數量單價總金額雙向計算) ===
+# === START: record_module.py (第 1 段 - 共用智慧一句寫入、查詢與自動跟隨裝置時區引擎) ===
 import re
 from shared_core import ask_ai, safe_json_extract, get_hk_date_str, get_hk_time_str
 
@@ -30,11 +30,12 @@ def calc_qty_unit_total(qty, unit_price, amount):
     a_out = int(a) if a.is_integer() else round(a, 2)
     return q_out, u_out, a_out
 
-def smart_parse_or_query(text, schema_hint, records_summary, prefer="gemini"):
-    today = get_hk_date_str()
-    now_time = get_hk_time_str()
+def smart_parse_or_query(text, schema_hint, records_summary, prefer="gemini", client_date="", client_time="", client_tz=""):
+    today = client_date or get_hk_date_str()
+    now_time = client_time or get_hk_time_str()
+    tz_label = f"（時區：{client_tz}）" if client_tz else ""
     sys_prompt = (
-        f"你是智能資料管家。今天香港日期 {today}，時間 {now_time}。\n"
+        f"你是智能資料管家。使用者所在地當前日期 {today}，時間 {now_time}{tz_label}。\n"
         "請先判斷使用者的輸入是【A. 新增紀錄】還是【B. 查詢/提問過往紀錄】：\n"
         "【情況 A：新增紀錄】\n"
         "如果使用者在記錄一筆或多筆新事件（例如消費、飲食、庫存變動、測量數值、維修、採購），"
@@ -108,12 +109,10 @@ def build_records_context(records, query_text="", limit=100):
         amt_s = f"${amt}" if amt else ""
         lines.append(f"{dt} [{cat}] {item} {amt_s} {sub} {note}".strip())
     return "\n".join(lines)
-# === END: record_module.py (第 1 段 - 共用智慧一句寫入、查詢與數量單價總金額雙向計算) ===
+# === END: record_module.py (第 1 段 - 共用智慧一句寫入、查詢與自動跟隨裝置時區引擎) ===
 
 
-
-
-# === START: record_module.py (第 2 段 - 共用雙模式預覽、小標題修改彈窗與數量單價總金額互算) ===
+# === START: record_module.py (第 2 段 - 共用雙模式預覽、小標題修改彈窗與自動傳送裝置時區) ===
 EDIT_MODAL_HTML = r'''<div id="editRecMask" class="modal-mask hidden">
   <div class="modal-box" style="max-width:440px;">
     <div style="font-size:16px;font-weight:800;margin-bottom:10px;" id="editModalTitle">✏️ 修改紀錄內容</div>
@@ -132,6 +131,18 @@ EDIT_MODAL_HTML = r'''<div id="editRecMask" class="modal-mask hidden">
 
 RECORD_JS_COMMON = r'''
 let PARSED_ITEMS = [];
+
+function getDeviceClock() {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  let tz = "";
+  try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch (e) {}
+  return { client_date: y + "-" + m + "-" + day, client_time: hh + ":" + mm, client_tz: tz };
+}
 
 function clearPreviewBox() {
   document.getElementById("smartInput").value = "";
@@ -193,10 +204,11 @@ async function aiParseInput() {
   if (!text) return alert("請先輸入內容或問題");
   setSync("處理中...");
   try {
+    const clk = getDeviceClock();
     const res = await fetch(BASE_PATH + "/api/parse", {
       method: "POST",
       headers: apiHeaders(),
-      body: JSON.stringify({ text })
+      body: JSON.stringify({ text, ...clk })
     });
     const out = await res.json();
     if (!out.ok) {
@@ -238,10 +250,11 @@ async function confirmSaveRecord() {
   if (!items.length) return alert("預覽內容不能為空");
   setSync("寫入中...");
   try {
+    const clk = getDeviceClock();
     const res = await fetch(BASE_PATH + "/api/record", {
       method: "POST",
       headers: apiHeaders(),
-      body: JSON.stringify({ items })
+      body: JSON.stringify({ items, ...clk })
     });
     const out = await res.json();
     if (!out.ok) {
@@ -255,6 +268,7 @@ async function confirmSaveRecord() {
   }
 }
 '''
-# === END: record_module.py (第 2 段 - 共用雙模式預覽、小標題修改彈窗與數量單價總金額互算) ===
+# === END: record_module.py (第 2 段 - 共用雙模式預覽、小標題修改彈窗與自動傳送裝置時區) ===
+
 
 
