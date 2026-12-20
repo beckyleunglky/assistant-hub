@@ -1,22 +1,6 @@
-# === START: cal_module.py (第 1 段 - 對齊 GAS get_cal / cal_add / cal_update 的日曆後端引擎) ===
+# === START: cal_module.py (第 1 段 - 自動跟隨裝置所在時區的 Google Calendar 後端引擎) ===
 import urllib.request
-import urllib.parse
 import json
-from datetime import datetime, timedelta, timezone
-
-HK_TZ = timezone(timedelta(hours=8))
-
-def _to_hk_str(iso_str, is_all_day=False):
-    s = str(iso_str or "").strip()
-    if not s:
-        return "", ""
-    try:
-        dt = datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone(HK_TZ)
-        if is_all_day:
-            return dt.strftime("%Y-%m-%d"), "全天"
-        return dt.strftime("%Y-%m-%d"), dt.strftime("%H:%M")
-    except Exception:
-        return s[:10], ""
 
 def fetch_cal_events(gas_client, days=30, use_cache=True):
     events = []
@@ -29,16 +13,12 @@ def fetch_cal_events(gas_client, days=30, use_cache=True):
         with urllib.request.urlopen(req, timeout=15) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         for ev in data.get("events", []):
-            is_all = bool(ev.get("all_day"))
-            d_str, t_str = _to_hk_str(ev.get("start"), is_all)
-            _, end_t = _to_hk_str(ev.get("end"), is_all)
             events.append({
                 "id": ev.get("id") or "",
                 "title": ev.get("title") or "",
-                "all_day": is_all,
-                "date": d_str,
-                "time": t_str,
-                "end_time": end_t,
+                "all_day": bool(ev.get("all_day")),
+                "start": str(ev.get("start") or ""),
+                "end": str(ev.get("end") or ""),
                 "location": ev.get("location") or ""
             })
     except Exception:
@@ -55,11 +35,12 @@ def handle_cal_action(gas_client, body):
         return {"ok": True, "res": res}
 
     title = str(body.get("title") or "").strip()
-    date_s = str(body.get("date") or "").strip()
+    start_iso = str(body.get("start_iso") or "").strip()
+    end_iso = str(body.get("end_iso") or "").strip()
     all_day = bool(body.get("all_day"))
     loc = str(body.get("location") or "").strip()
 
-    if not title or not date_s:
+    if not title or not start_iso:
         return {"ok": False, "error": "請填寫標題與日期"}
 
     if all_day:
@@ -67,30 +48,24 @@ def handle_cal_action(gas_client, body):
             "action": "cal_add",
             "title": title,
             "all_day": True,
-            "start": f"{date_s}T00:00:00+08:00",
+            "start": start_iso,
             "location": loc
         })
         return {"ok": True, "res": res}
-
-    start_t = str(body.get("start_time") or "09:00").strip()
-    end_t = str(body.get("end_time") or "").strip()
-    if not end_t:
-        hh, mm = [int(x) for x in start_t.split(":")[:2]]
-        end_t = f"{(hh + 1) % 24:02d}:{mm:02d}"
 
     res = gas_client.post_json({
         "action": "cal_add",
         "title": title,
         "all_day": False,
-        "start": f"{date_s}T{start_t}:00+08:00",
-        "end": f"{date_s}T{end_t}:00+08:00",
+        "start": start_iso,
+        "end": end_iso or start_iso,
         "location": loc
     })
     return {"ok": True, "res": res}
-# === END: cal_module.py (第 1 段 - 對齊 GAS get_cal / cal_add / cal_update 的日曆後端引擎) ===
+# === END: cal_module.py (第 1 段 - 自動跟隨裝置所在時區的 Google Calendar 後端引擎) ===
 
 
-# === START: cal_module.py (第 2 段 - 手機自適應不爆框月曆網格與週視圖模組) ===
+# === START: cal_module.py (第 2 段 - 手機自適應月曆網格與自動跟隨裝置時區前端模組) ===
 CAL_HTML_CARD = r'''<div class="card" style="overflow:hidden;">
   <div class="card-title">
     <div style="display:flex;align-items:center;gap:6px;">
@@ -136,7 +111,40 @@ CAL_HTML_CARD = r'''<div class="card" style="overflow:hidden;">
 CAL_JS_LOGIC = r'''
 let CAL_VIEW = "month";
 let CAL_CURSOR = new Date();
-let CAL_SELECTED = new Date().toISOString().slice(0, 10);
+let CAL_SELECTED = "";
+
+function _fmtYMD(dt) {
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, "0");
+  const d = String(dt.getDate()).padStart(2, "0");
+  return y + "-" + m + "-" + d;
+}
+
+function _localIsoWithOffset(dateStr, timeStr) {
+  const parts = dateStr.split("-").map(Number);
+  const tParts = (timeStr || "00:00").split(":").map(Number);
+  const dt = new Date(parts[0], parts[1] - 1, parts[2], tParts[0] || 0, tParts[1] || 0, 0);
+  const offMin = -dt.getTimezoneOffset();
+  const sign = offMin >= 0 ? "+" : "-";
+  const absMin = Math.abs(offMin);
+  const oh = String(Math.floor(absMin / 60)).padStart(2, "0");
+  const om = String(absMin % 60).padStart(2, "0");
+  const hh = String(dt.getHours()).padStart(2, "0");
+  const mm = String(dt.getMinutes()).padStart(2, "0");
+  return dateStr + "T" + hh + ":" + mm + ":00" + sign + oh + ":" + om;
+}
+
+function _parseEventLocal(ev) {
+  const raw = String(ev.start || "");
+  if (!raw) return { date: "", time: "全天" };
+  const dt = new Date(raw);
+  if (isNaN(dt.getTime())) return { date: raw.slice(0, 10), time: ev.all_day ? "全天" : "" };
+  const dStr = _fmtYMD(dt);
+  if (ev.all_day) return { date: dStr, time: "全天" };
+  const hh = String(dt.getHours()).padStart(2, "0");
+  const mm = String(dt.getMinutes()).padStart(2, "0");
+  return { date: dStr, time: hh + ":" + mm };
+}
 
 function setCalView(v) {
   CAL_VIEW = v;
@@ -164,17 +172,13 @@ function toggleCalTimeRow() {
   document.getElementById("calTimeRow").classList.toggle("hidden", isAll);
 }
 
-function _fmtYMD(dt) {
-  const y = dt.getFullYear();
-  const m = String(dt.getMonth() + 1).padStart(2, "0");
-  const d = String(dt.getDate()).padStart(2, "0");
-  return y + "-" + m + "-" + d;
-}
-
 async function addCalEvent() {
   const title = document.getElementById("calTitle").value.trim();
   if (!title) return alert("請輸入日程標題");
+  const targetDate = CAL_SELECTED || _fmtYMD(new Date());
   const all_day = document.getElementById("calAllDay").checked;
+  const st = document.getElementById("calStartTime").value || "09:00";
+  const et = document.getElementById("calEndTime").value || "10:00";
   setSync("寫入日曆...");
   await fetch(BASE_PATH + "/api/cal", {
     method: "POST",
@@ -182,10 +186,9 @@ async function addCalEvent() {
     body: JSON.stringify({
       sub_action: "add",
       title,
-      date: CAL_SELECTED,
       all_day,
-      start_time: document.getElementById("calStartTime").value,
-      end_time: document.getElementById("calEndTime").value,
+      start_iso: _localIsoWithOffset(targetDate, all_day ? "00:00" : st),
+      end_iso: _localIsoWithOffset(targetDate, all_day ? "23:59" : et),
       location: document.getElementById("calLoc").value.trim()
     })
   });
@@ -210,17 +213,19 @@ function renderEvents() {
   const dayList = document.getElementById("calDayList");
   if (!grid || !dayList) return;
 
+  const todayStr = _fmtYMD(new Date());
+  if (!CAL_SELECTED) CAL_SELECTED = todayStr;
+
   const evs = DASH_DATA.events || [];
   const evMap = {};
   evs.forEach(e => {
-    if (!e.date) return;
-    if (!evMap[e.date]) evMap[e.date] = [];
-    evMap[e.date].push(e);
+    const parsed = _parseEventLocal(e);
+    if (!parsed.date) return;
+    if (!evMap[parsed.date]) evMap[parsed.date] = [];
+    evMap[parsed.date].push({ ...e, _localDate: parsed.date, _localTime: parsed.time });
   });
 
-  const todayStr = _fmtYMD(new Date());
   let cells = [];
-
   if (CAL_VIEW === "month") {
     const y = CAL_CURSOR.getFullYear(), m = CAL_CURSOR.getMonth();
     document.getElementById("calHeaderLabel").textContent = y + "年" + (m + 1) + "月";
@@ -262,12 +267,12 @@ function renderEvents() {
     dayList.innerHTML = '<div class="muted">當日暫無日程，可在下方新增</div>';
   } else {
     dayList.innerHTML = selEvs.map(e =>
-      '<div class="list-item"><div style="flex:1;"><div style="font-weight:700;font-size:14px;"><span class="badge">' + (e.time || "全天") + '</span> ' + e.title + '</div>'
+      '<div class="list-item"><div style="flex:1;"><div style="font-weight:700;font-size:14px;"><span class="badge">' + (e._localTime || "全天") + '</span> ' + e.title + '</div>'
       + (e.location ? '<div class="muted" style="margin-top:2px;">📍 ' + e.location + '</div>' : '')
       + '</div><button class="icon-btn" style="padding:2px 7px;font-size:11px;color:var(--danger);" onclick="deleteCalEvent(\'' + e.id + '\')">刪除</button></div>'
     ).join("");
   }
 }
 '''
-# === END: cal_module.py (第 2 段 - 手機自適應不爆框月曆網格與週視圖模組) ===
+# === END: cal_module.py (第 2 段 - 手機自適應月曆網格與自動跟隨裝置時區前端模組) ===
 
