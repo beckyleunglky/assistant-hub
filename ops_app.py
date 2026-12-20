@@ -1,9 +1,10 @@
-# === START: ops_app.py (第 1 段 - 藍圖設定、PIN 驗證、真實綠色 PNG 圖示與 SW 路由) ===
+# === START: ops_app.py (第 1 段 - 藍圖設定、PIN 驗證、真實綠色 PNG 圖示與並行讀取加速版) ===
 import os
 import json
 import zlib
 import struct
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from flask import Blueprint, request, jsonify, redirect, Response
 from shared_core import (
     ops_gas,
@@ -215,11 +216,14 @@ def ops_dash():
             return jsonify({"ok": False, "error": "Missing OPS_GAS_URL"}), 500
 
         target_sheets = ["Maintenance", "Purchasing", "Inventory", "to-do", "Tags"]
-        sheets = ops_gas.read_multi_sheets(target_sheets, use_cache=not force)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_sheets = pool.submit(ops_gas.read_multi_sheets, target_sheets, not force)
+            f_events = pool.submit(fetch_cal_events, ops_gas, 30, not force)
+            sheets = f_sheets.result()
+            events = f_events.result()
 
         records = _build_ops_records(sheets)
         todos, todo_lists = parse_todo_sheet(sheets.get("to-do", []), "to-do")
-        events = fetch_cal_events(ops_gas, days=30, use_cache=not force)
 
         tags = []
         for tg in _rows_to_dicts(sheets.get("Tags", []), "Tags"):
@@ -241,7 +245,8 @@ def ops_dash():
         })
     except Exception as e:
         return jsonify({"ok": False, "error": str(e), "trace": traceback.format_exc()[-400:]}), 500
-# === END: ops_app.py (第 1 段 - 藍圖設定、PIN 驗證、真實綠色 PNG 圖示與 SW 路由) ===
+# === END: ops_app.py (第 1 段 - 藍圖設定、PIN 驗證、真實綠色 PNG 圖示與並行讀取加速版) ===
+
 
 
 
