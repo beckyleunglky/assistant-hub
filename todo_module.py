@@ -167,8 +167,36 @@ def handle_todo_action(gas_client, default_sheet, body):
 # === END: todo_module.py (第 1 段 - 共用 To-Do 極速單格更新、編輯、刪除與讀取引擎) ===
 
 
-# === START: todo_module.py (第 2 段 - 共用 To-Do 樂觀更新與自動識別裝置所在時區前端模組) ===
-TODO_HTML_CARD = r'''<div class="card">
+# === START: todo_module.py (第 2 段 - 共用 To-Do 編輯彈窗與卡片 HTML) ===
+TODO_HTML_CARD = r'''<div id="editTodoMask" class="modal-mask hidden">
+  <div class="modal-box" style="max-width:420px;">
+    <div style="font-size:16px;font-weight:800;margin-bottom:10px;">✏️ 修改待辦事項</div>
+    <input type="hidden" id="editTodoRowId">
+    <div style="margin-bottom:8px;">
+      <div class="muted" style="font-size:11px;margin-bottom:3px;font-weight:600;">事項內容</div>
+      <input type="text" id="editTodoText" placeholder="待辦內容">
+    </div>
+    <div class="row">
+      <div style="flex:1;min-width:0;">
+        <div class="muted" style="font-size:11px;margin-bottom:3px;font-weight:600;">執行日期時間</div>
+        <input type="text" id="editTodoDue" placeholder="YYYY-MM-DD HH:MM">
+      </div>
+      <div style="flex:1;min-width:0;">
+        <div class="muted" style="font-size:11px;margin-bottom:3px;font-weight:600;">所屬分頁</div>
+        <select id="editTodoTag"></select>
+      </div>
+    </div>
+    <div class="row" style="margin-top:12px;margin-bottom:0;justify-content:space-between;align-items:center;">
+      <button class="btn btn-danger btn-sm" onclick="deleteTodoItem()">🗑️ 刪除</button>
+      <div style="display:flex;gap:8px;">
+        <button class="btn btn-sub btn-sm" onclick="closeEditTodoModal()">取消</button>
+        <button class="btn btn-sm" style="background:var(--success);" onclick="saveEditedTodo()">儲存修改</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="card">
   <div class="card-title">
     <span>📌 待辦分頁</span>
     <button class="btn btn-sub btn-sm" style="padding:3px 8px;font-size:11px;" onclick="createTodoList()">+ 新分頁</button>
@@ -185,7 +213,9 @@ TODO_HTML_CARD = r'''<div class="card">
   </div>
   <div id="todoList" style="margin-top:6px;"><div class="muted">載入中...</div></div>
 </div>'''
+# === END: todo_module.py (第 2 段 - 共用 To-Do 編輯彈窗與卡片 HTML) ===
 
+# === START: todo_module.py (第 3 段 - 共用 To-Do 樂觀更新、編輯與刪除前端 JS 邏輯) ===
 TODO_JS_LOGIC = r'''
 let CURRENT_TODO_LIST = "一般";
 
@@ -246,7 +276,7 @@ async function addTodo() {
 
   inputEl.value = "";
   const tempId = "temp:" + Date.now();
-  DASH_DATA.todos = [{ row_id: tempId, status_col: 3, text, due: dueVal, tag: targetList, done: false }, ...(DASH_DATA.todos || [])];
+  DASH_DATA.todos = [{ row_id: tempId, status_col: 3, text, due: dueVal, tag: targetList, created: nowLocalStr(), done: false }, ...(DASH_DATA.todos || [])];
   renderTodos();
   setSync("同步中...");
 
@@ -294,6 +324,84 @@ async function toggleTodo(rowId, done, statusCol) {
   }
 }
 
+function openEditTodoModal(rowId) {
+  const t = (DASH_DATA.todos || []).find(x => x.row_id === rowId);
+  if (!t) return;
+  document.getElementById("editTodoRowId").value = t.row_id;
+  document.getElementById("editTodoText").value = t.text || "";
+  document.getElementById("editTodoDue").value = formatLocalDue(t.due);
+
+  const allTodos = DASH_DATA.todos || [];
+  const serverLists = DASH_DATA.todo_lists || [];
+  const lists = [...new Set(["一般", ...serverLists, ...allTodos.map(x => x.tag || "一般")])];
+  const sel = document.getElementById("editTodoTag");
+  sel.innerHTML = lists.map(l => '<option value="' + l.replace(/"/g, "&quot;") + '">' + l + '</option>').join("");
+  sel.value = t.tag || "一般";
+
+  document.getElementById("editTodoMask").classList.remove("hidden");
+}
+
+function closeEditTodoModal() {
+  const m = document.getElementById("editTodoMask");
+  if (m) m.classList.add("hidden");
+}
+
+async function saveEditedTodo() {
+  const rowId = document.getElementById("editTodoRowId").value;
+  const text = document.getElementById("editTodoText").value.trim();
+  if (!text) return alert("待辦內容不能為空");
+  const due = document.getElementById("editTodoDue").value.trim();
+  const tag = document.getElementById("editTodoTag").value || "一般";
+
+  const target = (DASH_DATA.todos || []).find(x => x.row_id === rowId);
+  const isDone = target ? Boolean(target.done) : false;
+  const created = target ? (target.created || nowLocalStr()) : nowLocalStr();
+  if (target) {
+    target.text = text;
+    target.due = due;
+    target.tag = tag;
+  }
+  closeEditTodoModal();
+  renderTodos();
+  setSync("更新中...");
+
+  try {
+    const res = await fetch(BASE_PATH + "/api/todo", {
+      method: "POST",
+      headers: apiHeaders(),
+      body: JSON.stringify({ sub_action: "edit", row_id: rowId, text, due, tag, done: isDone, created })
+    });
+    const out = await res.json();
+    if (!out.ok) {
+      setSync("更新失敗", false);
+      alert("更新失敗：" + (out.error || "未知錯誤"));
+    }
+    setSync("已同步");
+  } catch (e) {
+    setSync("連線失敗", false);
+  }
+}
+
+async function deleteTodoItem() {
+  if (!confirm("確定要永久刪除這項待辦？")) return;
+  const rowId = document.getElementById("editTodoRowId").value;
+  DASH_DATA.todos = (DASH_DATA.todos || []).filter(x => x.row_id !== rowId);
+  closeEditTodoModal();
+  renderTodos();
+  setSync("刪除中...");
+
+  try {
+    await fetch(BASE_PATH + "/api/todo", {
+      method: "POST",
+      headers: apiHeaders(),
+      body: JSON.stringify({ sub_action: "delete", row_id: rowId })
+    });
+    await loadDash(true);
+  } catch (e) {
+    setSync("連線失敗", false);
+  }
+}
+
 function renderTodos() {
   const tabEl = document.getElementById("todoListTabs");
   const listEl = document.getElementById("todoList");
@@ -325,10 +433,17 @@ function renderTodos() {
     const isDone = Boolean(t.done);
     const sCol = t.status_col || 3;
     const dueDisp = formatLocalDue(t.due);
-    return '<div class="list-item"><div style="flex:1;' + (isDone ? "text-decoration:line-through;opacity:0.55;" : "") + '"><div style="font-weight:600;font-size:14px;">' + (t.text || "") + '</div><div class="muted">' + (dueDisp ? "📅 " + dueDisp : "") + '</div></div><button class="btn btn-sub btn-sm" onclick="toggleTodo(\'' + (t.row_id || "") + '\', ' + isDone + ', ' + sCol + ')">' + (isDone ? "↩️" : "✅") + '</button></div>';
+    const safeId = (t.row_id || "").replace(/'/g, "\\'");
+    return '<div class="list-item">'
+      + '<div style="flex:1;' + (isDone ? "text-decoration:line-through;opacity:0.55;" : "") + '">'
+      + '<div style="font-weight:600;font-size:14px;">' + (t.text || "") + '</div>'
+      + '<div class="muted">' + (dueDisp ? "📅 " + dueDisp : "") + '</div>'
+      + '</div>'
+      + '<div style="display:flex;gap:5px;align-items:center;">'
+      + '<button class="icon-btn" style="padding:4px 7px;" onclick="openEditTodoModal(\'' + safeId + '\')">✏️</button>'
+      + '<button class="btn btn-sub btn-sm" onclick="toggleTodo(\'' + safeId + '\', ' + isDone + ', ' + sCol + ')">' + (isDone ? "↩️" : "✅") + '</button>'
+      + '</div></div>';
   }).join("");
 }
 '''
-# === END: todo_module.py (第 2 段 - 共用 To-Do 樂觀更新與自動識別裝置所在時區前端模組) ===
-
-
+# === END: todo_module.py (第 3 段 - 共用 To-Do 樂觀更新、編輯與刪除前端 JS 邏輯) ===
