@@ -16,10 +16,11 @@ def parse_todo_sheet(values, sheet_name):
 
         status_raw = str(
             row_dict.get("狀態(todo/done)")
+            or row_dict.get("狀態(TODO/DONE)")
             or row_dict.get("狀態")
             or row_dict.get("status")
             or row_dict.get("done")
-            or ""
+            or (row[2] if len(row) > 2 else "")
         ).strip().lower()
 
         list_name = str(
@@ -37,7 +38,7 @@ def parse_todo_sheet(values, sheet_name):
             or row_dict.get("text")
             or row_dict.get("task")
             or row_dict.get("item")
-            or ""
+            or (row[1] if len(row) > 1 else "")
         ).strip()
 
         if text_val == "__LIST__":
@@ -94,16 +95,22 @@ def handle_todo_action(gas_client, default_sheet, body):
 
         headers = [str(h).strip() for h in values[0]]
         cur = list(values[row_index - 1])
-        while len(cur) < len(headers):
+        while len(cur) < max(len(headers), 3):
             cur.append("")
 
         done_flag = bool(body.get("done"))
+        updated_col = False
         for col_i, h in enumerate(headers):
             hl = h.lower()
-            if h == "狀態(todo/done)" or hl == "status" or h == "狀態":
+            if "狀態" in h or "status" in hl:
                 cur[col_i] = "done" if done_flag else "todo"
+                updated_col = True
             elif hl == "done" or h == "完成":
                 cur[col_i] = "TRUE" if done_flag else ""
+                updated_col = True
+
+        if not updated_col:
+            cur[2] = "done" if done_flag else "todo"
 
         res = gas_client.post_json({
             "sheet": sheet_name,
@@ -130,9 +137,9 @@ def handle_todo_action(gas_client, default_sheet, body):
                 row.append(due_val if text_val != "__LIST__" else "")
             elif "事項" in h or hl in ("text", "task", "item"):
                 row.append(text_val)
-            elif "狀態" in h or hl == "status":
+            elif "狀態" in h or "status" in hl:
                 row.append("todo")
-            elif "建立時間" in h or hl == "created_at":
+            elif "建立時間" in h or hl in ("created_at", "created"):
                 row.append(created_at)
             elif h in ("LIST", "List", "部門", "負責人") or hl in ("list", "dept", "owner"):
                 row.append(tag_val)
@@ -150,6 +157,7 @@ def handle_todo_action(gas_client, default_sheet, body):
     })
     return {"ok": True, "res": res}
 # === END: todo_module.py (第 1 段 - 共用 To-Do 後端讀取、分頁建立、新增與狀態切換引擎) ===
+
 
 
 # === START: todo_module.py (第 2 段 - 共用 To-Do 前端 HTML 卡片與 JS 渲染邏輯) ===
