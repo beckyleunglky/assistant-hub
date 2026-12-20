@@ -1,4 +1,4 @@
-# === START: ops_app.py (第 1 段 - 藍圖設定、PIN 驗證、真實綠色 PNG 圖示與並行讀取加速版) ===
+# === START: ops_app.py (第 1A 段 - 藍圖設定、PIN 驗證與引入庫存模組) ===
 import os
 import json
 import zlib
@@ -29,6 +29,12 @@ from cal_module import (
     handle_cal_action,
     CAL_HTML_CARD,
     CAL_JS_LOGIC,
+)
+from inventory_module import (
+    get_latest_inventory_summary,
+    build_inventory_prompt_block,
+    calc_next_inventory_rows,
+    INVENTORY_JS_HELPER,
 )
 
 ops_bp = Blueprint("ops", __name__)
@@ -165,7 +171,11 @@ def _build_ops_records(sheets):
 
     records.sort(key=lambda x: str(x.get("date") or ""), reverse=True)
     return records
+# === END: ops_app.py (第 1A 段 - 藍圖設定、PIN 驗證與引入庫存模組) ===
 
+
+
+# === START: ops_app.py (第 1B 段 - SW、綠色 PNG 圖示、Manifest 與 /api/dash 並行讀取路由) ===
 @ops_bp.route("/")
 def ops_root():
     return redirect("/ops/app")
@@ -223,6 +233,7 @@ def ops_dash():
             events = f_events.result()
 
         records = _build_ops_records(sheets)
+        inv_summary = get_latest_inventory_summary(sheets.get("Inventory", []), sub_col_name="位置(選填)")
         todos, todo_lists = parse_todo_sheet(sheets.get("to-do", []), "to-do")
 
         tags = []
@@ -238,6 +249,7 @@ def ops_dash():
         return jsonify({
             "ok": True,
             "records": records,
+            "inventory_summary": inv_summary,
             "todos": todos,
             "todo_lists": todo_lists,
             "events": events,
@@ -245,11 +257,10 @@ def ops_dash():
         })
     except Exception as e:
         return jsonify({"ok": False, "error": str(e), "trace": traceback.format_exc()[-400:]}), 500
-# === END: ops_app.py (第 1 段 - 藍圖設定、PIN 驗證、真實綠色 PNG 圖示與並行讀取加速版) ===
+# === END: ops_app.py (第 1B 段 - SW、綠色 PNG 圖示、Manifest 與 /api/dash 並行讀取路由) ===
 
 
-
-# === START: ops_app.py (第 2 段 - Ops 維修採購庫存解析寫入查詢、編輯刪除、Tags、To-Do 與 Calendar API) ===
+# === START: ops_app.py (第 2 段 - Ops 維修採購庫存解析寫入查詢、自動結餘加減、編輯刪除與 API) ===
 def _update_ops_row_by_id(row_id, new_cells):
     if not row_id or ":" not in str(row_id):
         return {"ok": False, "error": "Invalid row_id"}
@@ -288,17 +299,19 @@ def ops_parse():
         "3 類 Ops 新增紀錄格式：\n"
         "1) maintenance（維修紀錄）：{\"category\":\"maintenance\",\"date\":\"YYYY-MM-DD\",\"dept\":\"水吧|廚房|樓面|廳面|公司\",\"item\":\"維修項目\",\"location\":\"位置\",\"amount\":費用數字,\"person\":\"維修人\"}\n"
         "2) purchasing（採購紀錄，支援數量/單價/總金額任填兩項）：{\"category\":\"purchasing\",\"date\":\"YYYY-MM-DD\",\"dept\":\"水吧|廚房|樓面|公司\",\"item\":\"採購項目\",\"qty\":1,\"unit_price\":0,\"amount\":0}\n"
-        "3) inventory（庫存紀錄）：{\"category\":\"inventory\",\"date\":\"YYYY-MM-DD\",\"item\":\"物品名稱\",\"location\":\"位置(選填)\",\"qty\":數量(入庫正數/消耗負數),\"unit\":\"單位(如條/個/盞/盒)\"}"
+        "3) inventory（庫存紀錄，入庫正數、消耗負數）：{\"category\":\"inventory\",\"date\":\"YYYY-MM-DD\",\"item\":\"物品名稱\",\"location\":\"位置(選填)\",\"qty\":數量,\"unit\":\"單位(如條/個/盞/盒)\"}"
     )
 
     sheets = ops_gas.read_multi_sheets(["Maintenance", "Purchasing", "Inventory"], use_cache=False)
     records = _build_ops_records(sheets)
-    summary = build_records_context(records, query_text=text, limit=100)
+    inv_block = build_inventory_prompt_block(sheets.get("Inventory", []), sub_col_name="位置(選填)")
+    rec_summary = build_records_context(records, query_text=text, limit=100)
+    full_summary = (inv_block + "\n\n" + rec_summary).strip()
 
     out = smart_parse_or_query(
         text,
         schema_hint,
-        summary,
+        full_summary,
         prefer=prefer,
         client_date=str(body.get("client_date") or ""),
         client_time=str(body.get("client_time") or ""),
@@ -353,6 +366,8 @@ def ops_record():
 
     default_date = str(body.get("client_date") or get_hk_date_str()).strip()
     grouped = {}
+    pending_inv = []
+
     for it in items:
         cat = str(it.get("category") or "maintenance").strip().lower()
         date_str = str(it.get("date") or default_date).strip()
@@ -368,13 +383,17 @@ def ops_record():
             loc = str(it.get("location") or "").strip()
             qty = it.get("qty") if it.get("qty") not in (None, "") else 1
             unit = str(it.get("unit") or "個").strip()
-            grouped.setdefault("Inventory", []).append([date_str, item_name, loc, qty, unit, qty])
+            pending_inv.append({"date": date_str, "item": item_name, "sub": loc, "delta": qty, "unit": unit})
         else:
             dept = str(it.get("dept") or "公司").strip()
             loc = str(it.get("location") or "").strip()
             amt = it.get("amount") or 0
             person = str(it.get("person") or "").strip()
             grouped.setdefault("Maintenance", []).append([date_str, dept, item_name, loc, amt, person])
+
+    if pending_inv:
+        existing_inv = ops_gas.read_sheet("Inventory", use_cache=False)
+        grouped["Inventory"] = calc_next_inventory_rows(existing_inv, pending_inv, sub_col_name="位置(選填)")
 
     for sheet_name, rows in grouped.items():
         ops_gas.post_json({"sheet": sheet_name, "action": "append", "rows": rows})
@@ -421,7 +440,8 @@ def ops_cal():
         return jsonify({"ok": False, "error": "Unauthorized"}), 401
     out = handle_cal_action(ops_gas, request.get_json(silent=True) or {})
     return jsonify(out), (200 if out.get("ok") else 400)
-# === END: ops_app.py (第 2 段 - Ops 維修採購庫存解析寫入查詢、編輯刪除、Tags、To-Do 與 Calendar API) ===
+# === END: ops_app.py (第 2 段 - Ops 維修採購庫存解析寫入查詢、自動結餘加減、編輯刪除與 API) ===
+
 
 
 
@@ -558,6 +578,7 @@ OPS_HTML_BODY = EDIT_MODAL_HTML + r'''<body>
         <button class="pill" onclick="filterRecords('purchasing', this)">🛒 採購</button>
         <button class="pill" onclick="filterRecords('inventory', this)">📦 庫存</button>
       </div>
+      <div id="invSummaryBox" class="hidden"></div>
       <div id="recordList"><div class="muted">載入中...</div></div>
     </div>
   </div>
@@ -576,12 +597,11 @@ OPS_HTML_BODY = EDIT_MODAL_HTML + r'''<body>
 # === END: ops_app.py (第 4 段 - 綠色頂部列、Tag 管理彈窗與預設開啟 To-Do 的 3 分頁 HTML) ===
 
 
-
 # === START: ops_app.py (第 5 段 - 前端 JS 核心狀態、PIN 驗證、Tag 快捷與儀表板載入) ===
 OPS_JS_CORE = r'''<script>
 const BASE_PATH = "/ops";
 let APP_PIN = localStorage.getItem("ops_pin") || "";
-let DASH_DATA = { records: [], todos: [], todo_lists: [], events: [], tags: [] };
+let DASH_DATA = { records: [], inventory_summary: [], todos: [], todo_lists: [], events: [], tags: [] };
 let CURRENT_FILTER = "all";
 let ACTIVE_TAG_CAT = "";
 
@@ -770,6 +790,7 @@ async function loadDash(force = false) {
     }
     DASH_DATA = {
       records: data.records || [],
+      inventory_summary: data.inventory_summary || [],
       todos: data.todos || [],
       todo_lists: data.todo_lists || [],
       events: data.events || [],
@@ -789,8 +810,7 @@ async function loadDash(force = false) {
 
 
 
-
-# === START: ops_app.py (第 6 段 - 前端 JS 維修採購庫存預覽、小標題編輯、SW 註冊與 /app 路由組裝) ===
+# === START: ops_app.py (第 6 段 - 前端 JS 維修採購庫存預覽、小標題編輯、庫存總覽小卡與路由組裝) ===
 OPS_JS_RECORD = r'''
 const OPS_EDIT_SCHEMAS = {
   maintenance: [
@@ -899,6 +919,7 @@ async function deleteCurrentRecord() {
 }
 
 function renderRecords() {
+  renderInventorySummaryCard("invSummaryBox");
   const listEl = document.getElementById("recordList");
   const all = (DASH_DATA.records || []).map((r, i) => ({ ...r, _origIdx: i }));
   const filtered = all.filter(r => CURRENT_FILTER === "all" || r.category === CURRENT_FILTER);
@@ -933,10 +954,12 @@ def ops_app_page():
         + OPS_HTML_BODY
         + OPS_JS_CORE
         + RECORD_JS_COMMON
+        + INVENTORY_JS_HELPER
         + TODO_JS_LOGIC
         + CAL_JS_LOGIC
         + OPS_JS_RECORD
     )
     return Response(full_html, mimetype="text/html")
-# === END: ops_app.py (第 6 段 - 前端 JS 維修採購庫存預覽、小標題編輯、SW 註冊與 /app 路由組裝) ===
+# === END: ops_app.py (第 6 段 - 前端 JS 維修採購庫存預覽、小標題編輯、庫存總覽小卡與路由組裝) ===
+
 
