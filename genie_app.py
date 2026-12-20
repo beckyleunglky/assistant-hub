@@ -307,10 +307,7 @@ def genie_dash():
 
 
 
-
-
-
-# === START: genie_app.py (第 2A 段 - 接上雙向金額計算、即時關鍵字查詢與自動跟隨裝置時區引擎) ===
+# === START: genie_app.py (第 2A 段 - 接上雙向金額計算、庫存最新結餘查詢與自動加減寫入) ===
 def _update_row_by_id(row_id, new_cells):
     if not row_id or ":" not in str(row_id):
         return {"ok": False, "error": "Invalid row_id"}
@@ -349,7 +346,7 @@ def genie_parse():
         "5 類新增紀錄格式：\n"
         "1) accounting（記帳，支援數量/單價/總金額任填兩項）：{\"category\":\"accounting\",\"date\":\"YYYY-MM-DD\",\"sub_cat\":\"食|行|住|Kids|通訊|醫療|購物\",\"item\":\"項目\",\"qty\":1,\"unit_price\":0,\"amount\":0,\"note\":\"付款方式\"}\n"
         "2) intake（飲食，無需營養值）：{\"category\":\"intake\",\"date\":\"YYYY-MM-DD\",\"item\":\"食物\",\"qty\":份量數字,\"unit\":\"單位(如g/份/碗)\"}\n"
-        "3) inventory（庫存）：{\"category\":\"inventory\",\"date\":\"YYYY-MM-DD\",\"sub_cat\":\"牌子\",\"item\":\"物品\",\"qty\":數量,\"note\":\"單位\"}\n"
+        "3) inventory（庫存，入庫正數、消耗負數）：{\"category\":\"inventory\",\"date\":\"YYYY-MM-DD\",\"sub_cat\":\"牌子\",\"item\":\"物品\",\"qty\":數量,\"note\":\"單位\"}\n"
         "4) health（健康）：{\"category\":\"health\",\"date\":\"YYYY-MM-DD\",\"sub_cat\":\"Body Measurement\",\"item\":\"指標\",\"note\":\"數值連單位\"}\n"
         "5) skincare（護膚）：{\"category\":\"skincare\",\"date\":\"YYYY-MM-DD\",\"sub_cat\":\"早|晚\",\"item\":\"產品或儀器\",\"note\":\"皮膚狀況\"}"
     )
@@ -359,12 +356,14 @@ def genie_parse():
         use_cache=False
     )
     records = _build_genie_records(sheets)
-    summary = build_records_context(records, query_text=text, limit=100)
+    inv_block = build_inventory_prompt_block(sheets.get("Inventory", []), sub_col_name="牌子")
+    rec_summary = build_records_context(records, query_text=text, limit=100)
+    full_summary = (inv_block + "\n\n" + rec_summary).strip()
 
     out = smart_parse_or_query(
         text,
         schema_hint,
-        summary,
+        full_summary,
         prefer=prefer,
         client_date=str(body.get("client_date") or ""),
         client_time=str(body.get("client_time") or ""),
@@ -430,6 +429,8 @@ def genie_record():
     default_date = str(body.get("client_date") or get_hk_date_str()).strip()
     now_time = str(body.get("client_time") or get_hk_time_str()).strip()
     grouped = {}
+    pending_inv = []
+
     for it in items:
         cat = str(it.get("category") or "accounting").strip().lower()
         date_str = str(it.get("date") or default_date).strip()
@@ -445,7 +446,7 @@ def genie_record():
             grouped.setdefault("intake", []).append([date_str, now_time, item_name, qty_val, unit_val])
         elif cat == "inventory":
             qty = it.get("qty") if it.get("qty") is not None else (it.get("amount") or 1)
-            grouped.setdefault("Inventory", []).append([date_str, item_name, sub_cat, qty, note or "件", qty])
+            pending_inv.append({"date": date_str, "item": item_name, "sub": sub_cat, "delta": qty, "unit": note or "件"})
         elif cat in ("health", "medical"):
             val_str = note if note else str(it.get("amount") or "")
             grouped.setdefault("medical record", []).append([date_str, sub_cat or "Body Measurement", item_name, val_str])
@@ -455,11 +456,17 @@ def genie_record():
             q_v, u_v, a_v = calc_qty_unit_total(it.get("qty", 1), it.get("unit_price", 0), it.get("amount", 0))
             grouped.setdefault("accounting", []).append([date_str, sub_cat or "食", item_name, q_v, u_v, a_v, note or "八達通", 0])
 
+    if pending_inv:
+        existing_inv = genie_gas.read_sheet("Inventory", use_cache=False)
+        grouped["Inventory"] = calc_next_inventory_rows(existing_inv, pending_inv, sub_col_name="牌子")
+
     for sheet_name, rows in grouped.items():
         genie_gas.post_json({"sheet": sheet_name, "action": "append", "rows": rows})
 
     return jsonify({"ok": True, "saved_count": sum(len(v) for v in grouped.values())})
-# === END: genie_app.py (第 2A 段 - 接上雙向金額計算、即時關鍵字查詢與自動跟隨裝置時區引擎) ===
+# === END: genie_app.py (第 2A 段 - 接上雙向金額計算、庫存最新結餘查詢與自動加減寫入) ===
+
+
 
 
 
@@ -631,7 +638,7 @@ GENIE_HTML_TOP = r'''<body>
 
 
 
-# === START: genie_app.py (第 5 段 - Record 介面引用共用修改彈窗 HTML) ===
+# === START: genie_app.py (第 5 段 - Record 介面引用共用修改彈窗與庫存總覽預留區 HTML) ===
 GENIE_HTML_RECORD = EDIT_MODAL_HTML + r'''
 <div class="container">
   <div id="page-record" class="page active">
@@ -669,11 +676,12 @@ GENIE_HTML_RECORD = EDIT_MODAL_HTML + r'''
         <button class="pill" onclick="filterRecords('health', this)">❤️ 健康</button>
         <button class="pill" onclick="filterRecords('skincare', this)">✨ 護膚</button>
       </div>
+      <div id="invSummaryBox" class="hidden"></div>
       <div id="recordList"><div class="muted">載入中...</div></div>
     </div>
   </div>
 '''
-# === END: genie_app.py (第 5 段 - Record 介面引用共用修改彈窗 HTML) ===
+# === END: genie_app.py (第 5 段 - Record 介面引用共用修改彈窗與庫存總覽預留區 HTML) ===
 
 
 
@@ -701,7 +709,7 @@ GENIE_HTML_TABS = r'''  <div id="page-todo" class="page">
 GENIE_JS_CORE = r'''<script>
 const BASE_PATH = "/genie";
 let APP_PIN = localStorage.getItem("genie_pin") || "";
-let DASH_DATA = { records: [], todos: [], todo_lists: [], notes: [], tags: [] };
+let DASH_DATA = { records: [], inventory_summary: [], todos: [], todo_lists: [], notes: [], tags: [] };
 let CURRENT_FILTER = "all";
 let ACTIVE_TAG_CAT = "";
 
@@ -890,6 +898,7 @@ async function loadDash(force = false) {
     }
     DASH_DATA = {
       records: data.records || [],
+      inventory_summary: data.inventory_summary || [],
       todos: data.todos || [],
       todo_lists: data.todo_lists || [],
       notes: data.notes || [],
@@ -906,6 +915,7 @@ async function loadDash(force = false) {
 }
 '''
 # === END: genie_app.py (第 7 段 - 前端 JS 核心狀態、PIN 驗證、Tag 快捷與儀表板載入) ===
+
 
 
 # === START: genie_app.py (第 8A 段 - 前端 JS 多筆純文字預覽格式與解析 支援數量單價總金額) ===
@@ -975,7 +985,8 @@ function parseLinesToItems(rawText) {
 # === END: genie_app.py (第 8A 段 - 前端 JS 多筆純文字預覽格式與解析 支援數量單價總金額) ===
 
 
-# === START: genie_app.py (第 8B 段 - 前端 JS 呼叫共用小標題表單渲染、刪除與近期紀錄列表) ===
+
+# === START: genie_app.py (第 8B 段 - 前端 JS 呼叫共用小標題表單渲染、庫存總覽小卡與近期紀錄列表) ===
 GENIE_JS_RECORD_LIST = r'''
 const GENIE_EDIT_SCHEMAS = {
   accounting: [
@@ -1054,6 +1065,7 @@ async function deleteCurrentRecord() {
 }
 
 function renderRecords() {
+  renderInventorySummaryCard("invSummaryBox");
   const listEl = document.getElementById("recordList");
   const all = (DASH_DATA.records || []).map((r, i) => ({ ...r, _origIdx: i }));
   const filtered = all.filter(r => CURRENT_FILTER === "all" || r.category === CURRENT_FILTER);
@@ -1066,9 +1078,7 @@ function renderRecords() {
   }).join("");
 }
 '''
-# === END: genie_app.py (第 8B 段 - 前端 JS 呼叫共用小標題表單渲染、刪除與近期紀錄列表) ===
-
-
+# === END: genie_app.py (第 8B 段 - 前端 JS 呼叫共用小標題表單渲染、庫存總覽小卡與近期紀錄列表) ===
 
 
 
@@ -1100,6 +1110,7 @@ def genie_app_page():
         + GENIE_HTML_TABS
         + GENIE_JS_CORE
         + RECORD_JS_COMMON
+        + INVENTORY_JS_HELPER
         + GENIE_JS_RECORD
         + GENIE_JS_RECORD_LIST
         + TODO_JS_LOGIC
@@ -1108,4 +1119,5 @@ def genie_app_page():
     )
     return Response(full_html, mimetype="text/html")
 # === END: genie_app.py (第 9 段 - 前端初始化、SW 註冊與 /app 頁面組裝路由) ===
+
 
