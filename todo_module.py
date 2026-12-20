@@ -1,4 +1,4 @@
-# === START: todo_module.py (第 1 段 - 共用 To-Do 極速單格更新與原始時間輸出引擎) ===
+# === START: todo_module.py (第 1 段 - 共用 To-Do 極速單格更新、編輯、刪除與讀取引擎) ===
 from shared_core import get_hk_iso_str
 
 def parse_todo_sheet(values, sheet_name):
@@ -73,6 +73,13 @@ def parse_todo_sheet(values, sheet_name):
             or ""
         ).strip()
 
+        created_val = str(
+            row_dict.get("建立時間")
+            or row_dict.get("建立時間]")
+            or row_dict.get("created_at")
+            or (row[3] if len(row) > 3 else "")
+        ).strip()
+
         is_done = status_raw in ("done", "true", "1", "已完成")
         todos.append({
             "row_id": f"{sheet_name}:{idx}",
@@ -80,6 +87,7 @@ def parse_todo_sheet(values, sheet_name):
             "text": text_val,
             "due": due_val,
             "tag": list_name,
+            "created": created_val,
             "done": is_done
         })
 
@@ -111,6 +119,39 @@ def handle_todo_action(gas_client, default_sheet, body):
             return {"ok": False, "error": res.get("error", "GAS 更新失敗")}
         return {"ok": True, "res": res}
 
+    if sub == "edit":
+        row_id = str(body.get("row_id") or "")
+        if ":" not in row_id:
+            return {"ok": False, "error": "Invalid row_id"}
+        sheet_name, idx_str = row_id.split(":", 1)
+        row_index = int(idx_str)
+        due_val = str(body.get("due") or "").strip()
+        text_val = str(body.get("text") or "").strip()
+        tag_val = str(body.get("tag") or "一般").strip() or "一般"
+        done_flag = bool(body.get("done"))
+        created_val = str(body.get("created") or get_hk_iso_str()[:16]).strip()
+
+        row = [due_val, text_val, "done" if done_flag else "todo", created_val, tag_val]
+        res = gas_client.post_json({
+            "sheet": sheet_name,
+            "action": "update",
+            "row_index": row_index,
+            "row": row
+        })
+        return {"ok": True, "res": res}
+
+    if sub == "delete":
+        row_id = str(body.get("row_id") or "")
+        if ":" not in row_id:
+            return {"ok": False, "error": "Invalid row_id"}
+        sheet_name, idx_str = row_id.split(":", 1)
+        res = gas_client.post_json({
+            "sheet": sheet_name,
+            "action": "delete",
+            "row_index": int(idx_str)
+        })
+        return {"ok": True, "res": res}
+
     due_val = str(body.get("due") or "").strip()
     text_val = str(body.get("text") or "").strip()
     tag_val = str(body.get("tag") or "一般").strip() or "一般"
@@ -123,7 +164,8 @@ def handle_todo_action(gas_client, default_sheet, body):
         "rows": [row]
     })
     return {"ok": True, "res": res}
-# === END: todo_module.py (第 1 段 - 共用 To-Do 極速單格更新與原始時間輸出引擎) ===
+# === END: todo_module.py (第 1 段 - 共用 To-Do 極速單格更新、編輯、刪除與讀取引擎) ===
+
 
 # === START: todo_module.py (第 2 段 - 共用 To-Do 樂觀更新與自動識別裝置所在時區前端模組) ===
 TODO_HTML_CARD = r'''<div class="card">
