@@ -91,26 +91,27 @@ def handle_todo_action(gas_client, default_sheet, body):
         row_index = int(idx_str)
         values = gas_client.read_sheet(sheet_name, use_cache=False)
         if not values or len(values) < row_index:
-            return {"ok": False, "error": "Row not found"}
+            return {"ok": False, "error": f"找不到第 {row_index} 列"}
 
         headers = [str(h).strip() for h in values[0]]
-        cur = list(values[row_index - 1])
+        cur = [str(c) if c is not None else "" for c in values[row_index - 1]]
         while len(cur) < max(len(headers), 3):
             cur.append("")
 
         done_flag = bool(body.get("done"))
+        new_status = "done" if done_flag else "todo"
         updated_col = False
         for col_i, h in enumerate(headers):
             hl = h.lower()
             if "狀態" in h or "status" in hl:
-                cur[col_i] = "done" if done_flag else "todo"
+                cur[col_i] = new_status
                 updated_col = True
             elif hl == "done" or h == "完成":
                 cur[col_i] = "TRUE" if done_flag else ""
                 updated_col = True
 
         if not updated_col:
-            cur[2] = "done" if done_flag else "todo"
+            cur[2] = new_status
 
         res = gas_client.post_json({
             "sheet": sheet_name,
@@ -118,6 +119,8 @@ def handle_todo_action(gas_client, default_sheet, body):
             "row_index": row_index,
             "row": cur
         })
+        if isinstance(res, dict) and res.get("ok") is False:
+            return {"ok": False, "error": res.get("error", "GAS 更新失敗")}
         return {"ok": True, "res": res}
 
     due_val = str(body.get("due") or get_hk_date_str()).strip()
@@ -157,7 +160,6 @@ def handle_todo_action(gas_client, default_sheet, body):
     })
     return {"ok": True, "res": res}
 # === END: todo_module.py (第 1 段 - 共用 To-Do 後端讀取、分頁建立、新增與狀態切換引擎) ===
-
 
 
 # === START: todo_module.py (第 2 段 - 共用 To-Do 前端 HTML 卡片與 JS 渲染邏輯) ===
@@ -217,12 +219,22 @@ async function addTodo() {
 
 async function toggleTodo(rowId, done) {
   setSync("更新中...");
-  await fetch(BASE_PATH + "/api/todo", {
-    method: "POST",
-    headers: apiHeaders(),
-    body: JSON.stringify({ sub_action: "toggle", row_id: rowId, done: !done })
-  });
-  await loadDash(true);
+  try {
+    const res = await fetch(BASE_PATH + "/api/todo", {
+      method: "POST",
+      headers: apiHeaders(),
+      body: JSON.stringify({ sub_action: "toggle", row_id: rowId, done: !done })
+    });
+    const out = await res.json();
+    if (!out.ok) {
+      setSync("更新失敗", false);
+      return alert("勾選失敗：" + (out.error || "未知錯誤"));
+    }
+    await loadDash(true);
+  } catch (e) {
+    setSync("連線失敗", false);
+    alert("連線失敗，請重試");
+  }
 }
 
 function renderTodos() {
@@ -259,5 +271,6 @@ function renderTodos() {
 }
 '''
 # === END: todo_module.py (第 2 段 - 共用 To-Do 前端 HTML 卡片與 JS 渲染邏輯) ===
+
 
 
