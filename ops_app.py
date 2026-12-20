@@ -249,7 +249,6 @@ def ops_dash():
 
 
 
-
 # === START: ops_app.py (第 2 段 - Ops 維修採購庫存解析寫入查詢、編輯刪除、Tags、To-Do 與 Calendar API) ===
 def _update_ops_row_by_id(row_id, new_cells):
     if not row_id or ":" not in str(row_id):
@@ -296,7 +295,15 @@ def ops_parse():
     records = _build_ops_records(sheets)
     summary = build_records_context(records, query_text=text, limit=100)
 
-    out = smart_parse_or_query(text, schema_hint, summary, prefer=prefer)
+    out = smart_parse_or_query(
+        text,
+        schema_hint,
+        summary,
+        prefer=prefer,
+        client_date=str(body.get("client_date") or ""),
+        client_time=str(body.get("client_time") or ""),
+        client_tz=str(body.get("client_tz") or "")
+    )
     if not out.get("ok"):
         return jsonify(out), 500
     return jsonify(out)
@@ -344,10 +351,11 @@ def ops_record():
     if not isinstance(items, list) or not items:
         items = [body]
 
+    default_date = str(body.get("client_date") or get_hk_date_str()).strip()
     grouped = {}
     for it in items:
         cat = str(it.get("category") or "maintenance").strip().lower()
-        date_str = str(it.get("date") or get_hk_date_str()).strip()
+        date_str = str(it.get("date") or default_date).strip()
         item_name = str(it.get("item") or "").strip()
         if not item_name:
             continue
@@ -395,7 +403,8 @@ def ops_tags():
     name = str(body.get("name") or "").strip()
     template = str(body.get("template") or "").strip()
     category = str(body.get("category") or "").strip()
-    row = [new_id, name, template, get_hk_iso_str()[:16], category]
+    created_at = str(body.get("client_time") or get_hk_iso_str()[:16]).strip()
+    row = [new_id, name, template, created_at, category]
     res = ops_gas.post_json({"sheet": "Tags", "action": "append", "rows": [row]})
     return jsonify({"ok": True, "res": res})
 
@@ -413,6 +422,7 @@ def ops_cal():
     out = handle_cal_action(ops_gas, request.get_json(silent=True) or {})
     return jsonify(out), (200 if out.get("ok") else 400)
 # === END: ops_app.py (第 2 段 - Ops 維修採購庫存解析寫入查詢、編輯刪除、Tags、To-Do 與 Calendar API) ===
+
 
 
 # === START: ops_app.py (第 3 段 - HTML 頭部、綠色 Favicon 與雙主題 CSS 3 分頁版) ===
