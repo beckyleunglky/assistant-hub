@@ -1,4 +1,4 @@
-# === START: todo_module.py (第 1 段 - 共用 To-Do 後端讀取、分頁建立、新增與狀態切換引擎) ===
+# === START: todo_module.py (第 1 段 - 共用 To-Do 極速單格更新與讀取引擎) ===
 from shared_core import get_hk_date_str, get_hk_iso_str
 
 def parse_todo_sheet(values, sheet_name):
@@ -9,6 +9,12 @@ def parse_todo_sheet(values, sheet_name):
         return todos, todo_lists
 
     headers = [str(h).strip() for h in values[0]]
+    status_col = 3
+    for i, h in enumerate(headers, start=1):
+        if "狀態" in h or "status" in h.lower():
+            status_col = i
+            break
+
     for idx, row in enumerate(values[1:], start=2):
         row_dict = {}
         for col_i, h in enumerate(headers):
@@ -70,6 +76,7 @@ def parse_todo_sheet(values, sheet_name):
         is_done = status_raw in ("done", "true", "1", "已完成")
         todos.append({
             "row_id": f"{sheet_name}:{idx}",
+            "status_col": status_col,
             "text": text_val,
             "due": due_val,
             "tag": list_name,
@@ -89,35 +96,17 @@ def handle_todo_action(gas_client, default_sheet, body):
             return {"ok": False, "error": "Invalid row_id"}
         sheet_name, idx_str = row_id.split(":", 1)
         row_index = int(idx_str)
-        values = gas_client.read_sheet(sheet_name, use_cache=False)
-        if not values or len(values) < row_index:
-            return {"ok": False, "error": f"找不到第 {row_index} 列"}
-
-        headers = [str(h).strip() for h in values[0]]
-        cur = [str(c) if c is not None else "" for c in values[row_index - 1]]
-        while len(cur) < max(len(headers), 3):
-            cur.append("")
-
         done_flag = bool(body.get("done"))
         new_status = "done" if done_flag else "todo"
-        updated_col = False
-        for col_i, h in enumerate(headers):
-            hl = h.lower()
-            if "狀態" in h or "status" in hl:
-                cur[col_i] = new_status
-                updated_col = True
-            elif hl == "done" or h == "完成":
-                cur[col_i] = "TRUE" if done_flag else ""
-                updated_col = True
+        status_col = int(body.get("status_col") or 3)
 
-        if not updated_col:
-            cur[2] = new_status
-
+        # 直接單格極速寫入（省去先讀整張表的 1.5 秒延遲）
         res = gas_client.post_json({
             "sheet": sheet_name,
-            "action": "update",
+            "action": "update_cell",
             "row_index": row_index,
-            "row": cur
+            "col_index": status_col,
+            "value": new_status
         })
         if isinstance(res, dict) and res.get("ok") is False:
             return {"ok": False, "error": res.get("error", "GAS 更新失敗")}
@@ -130,39 +119,17 @@ def handle_todo_action(gas_client, default_sheet, body):
     tag_val = str(body.get("tag") or "一般").strip() or "一般"
     created_at = get_hk_iso_str()[:16]
 
-    values = gas_client.read_sheet(default_sheet, use_cache=True)
-    if values and values[0]:
-        headers = [str(h).strip() for h in values[0]]
-        row = []
-        for h in headers:
-            hl = h.lower()
-            if "執行時間" in h or hl in ("due", "date") or h == "到期日":
-                row.append(due_val if text_val != "__LIST__" else "")
-            elif "事項" in h or hl in ("text", "task", "item"):
-                row.append(text_val)
-            elif "狀態" in h or "status" in hl:
-                row.append("todo")
-            elif "建立時間" in h or hl in ("created_at", "created"):
-                row.append(created_at)
-            elif h in ("LIST", "List", "部門", "負責人") or hl in ("list", "dept", "owner"):
-                row.append(tag_val)
-            elif hl == "done" or h == "完成":
-                row.append("")
-            else:
-                row.append("")
-    else:
-        row = [due_val if text_val != "__LIST__" else "", text_val, "todo", created_at, tag_val]
-
+    row = [due_val if text_val != "__LIST__" else "", text_val, "todo", created_at, tag_val]
     res = gas_client.post_json({
         "sheet": default_sheet,
         "action": "append",
         "rows": [row]
     })
     return {"ok": True, "res": res}
-# === END: todo_module.py (第 1 段 - 共用 To-Do 後端讀取、分頁建立、新增與狀態切換引擎) ===
+# === END: todo_module.py (第 1 段 - 共用 To-Do 極速單格更新與讀取引擎) ===
 
 
-# === START: todo_module.py (第 2 段 - 共用 To-Do 前端 HTML 卡片與 JS 渲染邏輯) ===
+# === START: todo_module.py (第 2 段 - 共用 To-Do 樂觀更新秒回前端 HTML 與 JS 渲染邏輯) ===
 TODO_HTML_CARD = r'''<div class="card">
   <div class="card-title">
     <span>📌 待辦分頁</span>
@@ -193,45 +160,69 @@ async function createTodoList() {
   const name = prompt("請輸入新 To-Do 分頁名稱（例如：Travel、工作、採購）：");
   if (!name || !name.trim()) return;
   const cleanName = name.trim();
-  setSync("建立分頁...");
-  await fetch(BASE_PATH + "/api/todo", {
+  DASH_DATA.todo_lists = [...new Set([...(DASH_DATA.todo_lists || []), cleanName])];
+  CURRENT_TODO_LIST = cleanName;
+  renderTodos();
+  setSync("同步分頁...");
+  fetch(BASE_PATH + "/api/todo", {
     method: "POST",
     headers: apiHeaders(),
     body: JSON.stringify({ sub_action: "add", text: "__LIST__", due: "", tag: cleanName })
-  });
-  CURRENT_TODO_LIST = cleanName;
-  await loadDash(true);
+  }).then(() => setSync("已同步")).catch(() => setSync("同步失敗", false));
 }
 
 async function addTodo() {
-  const text = document.getElementById("todoText").value.trim();
+  const inputEl = document.getElementById("todoText");
+  const text = inputEl.value.trim();
   if (!text) return alert("請輸入待辦內容");
   const targetList = CURRENT_TODO_LIST || "一般";
-  setSync("新增中...");
-  await fetch(BASE_PATH + "/api/todo", {
-    method: "POST",
-    headers: apiHeaders(),
-    body: JSON.stringify({ sub_action: "add", text, due: document.getElementById("todoDue").value, tag: targetList })
-  });
-  document.getElementById("todoText").value = "";
-  await loadDash(true);
-}
+  const dueVal = document.getElementById("todoDue").value;
 
-async function toggleTodo(rowId, done) {
-  setSync("更新中...");
+  inputEl.value = "";
+  const tempId = "temp:" + Date.now();
+  DASH_DATA.todos = [{ row_id: tempId, status_col: 3, text, due: dueVal, tag: targetList, done: false }, ...(DASH_DATA.todos || [])];
+  renderTodos();
+  setSync("同步中...");
+
   try {
     const res = await fetch(BASE_PATH + "/api/todo", {
       method: "POST",
       headers: apiHeaders(),
-      body: JSON.stringify({ sub_action: "toggle", row_id: rowId, done: !done })
+      body: JSON.stringify({ sub_action: "add", text, due: dueVal, tag: targetList })
     });
     const out = await res.json();
     if (!out.ok) {
-      setSync("更新失敗", false);
-      return alert("勾選失敗：" + (out.error || "未知錯誤"));
+      setSync("新增失敗", false);
+      alert("新增失敗：" + (out.error || "未知錯誤"));
     }
     await loadDash(true);
   } catch (e) {
+    setSync("連線失敗", false);
+  }
+}
+
+async function toggleTodo(rowId, done, statusCol) {
+  const target = (DASH_DATA.todos || []).find(x => x.row_id === rowId);
+  if (target) {
+    target.done = !done;
+    renderTodos();
+  }
+  setSync("同步中...");
+  try {
+    const res = await fetch(BASE_PATH + "/api/todo", {
+      method: "POST",
+      headers: apiHeaders(),
+      body: JSON.stringify({ sub_action: "toggle", row_id: rowId, done: !done, status_col: statusCol || 3 })
+    });
+    const out = await res.json();
+    if (!out.ok) {
+      if (target) { target.done = done; renderTodos(); }
+      setSync("更新失敗", false);
+      return alert("勾選失敗：" + (out.error || "未知錯誤"));
+    }
+    setSync("已同步");
+  } catch (e) {
+    if (target) { target.done = done; renderTodos(); }
     setSync("連線失敗", false);
     alert("連線失敗，請重試");
   }
@@ -266,11 +257,11 @@ function renderTodos() {
   }
   listEl.innerHTML = filtered.map(t => {
     const isDone = Boolean(t.done);
-    return '<div class="list-item"><div style="flex:1;' + (isDone ? "text-decoration:line-through;opacity:0.55;" : "") + '"><div style="font-weight:600;font-size:14px;">' + (t.text || "") + '</div><div class="muted">' + (t.due ? "📅 " + t.due : "") + '</div></div><button class="btn btn-sub btn-sm" onclick="toggleTodo(\'' + (t.row_id || "") + '\', ' + isDone + ')">' + (isDone ? "↩️" : "✅") + '</button></div>';
+    const sCol = t.status_col || 3;
+    return '<div class="list-item"><div style="flex:1;' + (isDone ? "text-decoration:line-through;opacity:0.55;" : "") + '"><div style="font-weight:600;font-size:14px;">' + (t.text || "") + '</div><div class="muted">' + (t.due ? "📅 " + t.due : "") + '</div></div><button class="btn btn-sub btn-sm" onclick="toggleTodo(\'' + (t.row_id || "") + '\', ' + isDone + ', ' + sCol + ')">' + (isDone ? "↩️" : "✅") + '</button></div>';
   }).join("");
 }
 '''
-# === END: todo_module.py (第 2 段 - 共用 To-Do 前端 HTML 卡片與 JS 渲染邏輯) ===
-
+# === END: todo_module.py (第 2 段 - 共用 To-Do 樂觀更新秒回前端 HTML 與 JS 渲染邏輯) ===
 
 
