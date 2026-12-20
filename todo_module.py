@@ -1,5 +1,5 @@
-# === START: todo_module.py (第 1 段 - 共用 To-Do 極速單格更新與讀取引擎) ===
-from shared_core import get_hk_date_str, get_hk_iso_str
+# === START: todo_module.py (第 1 段 - 共用 To-Do 極速單格更新與原始時間輸出引擎) ===
+from shared_core import get_hk_iso_str
 
 def parse_todo_sheet(values, sheet_name):
     todos = []
@@ -71,7 +71,7 @@ def parse_todo_sheet(values, sheet_name):
             or row_dict.get("due")
             or row_dict.get("date")
             or ""
-        ).strip()[:16]
+        ).strip()
 
         is_done = status_raw in ("done", "true", "1", "已完成")
         todos.append({
@@ -100,7 +100,6 @@ def handle_todo_action(gas_client, default_sheet, body):
         new_status = "done" if done_flag else "todo"
         status_col = int(body.get("status_col") or 3)
 
-        # 直接單格極速寫入（省去先讀整張表的 1.5 秒延遲）
         res = gas_client.post_json({
             "sheet": sheet_name,
             "action": "update_cell",
@@ -112,12 +111,10 @@ def handle_todo_action(gas_client, default_sheet, body):
             return {"ok": False, "error": res.get("error", "GAS 更新失敗")}
         return {"ok": True, "res": res}
 
-    due_val = str(body.get("due") or get_hk_date_str()).strip()
-    if len(due_val) == 10:
-        due_val = f"{due_val} 09:00"
+    due_val = str(body.get("due") or "").strip()
     text_val = str(body.get("text") or "").strip()
     tag_val = str(body.get("tag") or "一般").strip() or "一般"
-    created_at = get_hk_iso_str()[:16]
+    created_at = str(body.get("client_time") or get_hk_iso_str()[:16]).strip()
 
     row = [due_val if text_val != "__LIST__" else "", text_val, "todo", created_at, tag_val]
     res = gas_client.post_json({
@@ -126,10 +123,9 @@ def handle_todo_action(gas_client, default_sheet, body):
         "rows": [row]
     })
     return {"ok": True, "res": res}
-# === END: todo_module.py (第 1 段 - 共用 To-Do 極速單格更新與讀取引擎) ===
+# === END: todo_module.py (第 1 段 - 共用 To-Do 極速單格更新與原始時間輸出引擎) ===
 
-
-# === START: todo_module.py (第 2 段 - 共用 To-Do 樂觀更新秒回前端 HTML 與 JS 渲染邏輯) ===
+# === START: todo_module.py (第 2 段 - 共用 To-Do 樂觀更新與自動識別裝置所在時區前端模組) ===
 TODO_HTML_CARD = r'''<div class="card">
   <div class="card-title">
     <span>📌 待辦分頁</span>
@@ -151,6 +147,33 @@ TODO_HTML_CARD = r'''<div class="card">
 TODO_JS_LOGIC = r'''
 let CURRENT_TODO_LIST = "一般";
 
+function formatLocalDue(raw) {
+  if (!raw) return "";
+  const s = String(raw).trim();
+  if (s.includes("T") && (s.endsWith("Z") || /[+-]\d{2}:?\d{2}$/.test(s))) {
+    const d = new Date(s);
+    if (!isNaN(d.getTime())) {
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, "0");
+      const day = String(d.getDate()).padStart(2, "0");
+      const hh = String(d.getHours()).padStart(2, "0");
+      const mm = String(d.getMinutes()).padStart(2, "0");
+      return y + "-" + m + "-" + day + " " + hh + ":" + mm;
+    }
+  }
+  return s.replace("T", " ").slice(0, 16);
+}
+
+function nowLocalStr() {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return y + "-" + m + "-" + day + " " + hh + ":" + mm;
+}
+
 function selectTodoList(listName) {
   CURRENT_TODO_LIST = listName;
   renderTodos();
@@ -167,7 +190,7 @@ async function createTodoList() {
   fetch(BASE_PATH + "/api/todo", {
     method: "POST",
     headers: apiHeaders(),
-    body: JSON.stringify({ sub_action: "add", text: "__LIST__", due: "", tag: cleanName })
+    body: JSON.stringify({ sub_action: "add", text: "__LIST__", due: "", tag: cleanName, client_time: nowLocalStr() })
   }).then(() => setSync("已同步")).catch(() => setSync("同步失敗", false));
 }
 
@@ -176,7 +199,8 @@ async function addTodo() {
   const text = inputEl.value.trim();
   if (!text) return alert("請輸入待辦內容");
   const targetList = CURRENT_TODO_LIST || "一般";
-  const dueVal = document.getElementById("todoDue").value;
+  const rawDate = document.getElementById("todoDue").value;
+  const dueVal = rawDate ? (rawDate + " 09:00") : "";
 
   inputEl.value = "";
   const tempId = "temp:" + Date.now();
@@ -188,7 +212,7 @@ async function addTodo() {
     const res = await fetch(BASE_PATH + "/api/todo", {
       method: "POST",
       headers: apiHeaders(),
-      body: JSON.stringify({ sub_action: "add", text, due: dueVal, tag: targetList })
+      body: JSON.stringify({ sub_action: "add", text, due: dueVal, tag: targetList, client_time: nowLocalStr() })
     });
     const out = await res.json();
     if (!out.ok) {
@@ -258,10 +282,11 @@ function renderTodos() {
   listEl.innerHTML = filtered.map(t => {
     const isDone = Boolean(t.done);
     const sCol = t.status_col || 3;
-    return '<div class="list-item"><div style="flex:1;' + (isDone ? "text-decoration:line-through;opacity:0.55;" : "") + '"><div style="font-weight:600;font-size:14px;">' + (t.text || "") + '</div><div class="muted">' + (t.due ? "📅 " + t.due : "") + '</div></div><button class="btn btn-sub btn-sm" onclick="toggleTodo(\'' + (t.row_id || "") + '\', ' + isDone + ', ' + sCol + ')">' + (isDone ? "↩️" : "✅") + '</button></div>';
+    const dueDisp = formatLocalDue(t.due);
+    return '<div class="list-item"><div style="flex:1;' + (isDone ? "text-decoration:line-through;opacity:0.55;" : "") + '"><div style="font-weight:600;font-size:14px;">' + (t.text || "") + '</div><div class="muted">' + (dueDisp ? "📅 " + dueDisp : "") + '</div></div><button class="btn btn-sub btn-sm" onclick="toggleTodo(\'' + (t.row_id || "") + '\', ' + isDone + ', ' + sCol + ')">' + (isDone ? "↩️" : "✅") + '</button></div>';
   }).join("");
 }
 '''
-# === END: todo_module.py (第 2 段 - 共用 To-Do 樂觀更新秒回前端 HTML 與 JS 渲染邏輯) ===
+# === END: todo_module.py (第 2 段 - 共用 To-Do 樂觀更新與自動識別裝置所在時區前端模組) ===
 
 
