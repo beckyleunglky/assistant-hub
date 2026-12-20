@@ -296,7 +296,7 @@ def genie_dash():
 
 
 
-# === START: genie_app.py (第 2A 段 - 接上雙向金額計算與即時關鍵字查詢引擎) ===
+# === START: genie_app.py (第 2A 段 - 接上雙向金額計算、即時關鍵字查詢與自動跟隨裝置時區引擎) ===
 def _update_row_by_id(row_id, new_cells):
     if not row_id or ":" not in str(row_id):
         return {"ok": False, "error": "Invalid row_id"}
@@ -347,7 +347,15 @@ def genie_parse():
     records = _build_genie_records(sheets)
     summary = build_records_context(records, query_text=text, limit=100)
 
-    out = smart_parse_or_query(text, schema_hint, summary, prefer=prefer)
+    out = smart_parse_or_query(
+        text,
+        schema_hint,
+        summary,
+        prefer=prefer,
+        client_date=str(body.get("client_date") or ""),
+        client_time=str(body.get("client_time") or ""),
+        client_tz=str(body.get("client_tz") or "")
+    )
     if not out.get("ok"):
         return jsonify(out), 500
     return jsonify(out)
@@ -405,11 +413,12 @@ def genie_record():
     if not isinstance(items, list) or not items:
         items = [body]
 
-    now_time = get_hk_time_str()
+    default_date = str(body.get("client_date") or get_hk_date_str()).strip()
+    now_time = str(body.get("client_time") or get_hk_time_str()).strip()
     grouped = {}
     for it in items:
         cat = str(it.get("category") or "accounting").strip().lower()
-        date_str = str(it.get("date") or get_hk_date_str()).strip()
+        date_str = str(it.get("date") or default_date).strip()
         item_name = str(it.get("item") or "").strip()
         if not item_name:
             continue
@@ -436,7 +445,7 @@ def genie_record():
         genie_gas.post_json({"sheet": sheet_name, "action": "append", "rows": rows})
 
     return jsonify({"ok": True, "saved_count": sum(len(v) for v in grouped.values())})
-# === END: genie_app.py (第 2A 段 - 接上雙向金額計算與即時關鍵字查詢引擎) ===
+# === END: genie_app.py (第 2A 段 - 接上雙向金額計算、即時關鍵字查詢與自動跟隨裝置時區引擎) ===
 
 
 
