@@ -119,8 +119,10 @@ def _call_gemini(prompt, system_prompt="", json_mode=False, image_b64="", image_
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         return {"ok": False, "error": "Missing GEMINI_API_KEY"}
-    raw_model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    raw_model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
     model = raw_model.replace("models/", "").strip()
+    if model in ("gemini-2.5-flash", "gemini-2.0-flash"):
+        model = "gemini-3.5-flash-lite"
     host = "generativelanguage." + "googleapis.com"
     url = f"https://{host}/v1beta/models/{model}:generateContent?key={api_key}"
 
@@ -186,18 +188,20 @@ def _call_openai_compat(url, api_key, model, prompt, system_prompt="", json_mode
 def _call_groq(prompt, system_prompt="", json_mode=False):
     api_key = os.environ.get("GROQ_API_KEY", "").strip()
     model = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile").strip() or "llama-3.3-70b-versatile"
-    groq_url = "https://" + "https://groq.com" + "/openai/v1/chat/completions"
+    groq_host = "api." + "groq.com"
     return _call_openai_compat(
-        groq_url,
+        f"https://{groq_host}/openai/v1/chat/completions",
         api_key, model, prompt, system_prompt, json_mode, tag="Groq"
     )
 
 def _call_openrouter(prompt, system_prompt="", json_mode=False):
     api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
-    model = os.environ.get("OPENROUTER_MODEL", "google/gemini-2.0-flash-001").strip() or "google/gemini-2.0-flash-001"
-    or_url = "https://" + "openrouter.ai" + "/api/v1/chat/completions"
+    model = os.environ.get("OPENROUTER_MODEL", "mistralai/mistral-5-flash").strip() or "mistralai/mistral-5-flash"
+    if model == "google/gemini-2.0-flash-001":
+        model = "mistralai/mistral-5-flash"
+    or_host = "openrouter." + "ai"
     return _call_openai_compat(
-        or_url,
+        f"https://{or_host}/api/v1/chat/completions",
         api_key, model, prompt, system_prompt, json_mode, tag="OpenRouter"
     )
 
@@ -222,3 +226,4 @@ def ask_ai(prompt, system_prompt="", json_mode=False, prefer="gemini", image_b64
         errors.append(res.get("error", name))
     return {"ok": False, "error": " | ".join(errors)}
 # === END: shared_core.py (第 2 段 - 多模型 AI 引擎支援文字與單據圖片 Vision 識別) ===
+
