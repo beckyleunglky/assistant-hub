@@ -95,6 +95,7 @@ class GasClient:
 
 genie_gas = GasClient("GENIE_GAS_URL")
 ops_gas = GasClient("OPS_GAS_URL")
+quant_gas = GasClient("QUANT_GAS_URL")
 
 def safe_json_extract(raw_text):
     if not raw_text:
