@@ -1,22 +1,18 @@
-# === START: quant_app.py (第 1 段 - 藍圖、PIN 驗證、暖焦糖金 PNG 圖示、SW 與兼容舊版 GAS 儀表板) ===
+# === START: quant_app.py (第 1 段 - 藍圖、PIN 驗證、暖焦糖金 PNG 圖示、SW 與原生對接 Quant GAS 儀表板) ===
 import os
 import json
 import zlib
 import struct
 import traceback
+import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from flask import Blueprint, request, jsonify, redirect, Response
 from shared_core import (
     quant_gas,
     ask_ai,
     safe_json_extract,
     get_hk_date_str,
-)
-from notes_module import (
-    parse_notes_sheet,
-    handle_notes_action,
-    NOTES_HTML_CARD,
-    NOTES_JS_LOGIC,
 )
 from quant_engine import (
     get_et_date_str,
@@ -28,6 +24,84 @@ from quant_engine import (
 )
 
 quant_bp = Blueprint("quant", __name__)
+
+def _q_secret():
+    return os.environ.get("QUANT_GAS_SECRET", "2110").strip() or "2110"
+
+def q_gas_get(sheet_name):
+    if not quant_gas.url:
+        return []
+    sep = "&" if "?" in quant_gas.url else "?"
+    q_str = urllib.parse.urlencode({"key": _q_secret(), "sheet": sheet_name})
+    url = f"{quant_gas.url}{sep}{q_str}"
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        rows = data.get("rows") or []
+        out = []
+        for r in rows:
+            if isinstance(r, dict):
+                row_num = r.get("_row", "")
+                r["row_id"] = f"{sheet_name}:{row_num}"
+                out.append(r)
+        return out
+    except Exception:
+        return []
+
+def q_gas_post(payload):
+    if not quant_gas.url:
+        return {"status": "error", "message": "Missing QUANT_GAS_URL"}
+    body = dict(payload)
+    body["key"] = _q_secret()
+    try:
+        raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            quant_gas.url,
+            data=raw,
+            headers={"Content-Type": "application/json"},
+            method="POST"
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
+def _parse_quant_notes(rows):
+    notes = []
+    seen = {}
+    for r in rows:
+        nid = str(r.get("NoteID") or "").strip()
+        title = str(r.get("主題名稱") or "").strip()
+        pinned = str(r.get("置頂重點") or "").strip()
+        gem_url = str(r.get("Gemini連結") or "").strip()
+        raw_c = str(r.get("筆記內容") or "").strip()
+        row_num = r.get("_row")
+        if not title and not nid:
+            continue
+        clean_title = title or "未命名主題"
+        lines = [x.strip() for x in raw_c.split("\n") if x.strip()]
+        if clean_title in seen:
+            ex = seen[clean_title]
+            if pinned and not ex["pinned"]:
+                ex["pinned"] = pinned
+            if gem_url and not ex["gemini_url"]:
+                ex["gemini_url"] = gem_url
+            for l in lines:
+                if l not in ex["lines"]:
+                    ex["lines"].append(l)
+            continue
+        obj = {
+            "row_id": f"notes:{row_num}",
+            "id": f"row_{row_num}_{nid}" if nid else f"note_{row_num}",
+            "title": clean_title,
+            "pinned": pinned,
+            "gemini_url": gem_url,
+            "lines": lines
+        }
+        seen[clean_title] = obj
+        notes.append(obj)
+    return notes
 
 def _make_quant_png_192():
     w, h = 192, 192
@@ -56,31 +130,6 @@ def _check_quant_pin(req):
     if not provided_pin:
         provided_pin = req.args.get("pin", "").strip()
     return provided_pin == expected_pin
-
-def _rows_to_dicts(values, sheet_name):
-    if not values or not isinstance(values, list) or len(values) < 2:
-        return []
-    headers = [str(h).strip() for h in values[0]]
-    out = []
-    for idx, row in enumerate(values[1:], start=2):
-        if not isinstance(row, list):
-            continue
-        obj = {"row_id": f"{sheet_name}:{idx}", "_row_index": idx}
-        for i, h in enumerate(headers):
-            obj[h] = row[i] if i < len(row) else ""
-        out.append(obj)
-    return out
-
-def _fetch_legacy_quant_gas(url):
-    try:
-        req = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        if isinstance(data, dict):
-            return data
-    except Exception:
-        pass
-    return {}
 
 @quant_bp.route("/")
 def quant_root():
@@ -124,10 +173,6 @@ def quant_dash():
         return jsonify({"ok": False, "error": "Unauthorized"}), 401
 
     try:
-        force = request.args.get("force") == "1"
-        if force:
-            quant_gas.clear_cache()
-
         if not quant_gas.url:
             return jsonify({"ok": False, "error": "Missing QUANT_GAS_URL"}), 500
 
@@ -141,47 +186,28 @@ def quant_dash():
             "Paper_Trades",
             "notes"
         ]
-        sheets = quant_gas.read_multi_sheets(target_sheets, use_cache=not force)
-
-        has_any = any(isinstance(v, list) and len(v) > 0 for v in sheets.values())
-        if not has_any:
-            legacy = _fetch_legacy_quant_gas(quant_gas.url)
-            raw_sheets = legacy.get("sheets") if isinstance(legacy.get("sheets"), dict) else legacy
-            if isinstance(raw_sheets, dict):
-                lower_map = {str(k).lower(): v for k, v in raw_sheets.items()}
-                for s_name in target_sheets:
-                    val = raw_sheets.get(s_name) or lower_map.get(s_name.lower())
-                    if isinstance(val, list):
-                        if val and isinstance(val[0], dict):
-                            sheets[s_name] = val
-                        else:
-                            sheets[s_name] = val
-
-        def _norm(s_name):
-            val = sheets.get(s_name, [])
-            if val and isinstance(val[0], dict):
-                return val
-            return _rows_to_dicts(val, s_name)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = {s: pool.submit(q_gas_get, s) for s in target_sheets}
+            sheets = {s: f.result() for s, f in futures.items()}
 
         return jsonify({
             "ok": True,
-            "watchlist": _norm("Watchlist"),
-            "projects": _norm("Stock_Projects"),
-            "chats": _norm("Stock_Chats"),
-            "market_logs": list(reversed(_norm("Market_Logs"))),
-            "stock_logs": list(reversed(_norm("Stock_Logs"))),
-            "real_trades": list(reversed(_norm("Real_Trades"))),
-            "paper_trades": list(reversed(_norm("Paper_Trades"))),
-            "notes": parse_notes_sheet(sheets.get("notes", []), "notes")
+            "watchlist": sheets["Watchlist"],
+            "projects": sheets["Stock_Projects"],
+            "chats": sheets["Stock_Chats"],
+            "market_logs": list(reversed(sheets["Market_Logs"])),
+            "stock_logs": list(reversed(sheets["Stock_Logs"])),
+            "real_trades": list(reversed(sheets["Real_Trades"])),
+            "paper_trades": list(reversed(sheets["Paper_Trades"])),
+            "notes": _parse_quant_notes(sheets["notes"])
         })
     except Exception as e:
         return jsonify({"ok": False, "error": str(e), "trace": traceback.format_exc()[-400:]}), 500
-# === END: quant_app.py (第 1 段 - 藍圖、PIN 驗證、暖焦糖金 PNG 圖示、SW 與兼容舊版 GAS 儀表板) ===
+# === END: quant_app.py (第 1 段 - 藍圖、PIN 驗證、暖焦糖金 PNG 圖示、SW 與原生對接 Quant GAS 儀表板) ===
 
-
-
-# === START: quant_app.py (第 2 段 - 即時報價、觀察股、個股專案工作區、實倉模擬倉交易、Notes 與 Cron API) ===
+# === START: quant_app.py (第 2A 段 - 報價、觀察股與個股專案工作區 API) ===
 import time
+from notes_module import NOTES_HTML_CARD, NOTES_JS_LOGIC
 
 @quant_bp.route("/api/quotes", methods=["POST"])
 def quant_quotes():
@@ -207,7 +233,7 @@ def quant_watchlist():
         if ":" not in row_id:
             return jsonify({"ok": False, "error": "Invalid row_id"}), 400
         _, idx_str = row_id.split(":", 1)
-        quant_gas.post_json({"sheet": "Watchlist", "action": "delete", "row_index": int(idx_str)})
+        q_gas_post({"sheet": "Watchlist", "action": "delete", "row": int(idx_str)})
         return jsonify({"ok": True})
 
     ticker = str(body.get("ticker") or "").strip().upper()
@@ -215,7 +241,11 @@ def quant_watchlist():
     if not ticker:
         return jsonify({"ok": False, "error": "請輸入代碼"}), 400
     today_s = str(body.get("client_date") or get_et_date_str()).strip()
-    quant_gas.post_json({"sheet": "Watchlist", "action": "append", "rows": [[ticker, asset_type, today_s]]})
+    q_gas_post({
+        "sheet": "Watchlist",
+        "action": "append",
+        "data": {"Ticker": ticker, "Asset_Type": asset_type, "Added_Date": today_s}
+    })
     return jsonify({"ok": True})
 
 @quant_bp.route("/api/project", methods=["POST"])
@@ -231,18 +261,19 @@ def quant_project():
         persona = str(body.get("persona") or "你是嚴謹的美股與期權量化分析師，善用技術面、基本面與風險報酬比分析。").strip()
         pid = f"proj_{int(time.time() * 1000)}"
         now_s = get_et_time_str()
-        quant_gas.post_json({"sheet": "Stock_Projects", "action": "append", "rows": [[pid, ticker, title, persona, now_s]]})
+        q_gas_post({
+            "sheet": "Stock_Projects",
+            "action": "append",
+            "data": {"Project_ID": pid, "Ticker": ticker, "Title": title, "Persona": persona, "Created_At": now_s}
+        })
         return jsonify({"ok": True, "project_id": pid})
 
     if sub == "clear_chat":
         pid = str(body.get("project_id") or "").strip()
-        chats = quant_gas.read_sheet("Stock_Chats", use_cache=False)
-        del_indices = []
-        for idx, row in enumerate(chats[1:], start=2):
-            if row and str(row[0]).strip() == pid:
-                del_indices.append(idx)
-        for idx in reversed(del_indices):
-            quant_gas.post_json({"sheet": "Stock_Chats", "action": "delete", "row_index": idx})
+        chats = q_gas_get("Stock_Chats")
+        del_indices = sorted([int(r["_row"]) for r in chats if str(r.get("Project_ID") or "").strip() == pid and r.get("_row")], reverse=True)
+        for idx in del_indices:
+            q_gas_post({"sheet": "Stock_Chats", "action": "delete", "row": idx})
         return jsonify({"ok": True, "deleted": len(del_indices)})
 
     if sub == "chat":
@@ -255,11 +286,8 @@ def quant_project():
             return jsonify({"ok": False, "error": "缺少專案 ID 或訊息"}), 400
 
         q_info = fetch_quote_and_technicals(ticker) if ticker else {}
-        chats = quant_gas.read_sheet("Stock_Chats", use_cache=False)
-        hist = []
-        for row in chats[1:]:
-            if row and str(row[0]).strip() == pid and len(row) >= 3:
-                hist.append(f"{row[1]}: {row[2]}")
+        chats = q_gas_get("Stock_Chats")
+        hist = [f"{r.get('Role','')}: {r.get('Content','')}" for r in chats if str(r.get("Project_ID") or "").strip() == pid]
         hist_txt = "\n".join(hist[-12:])
 
         sys_p = (
@@ -273,18 +301,22 @@ def quant_project():
 
         reply = str(ai_res.get("text") or "").strip()
         now_s = get_et_time_str()
-        quant_gas.post_json({
+        q_gas_post({
             "sheet": "Stock_Chats",
             "action": "append",
-            "rows": [
-                [pid, "user", user_msg, now_s],
-                [pid, "assistant", reply, now_s]
+            "data": [
+                {"Project_ID": pid, "Role": "user", "Content": user_msg, "Created_At": now_s},
+                {"Project_ID": pid, "Role": "assistant", "Content": reply, "Created_At": now_s}
             ]
         })
         return jsonify({"ok": True, "reply": reply})
 
     return jsonify({"ok": False, "error": "未知專案操作"}), 400
+# === END: quant_app.py (第 2A 段 - 報價、觀察股與個股專案工作區 API) ===
 
+
+
+# === START: quant_app.py (第 2B 段 - 實倉與模擬倉交易、Notes 與 Cron API) ===
 @quant_bp.route("/api/trade", methods=["POST"])
 def quant_trade():
     if not _check_quant_pin(request):
@@ -298,14 +330,16 @@ def quant_trade():
         if ":" not in row_id:
             return jsonify({"ok": False, "error": "Invalid row_id"}), 400
         s_name, idx_str = row_id.split(":", 1)
-        quant_gas.post_json({"sheet": s_name, "action": "delete", "row_index": int(idx_str)})
+        q_gas_post({"sheet": s_name, "action": "delete", "row": int(idx_str)})
         return jsonify({"ok": True})
 
     date_s = str(body.get("date") or body.get("client_date") or get_et_date_str()).strip()
     broker = str(body.get("broker") or "Futu").strip()
     asset_type = str(body.get("asset_type") or "STOCK").strip().upper()
     ticker = str(body.get("ticker") or "").strip().upper()
-    opt_detail = str(body.get("option_detail") or "").strip()
+    opt_type = str(body.get("option_type") or "").strip().upper()
+    strike = str(body.get("strike") or "").strip()
+    expiry = str(body.get("expiry") or "").strip()
     action = str(body.get("action") or "BUY").strip().upper()
     qty = float(body.get("qty") or 0)
     price = float(body.get("price") or 0)
@@ -313,28 +347,84 @@ def quant_trade():
     fee = float(fee_in) if fee_in not in (None, "") else calc_us_trade_fee(broker, asset_type, action, qty, price)
     mult = 100.0 if asset_type == "OPTION" else 1.0
     signed = 1.0 if action in ("SELL", "STO", "STC") else -1.0
-    net_amount = round((signed * qty * price * mult) - fee, 2)
-    notes = str(body.get("notes") or "").strip()
+    total_amount = round((signed * qty * price * mult) - fee, 2)
+    note = str(body.get("notes") or "").strip()
+    now_s = get_et_time_str()
 
     if not ticker or qty <= 0:
         return jsonify({"ok": False, "error": "請填寫標的代碼與數量"}), 400
 
-    row = [date_s, broker, asset_type, ticker, opt_detail, action, qty, price, fee, net_amount, notes]
+    row_dict = {
+        "Date": date_s,
+        "Broker": broker,
+        "Action": action,
+        "Asset_Type": asset_type,
+        "Ticker": ticker,
+        "Option_Type": opt_type,
+        "Strike": strike,
+        "Expiry": expiry,
+        "Qty": qty,
+        "Price": price,
+        "Fee": fee,
+        "Total_Amount": total_amount,
+        "Note": note,
+        "Status": "OPEN",
+        "Created_At": now_s
+    }
     if sub == "edit":
         row_id = str(body.get("row_id") or "")
         s_name, idx_str = row_id.split(":", 1)
-        quant_gas.post_json({"sheet": s_name, "action": "update", "row_index": int(idx_str), "row": row})
+        q_gas_post({"sheet": s_name, "action": "update", "row": int(idx_str), "data": row_dict})
         return jsonify({"ok": True})
 
-    quant_gas.post_json({"sheet": sheet_name, "action": "append", "rows": [row]})
+    q_gas_post({"sheet": sheet_name, "action": "append", "data": row_dict})
     return jsonify({"ok": True})
 
 @quant_bp.route("/api/notes", methods=["POST"])
 def quant_notes():
     if not _check_quant_pin(request):
         return jsonify({"ok": False, "error": "Unauthorized"}), 401
-    out = handle_notes_action(quant_gas, "notes", request.get_json(silent=True) or {})
-    return jsonify(out), (200 if out.get("ok") else 400)
+    body = request.get_json(silent=True) or {}
+    sub = str(body.get("sub_action") or "").strip()
+    if sub == "create_topic":
+        title = str(body.get("title") or "").strip()
+        if not title:
+            return jsonify({"ok": False, "error": "主題名稱不能為空"}), 400
+        nid = f"note_{int(time.time() * 1000)}"
+        q_gas_post({"sheet": "notes", "action": "append", "data": {"NoteID": nid, "主題名稱": title, "置頂重點": "", "Gemini連結": "", "筆記內容": ""}})
+        return jsonify({"ok": True, "id": nid})
+
+    row_id = str(body.get("row_id") or "")
+    row_num = int(row_id.split(":", 1)[1]) if ":" in row_id else 0
+    rows = q_gas_get("notes")
+    cur = next((r for r in rows if int(r.get("_row") or 0) == row_num), None)
+    if not cur:
+        return jsonify({"ok": False, "error": "找不到該主題筆記"}), 404
+
+    lines = [x.strip() for x in str(cur.get("筆記內容") or "").split("\n") if x.strip()]
+    upd = {}
+    if sub == "rename_topic":
+        upd["主題名稱"] = str(body.get("title") or "").strip()
+    elif sub == "save_meta":
+        upd["置頂重點"] = str(body.get("pinned") or "").strip()
+        upd["Gemini連結"] = str(body.get("gemini_url") or "").strip()
+    elif sub == "add_line":
+        dt_p = str(body.get("client_date") or get_hk_date_str()).strip()
+        lines.insert(0, f"[{dt_p}] {str(body.get('text') or '').strip()}")
+        upd["筆記內容"] = "\n".join(lines)
+    elif sub == "edit_line":
+        l_idx = int(body.get("line_index", -1))
+        if 0 <= l_idx < len(lines):
+            lines[l_idx] = str(body.get("new_line") or "").strip()
+            upd["筆記內容"] = "\n".join(lines)
+    elif sub == "delete_line":
+        l_idx = int(body.get("line_index", -1))
+        if 0 <= l_idx < len(lines):
+            lines.pop(l_idx)
+            upd["筆記內容"] = "\n".join(lines)
+
+    q_gas_post({"sheet": "notes", "action": "update", "row": row_num, "data": upd})
+    return jsonify({"ok": True})
 
 @quant_bp.route("/api/cron", methods=["GET", "POST"])
 def quant_cron():
@@ -344,9 +434,10 @@ def quant_cron():
         return jsonify({"ok": False, "error": "Invalid CRON_SECRET"}), 401
     mode = str(request.args.get("mode") or "pre").strip().lower()
     if mode == "post":
-        return jsonify(run_post_market_cycle(quant_gas))
-    return jsonify(run_pre_market_cycle(quant_gas))
-# === END: quant_app.py (第 2 段 - 即時報價、觀察股、個股專案工作區、實倉模擬倉交易、Notes 與 Cron API) ===
+        return jsonify(run_post_market_cycle(q_gas_get, q_gas_post))
+    return jsonify(run_pre_market_cycle(q_gas_get, q_gas_post))
+# === END: quant_app.py (第 2B 段 - 實倉與模擬倉交易、Notes 與 Cron API) ===
+
 
 
 # === START: quant_app.py (第 3 段 - HTML 頭部、暖焦糖棕 × 深午夜藍黑雙主題 CSS) ===
@@ -680,7 +771,7 @@ async function refreshWatchlistQuotes() {
 '''
 # === END: quant_app.py (第 5 段 - 前端核心 JS：PIN 驗證、自動雙主題、報價渲染、Watchlist 與個股工作區) ===
 
-# === START: quant_app.py (第 6 段 - 大市/黃金/個股預測覆盤渲染、觀察股增刪與個股專案工作區 JS) ===
+# === START: quant_app.py (第 6 段 - 精準對齊原表頭欄位的大市/黃金/個股預測覆盤、觀察股與個股工作區 JS) ===
 QUANT_JS_MARKET = r'''
 function renderMarketLogs() {
   const mList = DASH_DATA.market_logs || [];
@@ -690,25 +781,32 @@ function renderMarketLogs() {
   const cntEl = document.getElementById("mktLogCount");
   if (cntEl) cntEl.textContent = mList.length + " 筆";
 
+  const idxLogs = mList.filter(r => !String(r.Category || "").toUpperCase().includes("GOLD"));
+  const goldLogs = mList.filter(r => String(r.Category || "").toUpperCase().includes("GOLD"));
+
   if (mBox) {
-    mBox.innerHTML = mList.length ? mList.slice(0, 20).map(r => {
+    mBox.innerHTML = idxLogs.length ? idxLogs.slice(0, 20).map(r => {
       const st = String(r.Status || "PENDING").toUpperCase();
+      const cat = r.Category || "Market";
       return '<div class="list-item"><div style="flex:1;">'
-        + '<div style="font-weight:700;font-size:13.5px;"><span class="badge">' + (r.Date || "") + '</span> SPY: ' + (r.SPY_Pred_Dir || "-") + ' (' + (r.SPY_Pred_Pct || "") + ') · QQQ: ' + (r.QQQ_Pred_Dir || "-") + ' (' + (r.QQQ_Pred_Pct || "") + ')</div>'
-        + (r.SPY_Actual || r.QQQ_Actual ? '<div class="muted" style="margin-top:3px;">實際：SPY ' + (r.SPY_Actual || "-") + ' · QQQ ' + (r.QQQ_Actual || "-") + '</div>' : '')
-        + (r.Pre_Market_Logic ? '<div class="muted" style="margin-top:3px;">邏輯：' + r.Pre_Market_Logic + '</div>' : '')
+        + '<div style="font-weight:700;font-size:13.5px;"><span class="badge">' + (r.Date || "") + '</span> ' + cat + ' · 預測 ' + (r.Pre_Pred_Dir || "-") + ' (' + (r.Pre_Pred_Pct || "") + ')</div>'
+        + (r.Post_Actual_Pct ? '<div class="muted" style="margin-top:3px;">實際漲跌：' + r.Post_Actual_Pct + '</div>' : '')
+        + (r.Pre_Analysis ? '<div class="muted" style="margin-top:3px;">推演：' + r.Pre_Analysis + '</div>' : '')
+        + (r.Post_Analysis ? '<div class="muted" style="margin-top:3px;">收市分析：' + r.Post_Analysis + '</div>' : '')
         + (r.Reflection_Lesson ? '<div style="font-size:12px;color:var(--primary);margin-top:3px;">💡 覆盤：' + r.Reflection_Lesson + '</div>' : '')
         + '</div><span class="badge">' + st + '</span></div>';
     }).join("") : '<div class="muted">暫無大市預測紀錄</div>';
   }
 
   if (gBox) {
-    gBox.innerHTML = mList.length ? mList.slice(0, 20).map(r => {
+    gBox.innerHTML = goldLogs.length ? goldLogs.slice(0, 20).map(r => {
+      const st = String(r.Status || "PENDING").toUpperCase();
       return '<div class="list-item"><div style="flex:1;">'
-        + '<div style="font-weight:700;font-size:13.5px;"><span class="badge">' + (r.Date || "") + '</span> 黃金 (GC=F)：' + (r.Gold_Pred_Dir || "-") + ' (' + (r.Gold_Pred_Pct || "") + ')</div>'
-        + (r.Gold_Actual ? '<div class="muted" style="margin-top:3px;">實際收市：' + r.Gold_Actual + '</div>' : '')
+        + '<div style="font-weight:700;font-size:13.5px;"><span class="badge">' + (r.Date || "") + '</span> 黃金 · 預測 ' + (r.Pre_Pred_Dir || "-") + ' (' + (r.Pre_Pred_Pct || "") + ')</div>'
+        + (r.Post_Actual_Pct ? '<div class="muted" style="margin-top:3px;">實際漲跌：' + r.Post_Actual_Pct + '</div>' : '')
+        + (r.Pre_Analysis ? '<div class="muted" style="margin-top:3px;">推演：' + r.Pre_Analysis + '</div>' : '')
         + (r.Reflection_Lesson ? '<div style="font-size:12px;color:var(--primary);margin-top:3px;">💡 覆盤：' + r.Reflection_Lesson + '</div>' : '')
-        + '</div></div>';
+        + '</div><span class="badge">' + st + '</span></div>';
     }).join("") : '<div class="muted">暫無黃金預測紀錄</div>';
   }
 
@@ -716,9 +814,9 @@ function renderMarketLogs() {
   if (sBox) {
     sBox.innerHTML = sList.length ? sList.slice(0, 25).map(r => {
       return '<div class="list-item"><div style="flex:1;">'
-        + '<div style="font-weight:700;font-size:13.5px;"><span class="badge">' + (r.Date || "") + '</span> ' + (r.Ticker || "") + ' · 預測 ' + (r.Pred_Dir || "-") + ' (' + (r.Pred_Pct || "") + ')</div>'
-        + (r.Actual_Close ? '<div class="muted" style="margin-top:3px;">收市：$' + r.Actual_Close + ' (' + (r.Actual_Pct || "") + ')</div>' : '')
-        + (r.Pre_Logic ? '<div class="muted" style="margin-top:3px;">邏輯：' + r.Pre_Logic + '</div>' : '')
+        + '<div style="font-weight:700;font-size:13.5px;"><span class="badge">' + (r.Date || "") + '</span> ' + (r.Ticker || "") + ' · 預測 ' + (r.Pre_Pred_Dir || "-") + ' (' + (r.Pre_Pred_Pct || "") + ')</div>'
+        + (r.Post_Actual_Pct ? '<div class="muted" style="margin-top:3px;">實際漲跌：' + r.Post_Actual_Pct + '</div>' : '')
+        + (r.Pre_Analysis ? '<div class="muted" style="margin-top:3px;">推演：' + r.Pre_Analysis + '</div>' : '')
         + (r.Reflection_Lesson ? '<div style="font-size:12px;color:var(--primary);margin-top:3px;">💡 覆盤：' + r.Reflection_Lesson + '</div>' : '')
         + '</div><span class="badge">' + (r.Status || "PENDING") + '</span></div>';
     }).join("") : '<div class="muted">暫無個股預測紀錄</div>';
@@ -875,11 +973,12 @@ function renderProjects() {
 '''
 # === END: quant_app.py (第 6 段 - 大市/黃金/個股預測覆盤渲染、觀察股增刪與個股專案工作區 JS) ===
 
-# === START: quant_app.py (第 7 段 - 實倉與模擬倉交易表單、流水渲染、初始化與路由組裝) ===
+
+# === START: quant_app.py (第 7 段 - 精準對齊 15 欄實倉/模擬倉交易表單、流水渲染、初始化與路由組裝) ===
 QUANT_JS_TRADES = r'''
 function _buildTradeFormHtml(acct) {
   const p = acct === "paper" ? "p_" : "r_";
-  const label = acct === "paper" ? "📄 新增模擬倉交易" : "💰 新增實倉交易";
+  const label = acct === "paper" ? "🧪 新增模擬倉交易" : "💰 新增實倉交易";
   return '<div class="card">'
     + '<div class="card-title"><span>' + label + '</span><span class="muted">自動計算雙券商手續費</span></div>'
     + '<div class="row">'
@@ -889,7 +988,9 @@ function _buildTradeFormHtml(acct) {
     + '</div>'
     + '<div class="row">'
     + '<input type="text" id="' + p + 'ticker" placeholder="代碼 (如 NVDA)">'
-    + '<input type="text" id="' + p + 'opt" placeholder="期權合約 (選填)">'
+    + '<select id="' + p + 'opt_type" style="max-width:110px;"><option value="">非期權</option><option value="CALL">CALL</option><option value="PUT">PUT</option></select>'
+    + '<input type="text" id="' + p + 'strike" placeholder="行使價 (選填)">'
+    + '<input type="text" id="' + p + 'expiry" placeholder="到期日 YYYY-MM-DD">'
     + '</div>'
     + '<div class="row">'
     + '<input type="number" id="' + p + 'qty" placeholder="數量" step="any">'
@@ -926,7 +1027,9 @@ async function addQuantTrade(acct) {
       broker: document.getElementById(p + "broker").value,
       asset_type: document.getElementById(p + "asset_type").value,
       ticker,
-      option_detail: document.getElementById(p + "opt").value.trim(),
+      option_type: document.getElementById(p + "opt_type").value,
+      strike: document.getElementById(p + "strike").value.trim(),
+      expiry: document.getElementById(p + "expiry").value.trim(),
       action: document.getElementById(p + "action").value,
       qty: Number(qty),
       price: Number(price || 0),
@@ -939,7 +1042,7 @@ async function addQuantTrade(acct) {
     setSync("寫入失敗", false);
     return alert(out.error || "寫入失敗");
   }
-  ["ticker", "opt", "qty", "price", "fee", "notes"].forEach(k => {
+  ["ticker", "strike", "expiry", "qty", "price", "fee", "notes"].forEach(k => {
     const el = document.getElementById(p + k);
     if (el) el.value = "";
   });
@@ -967,14 +1070,17 @@ function renderTrades(acct) {
     box.innerHTML = '<div class="muted">暫無成交流水紀錄</div>';
     return;
   }
-  box.innerHTML = list.slice(0, 50).map(t => {
+  box.innerHTML = list.slice(0, 60).map(t => {
     const act = String(t.Action || "").toUpperCase();
     const cls = (act === "SELL" || act === "STO" || act === "STC") ? "up" : "down";
-    const optTxt = t.Option_Detail ? (" · " + t.Option_Detail) : "";
+    const optParts = [t.Option_Type, t.Strike ? ("$" + t.Strike) : "", t.Expiry].filter(Boolean);
+    const optTxt = optParts.length ? (" · " + optParts.join(" ")) : "";
+    const totVal = t.Total_Amount !== undefined ? t.Total_Amount : (t.Net_Amount || 0);
+    const noteVal = t.Note || t.Notes || "";
     return '<div class="list-item"><div style="flex:1;">'
       + '<div style="font-weight:800;font-size:14px;"><span class="badge">' + (t.Broker || "") + '</span> <span class="' + cls + '">' + act + '</span> ' + (t.Ticker || "") + optTxt + '</div>'
-      + '<div class="muted" style="margin-top:3px;">' + (t.Date || "") + ' · 數量:' + (t.Qty || 0) + ' @ $' + (t.Price || 0) + ' · 手續費:$' + (t.Fee || 0) + ' · 淨額:$' + (t.Net_Amount || 0) + '</div>'
-      + (t.Notes ? '<div class="muted" style="margin-top:2px;">備註：' + t.Notes + '</div>' : '')
+      + '<div class="muted" style="margin-top:3px;">' + (t.Date || "") + ' · 數量:' + (t.Qty || 0) + ' @ $' + (t.Price || 0) + ' · 手續費:$' + (t.Fee || 0) + ' · 淨額:$' + totVal + '</div>'
+      + (noteVal ? '<div class="muted" style="margin-top:2px;">備註：' + noteVal + '</div>' : '')
       + '</div><button class="icon-btn" style="padding:3px 7px;font-size:11px;color:var(--danger);" onclick="deleteQuantTrade(\'' + (t.row_id || "") + '\')">刪除</button></div>';
   }).join("");
 }
@@ -1009,5 +1115,4 @@ def quant_app_page():
         + QUANT_JS_TRADES
     )
     return Response(full_html, mimetype="text/html")
-# === END: quant_app.py (第 7 段 - 實倉與模擬倉交易表單、流水渲染、初始化與路由組裝) ===
-
+# === END: quant_app.py (第 7 段 - 精準對齊 15 欄實倉/模擬倉交易表單、流水渲染、初始化與路由組裝) ===
