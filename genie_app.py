@@ -218,7 +218,7 @@ def _build_genie_records(sheets):
 
 
 
-# === START: genie_app.py (第 1B 段 - SW、PNG 圖示、Manifest 與 /api/dash 路由) ===
+# === START: genie_app.py (第 1B 段 - SW、PNG 圖示、純粹 Genie Manifest 與 /api/dash 路由) ===
 @genie_bp.route("/")
 def genie_root():
     return redirect("/genie/app")
@@ -235,7 +235,7 @@ def genie_icon_png():
 @genie_bp.route("/manifest.json")
 def genie_manifest():
     manifest = {
-        "name": "Genie 生活總管",
+        "name": "Genie",
         "short_name": "Genie",
         "start_url": "/genie/app",
         "scope": "/genie/",
@@ -303,11 +303,11 @@ def genie_dash():
         "notes": notes,
         "tags": tags
     })
-# === END: genie_app.py (第 1B 段 - SW、PNG 圖示、Manifest 與 /api/dash 路由) ===
+# === END: genie_app.py (第 1B 段 - SW、PNG 圖示、純粹 Genie Manifest 與 /api/dash 路由) ===
 
 
 
-# === START: genie_app.py (第 2A 段 - 接上雙向金額計算、庫存最新結餘查詢與自動加減寫入) ===
+# === START: genie_app.py (第 2A 段 - 接上雙向金額計算、單據圖片識別與庫存最新結餘查詢引擎) ===
 def _update_row_by_id(row_id, new_cells):
     if not row_id or ":" not in str(row_id):
         return {"ok": False, "error": "Invalid row_id"}
@@ -339,8 +339,8 @@ def genie_parse():
     body = request.get_json(silent=True) or {}
     text = str(body.get("text", "")).strip()
     prefer = str(body.get("engine", "gemini")).strip().lower()
-    if not text:
-        return jsonify({"ok": False, "error": "請輸入內容或問題"}), 400
+    if not text and not body.get("image_b64"):
+        return jsonify({"ok": False, "error": "請輸入內容、問題或上傳圖片"}), 400
 
     schema_hint = (
         "5 類新增紀錄格式：\n"
@@ -367,7 +367,9 @@ def genie_parse():
         prefer=prefer,
         client_date=str(body.get("client_date") or ""),
         client_time=str(body.get("client_time") or ""),
-        client_tz=str(body.get("client_tz") or "")
+        client_tz=str(body.get("client_tz") or ""),
+        image_b64=str(body.get("image_b64") or ""),
+        image_mime=str(body.get("image_mime") or "image/jpeg")
     )
     if not out.get("ok"):
         return jsonify(out), 500
@@ -464,8 +466,7 @@ def genie_record():
         genie_gas.post_json({"sheet": sheet_name, "action": "append", "rows": rows})
 
     return jsonify({"ok": True, "saved_count": sum(len(v) for v in grouped.values())})
-# === END: genie_app.py (第 2A 段 - 接上雙向金額計算、庫存最新結餘查詢與自動加減寫入) ===
-
+# === END: genie_app.py (第 2A 段 - 接上雙向金額計算、單據圖片識別與庫存最新結餘查詢引擎) ===
 
 
 
@@ -537,13 +538,13 @@ def genie_notes():
 # === END: genie_app.py (第 2B 段 - Tags 增刪改、To-Do 與 Notes 共用呼叫 API) ===
 
 
-# === START: genie_app.py (第 3 段 - HTML 頭部、金色星星 Favicon 與雙主題 CSS) ===
+# === START: genie_app.py (第 3 段 - HTML 頭部、金色星星 Favicon 與純粹 Genie 標題) ===
 GENIE_HTML_HEAD = r'''<!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>Genie 生活總管</title>
+<title>Genie</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://w3.org' viewBox='0 0 100 100'><rect width='100' height='100' rx='22' fill='%230f172a'/><path d='M50 14 C52 38 62 48 86 50 C62 52 52 62 50 86 C48 62 38 52 14 50 C38 48 48 38 50 14 Z' fill='%23fbbf24'/><circle cx='74' cy='26' r='4' fill='%23fef08a'/></svg>">
 <link rel="manifest" href="/genie/manifest.json">
 <style>
@@ -591,7 +592,7 @@ textarea { resize: vertical; min-height: 76px; }
 </style>
 </head>
 '''
-# === END: genie_app.py (第 3 段 - HTML 頭部、金色星星 Favicon 與雙主題 CSS) ===
+# === END: genie_app.py (第 3 段 - HTML 頭部、金色星星 Favicon 與純粹 Genie 標題) ===
 
 
 
@@ -638,7 +639,7 @@ GENIE_HTML_TOP = r'''<body>
 
 
 
-# === START: genie_app.py (第 5 段 - Record 介面引用共用修改彈窗與庫存總覽預留區 HTML) ===
+# === START: genie_app.py (第 5 段 - Record 介面引用共用修改彈窗、📷 單據識別與無捲軸預覽框 HTML) ===
 GENIE_HTML_RECORD = EDIT_MODAL_HTML + r'''
 <div class="container">
   <div id="page-record" class="page active">
@@ -652,7 +653,16 @@ GENIE_HTML_RECORD = EDIT_MODAL_HTML + r'''
         <div class="pill-group hidden" id="tagChipList" style="margin-bottom:4px;padding:8px;background:var(--bg);border-radius:10px;border:1px dashed var(--border);"></div>
       </div>
       <textarea id="smartInput" placeholder="輸入紀錄或提問過往數據..."></textarea>
+      <div id="photoPreviewWrap" class="hidden" style="margin-top:8px;padding:8px;background:var(--bg);border-radius:10px;border:1px dashed var(--border);display:flex;align-items:center;justify-content:space-between;gap:8px;">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <img id="photoThumb" src="" style="width:44px;height:44px;object-fit:cover;border-radius:6px;">
+          <span class="muted" id="photoNameLabel">已選取單據圖片</span>
+        </div>
+        <button type="button" class="btn btn-sub btn-sm" onclick="clearSelectedPhoto()">移除圖片</button>
+      </div>
+      <input type="file" id="receiptFileInput" accept="image/*" class="hidden" onchange="handlePhotoSelected(this)">
       <div class="row" style="margin-top:8px;">
+        <button type="button" class="btn btn-sub" style="width:auto;padding:10px 12px;" onclick="document.getElementById('receiptFileInput').click()">📷 單據</button>
         <button class="btn" style="flex:1;" onclick="aiParseInput()">解析 / 查詢</button>
         <button class="btn btn-sub" onclick="clearPreviewBox()">清除</button>
       </div>
@@ -661,7 +671,7 @@ GENIE_HTML_RECORD = EDIT_MODAL_HTML + r'''
           <span style="font-size:13px;font-weight:700;" id="previewTitle">📋 解析結果</span>
           <span class="muted" id="previewHint">可直接改字</span>
         </div>
-        <textarea id="previewTextArea" style="min-height:115px;font-size:13px;line-height:1.55;"></textarea>
+        <textarea id="previewTextArea" oninput="autoResizeBox(this)" style="min-height:90px;overflow-y:hidden;font-size:13px;line-height:1.6;"></textarea>
         <button id="confirmSaveBtn" class="btn" style="width:100%;margin-top:8px;background:var(--success);" onclick="confirmSaveRecord()">確認寫入 Google Sheet</button>
       </div>
     </div>
@@ -681,7 +691,8 @@ GENIE_HTML_RECORD = EDIT_MODAL_HTML + r'''
     </div>
   </div>
 '''
-# === END: genie_app.py (第 5 段 - Record 介面引用共用修改彈窗與庫存總覽預留區 HTML) ===
+# === END: genie_app.py (第 5 段 - Record 介面引用共用修改彈窗、📷 單據識別與無捲軸預覽框 HTML) ===
+
 
 
 
