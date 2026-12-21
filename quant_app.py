@@ -1,9 +1,10 @@
-# === START: quant_app.py (第 1 段 - 藍圖、PIN 驗證、暖焦糖金 PNG 圖示、SW 與並行讀取儀表板) ===
+# === START: quant_app.py (第 1 段 - 藍圖、PIN 驗證、暖焦糖金 PNG 圖示、SW 與兼容舊版 GAS 儀表板) ===
 import os
 import json
 import zlib
 import struct
 import traceback
+import urllib.request
 from flask import Blueprint, request, jsonify, redirect, Response
 from shared_core import (
     quant_gas,
@@ -70,6 +71,17 @@ def _rows_to_dicts(values, sheet_name):
         out.append(obj)
     return out
 
+def _fetch_legacy_quant_gas(url):
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {}
+
 @quant_bp.route("/")
 def quant_root():
     return redirect("/quant/app")
@@ -131,20 +143,40 @@ def quant_dash():
         ]
         sheets = quant_gas.read_multi_sheets(target_sheets, use_cache=not force)
 
+        has_any = any(isinstance(v, list) and len(v) > 0 for v in sheets.values())
+        if not has_any:
+            legacy = _fetch_legacy_quant_gas(quant_gas.url)
+            raw_sheets = legacy.get("sheets") if isinstance(legacy.get("sheets"), dict) else legacy
+            if isinstance(raw_sheets, dict):
+                lower_map = {str(k).lower(): v for k, v in raw_sheets.items()}
+                for s_name in target_sheets:
+                    val = raw_sheets.get(s_name) or lower_map.get(s_name.lower())
+                    if isinstance(val, list):
+                        if val and isinstance(val[0], dict):
+                            sheets[s_name] = val
+                        else:
+                            sheets[s_name] = val
+
+        def _norm(s_name):
+            val = sheets.get(s_name, [])
+            if val and isinstance(val[0], dict):
+                return val
+            return _rows_to_dicts(val, s_name)
+
         return jsonify({
             "ok": True,
-            "watchlist": _rows_to_dicts(sheets.get("Watchlist", []), "Watchlist"),
-            "projects": _rows_to_dicts(sheets.get("Stock_Projects", []), "Stock_Projects"),
-            "chats": _rows_to_dicts(sheets.get("Stock_Chats", []), "Stock_Chats"),
-            "market_logs": list(reversed(_rows_to_dicts(sheets.get("Market_Logs", []), "Market_Logs"))),
-            "stock_logs": list(reversed(_rows_to_dicts(sheets.get("Stock_Logs", []), "Stock_Logs"))),
-            "real_trades": list(reversed(_rows_to_dicts(sheets.get("Real_Trades", []), "Real_Trades"))),
-            "paper_trades": list(reversed(_rows_to_dicts(sheets.get("Paper_Trades", []), "Paper_Trades"))),
+            "watchlist": _norm("Watchlist"),
+            "projects": _norm("Stock_Projects"),
+            "chats": _norm("Stock_Chats"),
+            "market_logs": list(reversed(_norm("Market_Logs"))),
+            "stock_logs": list(reversed(_norm("Stock_Logs"))),
+            "real_trades": list(reversed(_norm("Real_Trades"))),
+            "paper_trades": list(reversed(_norm("Paper_Trades"))),
             "notes": parse_notes_sheet(sheets.get("notes", []), "notes")
         })
     except Exception as e:
         return jsonify({"ok": False, "error": str(e), "trace": traceback.format_exc()[-400:]}), 500
-# === END: quant_app.py (第 1 段 - 藍圖、PIN 驗證、暖焦糖金 PNG 圖示、SW 與並行讀取儀表板) ===
+# === END: quant_app.py (第 1 段 - 藍圖、PIN 驗證、暖焦糖金 PNG 圖示、SW 與兼容舊版 GAS 儀表板) ===
 
 
 
@@ -470,7 +502,7 @@ QUANT_HTML_BODY = r'''<body>
   <div id="page-paper" class="page">
     <div id="paperTradeFormWrap"></div>
     <div class="card">
-      <div class="card-title"><span>🧪 模擬倉成交流水 (Paper_Trades)</span><span class="muted" id="paperCount">0 筆</span></div>
+      <div class="card-title"><span>📄 模擬倉成交流水 (Paper_Trades)</span><span class="muted" id="paperCount">0 筆</span></div>
       <div id="paperTradeList"><div class="muted">載入中...</div></div>
     </div>
   </div>
@@ -484,7 +516,7 @@ QUANT_HTML_BODY = r'''<body>
 <nav class="bottom-nav">
   <button class="nav-btn active" onclick="switchTab('market', this)"><span class="ico">📈</span>市場觀察</button>
   <button class="nav-btn" onclick="switchTab('real', this)"><span class="ico">💰</span>實倉</button>
-  <button class="nav-btn" onclick="switchTab('paper', this)"><span class="ico">🧪</span>模擬倉</button>
+  <button class="nav-btn" onclick="switchTab('paper', this)"><span class="ico">📄</span>模擬倉</button>
   <button class="nav-btn" onclick="switchTab('notes', this)"><span class="ico">📂</span>Notes</button>
 </nav>
 '''
@@ -847,7 +879,7 @@ function renderProjects() {
 QUANT_JS_TRADES = r'''
 function _buildTradeFormHtml(acct) {
   const p = acct === "paper" ? "p_" : "r_";
-  const label = acct === "paper" ? "🧪 新增模擬倉交易" : "💰 新增實倉交易";
+  const label = acct === "paper" ? "📄 新增模擬倉交易" : "💰 新增實倉交易";
   return '<div class="card">'
     + '<div class="card-title"><span>' + label + '</span><span class="muted">自動計算雙券商手續費</span></div>'
     + '<div class="row">'
