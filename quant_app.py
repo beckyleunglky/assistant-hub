@@ -771,58 +771,81 @@ async function refreshWatchlistQuotes() {
 '''
 # === END: quant_app.py (第 5 段 - 前端核心 JS：PIN 驗證、自動雙主題、報價渲染、Watchlist 與個股工作區) ===
 
-# === START: quant_app.py (第 6 段 - 精準對齊原表頭欄位的大市/黃金/個股預測覆盤、觀察股與個股工作區 JS) ===
+
+# === START: quant_app.py (第 6A 段 - 同日單一 Bubble 框、乾淨日期與百分比格式化 JS) ===
 QUANT_JS_MARKET = r'''
+function _cleanDateStr(val) {
+  const s = String(val || "").trim();
+  if (!s) return "";
+  if (s.includes("T")) {
+    const d = new Date(s);
+    if (!isNaN(d.getTime())) {
+      return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+    }
+    return s.slice(0, 10);
+  }
+  return s.slice(0, 10);
+}
+
+function _fmtPctVal(val) {
+  if (val === null || val === undefined || val === "") return "";
+  const s = String(val).trim();
+  if (s.includes("%") || s.includes("$")) return s;
+  const n = Number(s);
+  if (!isNaN(n)) {
+    const pct = Math.abs(n) < 1 ? (n * 100) : n;
+    const clean = Number(pct.toFixed(2));
+    return (clean > 0 ? "+" : "") + clean + "%";
+  }
+  return s;
+}
+
+function _renderLogBubble(r, showTicker = false) {
+  const dt = _cleanDateStr(r.Date);
+  const st = String(r.Status || "PENDING").toUpperCase();
+  const dir = r.Pre_Pred_Dir || "-";
+  const pct = _fmtPctVal(r.Pre_Pred_Pct);
+  const actual = _fmtPctVal(r.Post_Actual_Pct);
+  const titlePrefix = showTicker && r.Ticker ? (r.Ticker + " · ") : "";
+  return '<div style="padding:12px;margin-bottom:10px;border-radius:12px;background:var(--bg);border:1px solid var(--border);">'
+    + '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">'
+    + '<div style="font-weight:800;font-size:14px;"><span class="badge" style="margin-right:6px;">' + dt + '</span>' + titlePrefix + '預測 ' + dir + (pct ? ' (' + pct + ')' : '') + '</div>'
+    + '<span class="badge">' + st + '</span>'
+    + '</div>'
+    + (r.Pre_Analysis ? '<div style="font-size:13px;line-height:1.55;margin-bottom:6px;"><b>📈 市前推演：</b>' + r.Pre_Analysis + '</div>' : '')
+    + ((actual || r.Post_Analysis) ? '<div style="font-size:13px;line-height:1.55;padding-top:6px;border-top:1px dashed var(--border);margin-bottom:6px;"><b>🔔 收市回顧：</b>' + (actual ? '<span style="font-weight:700;">' + actual + '</span> ' : '') + (r.Post_Analysis || '') + '</div>' : '')
+    + (r.Reflection_Lesson ? '<div style="font-size:12.5px;line-height:1.5;color:var(--primary);padding-top:6px;border-top:1px dashed var(--border);"><b>💡 覆盤教訓：</b>' + r.Reflection_Lesson + '</div>' : '')
+    + '</div>';
+}
+
 function renderMarketLogs() {
   const mList = DASH_DATA.market_logs || [];
   const gBox = document.getElementById("goldLogList");
   const mBox = document.getElementById("marketLogList");
   const sBox = document.getElementById("stockLogList");
   const cntEl = document.getElementById("mktLogCount");
-  if (cntEl) cntEl.textContent = mList.length + " 筆";
 
   const idxLogs = mList.filter(r => !String(r.Category || "").toUpperCase().includes("GOLD"));
   const goldLogs = mList.filter(r => String(r.Category || "").toUpperCase().includes("GOLD"));
+  if (cntEl) cntEl.textContent = idxLogs.length + " 筆";
 
   if (mBox) {
-    mBox.innerHTML = idxLogs.length ? idxLogs.slice(0, 20).map(r => {
-      const st = String(r.Status || "PENDING").toUpperCase();
-      const cat = r.Category || "Market";
-      return '<div class="list-item"><div style="flex:1;">'
-        + '<div style="font-weight:700;font-size:13.5px;"><span class="badge">' + (r.Date || "") + '</span> ' + cat + ' · 預測 ' + (r.Pre_Pred_Dir || "-") + ' (' + (r.Pre_Pred_Pct || "") + ')</div>'
-        + (r.Post_Actual_Pct ? '<div class="muted" style="margin-top:3px;">實際漲跌：' + r.Post_Actual_Pct + '</div>' : '')
-        + (r.Pre_Analysis ? '<div class="muted" style="margin-top:3px;">推演：' + r.Pre_Analysis + '</div>' : '')
-        + (r.Post_Analysis ? '<div class="muted" style="margin-top:3px;">收市分析：' + r.Post_Analysis + '</div>' : '')
-        + (r.Reflection_Lesson ? '<div style="font-size:12px;color:var(--primary);margin-top:3px;">💡 覆盤：' + r.Reflection_Lesson + '</div>' : '')
-        + '</div><span class="badge">' + st + '</span></div>';
-    }).join("") : '<div class="muted">暫無大市預測紀錄</div>';
+    mBox.innerHTML = idxLogs.length ? idxLogs.slice(0, 20).map(r => _renderLogBubble(r, false)).join("") : '<div class="muted">暫無大市預測紀錄</div>';
   }
-
   if (gBox) {
-    gBox.innerHTML = goldLogs.length ? goldLogs.slice(0, 20).map(r => {
-      const st = String(r.Status || "PENDING").toUpperCase();
-      return '<div class="list-item"><div style="flex:1;">'
-        + '<div style="font-weight:700;font-size:13.5px;"><span class="badge">' + (r.Date || "") + '</span> 黃金 · 預測 ' + (r.Pre_Pred_Dir || "-") + ' (' + (r.Pre_Pred_Pct || "") + ')</div>'
-        + (r.Post_Actual_Pct ? '<div class="muted" style="margin-top:3px;">實際漲跌：' + r.Post_Actual_Pct + '</div>' : '')
-        + (r.Pre_Analysis ? '<div class="muted" style="margin-top:3px;">推演：' + r.Pre_Analysis + '</div>' : '')
-        + (r.Reflection_Lesson ? '<div style="font-size:12px;color:var(--primary);margin-top:3px;">💡 覆盤：' + r.Reflection_Lesson + '</div>' : '')
-        + '</div><span class="badge">' + st + '</span></div>';
-    }).join("") : '<div class="muted">暫無黃金預測紀錄</div>';
+    gBox.innerHTML = goldLogs.length ? goldLogs.slice(0, 20).map(r => _renderLogBubble(r, false)).join("") : '<div class="muted">暫無黃金預測紀錄</div>';
   }
-
   const sList = DASH_DATA.stock_logs || [];
   if (sBox) {
-    sBox.innerHTML = sList.length ? sList.slice(0, 25).map(r => {
-      return '<div class="list-item"><div style="flex:1;">'
-        + '<div style="font-weight:700;font-size:13.5px;"><span class="badge">' + (r.Date || "") + '</span> ' + (r.Ticker || "") + ' · 預測 ' + (r.Pre_Pred_Dir || "-") + ' (' + (r.Pre_Pred_Pct || "") + ')</div>'
-        + (r.Post_Actual_Pct ? '<div class="muted" style="margin-top:3px;">實際漲跌：' + r.Post_Actual_Pct + '</div>' : '')
-        + (r.Pre_Analysis ? '<div class="muted" style="margin-top:3px;">推演：' + r.Pre_Analysis + '</div>' : '')
-        + (r.Reflection_Lesson ? '<div style="font-size:12px;color:var(--primary);margin-top:3px;">💡 覆盤：' + r.Reflection_Lesson + '</div>' : '')
-        + '</div><span class="badge">' + (r.Status || "PENDING") + '</span></div>';
-    }).join("") : '<div class="muted">暫無個股預測紀錄</div>';
+    sBox.innerHTML = sList.length ? sList.slice(0, 25).map(r => _renderLogBubble(r, true)).join("") : '<div class="muted">暫無個股預測紀錄</div>';
   }
 }
+'''
+# === END: quant_app.py (第 6A 段 - 同日單一 Bubble 框、乾淨日期與百分比格式化 JS) ===
 
+
+# === START: quant_app.py (第 6B 段 - 觀察股增刪與個股專案工作區前端 JS) ===
+QUANT_JS_MARKET += r'''
 async function addWatchTicker() {
   const inp = document.getElementById("newWatchTicker");
   const tk = inp.value.trim().toUpperCase();
@@ -861,7 +884,7 @@ function renderWatchlist() {
   box.innerHTML = list.map(w => {
     const tk = String(w.Ticker || "").toUpperCase();
     const q = QUOTE_CACHE[tk];
-    const qText = (q && q.ok) ? ('$' + q.price + ' (' + (q.change_pct >= 0 ? "+" : "") + q.change_pct + '%) · RSI:' + (q.rsi14 ?? "-")) : ('加入日期：' + (w.Added_Date || ""));
+    const qText = (q && q.ok) ? ('$' + q.price + ' (' + (q.change_pct >= 0 ? "+" : "") + q.change_pct + '%) · RSI:' + (q.rsi14 ?? "-")) : ('加入日期：' + _cleanDateStr(w.Added_Date));
     return '<div class="list-item"><div style="flex:1;"><div style="font-weight:800;font-size:14px;">' + tk + ' <span class="badge">' + (w.Asset_Type || "STOCK") + '</span></div>'
       + '<div class="muted" style="margin-top:2px;">' + qText + '</div></div>'
       + '<div style="display:flex;gap:6px;">'
@@ -971,7 +994,8 @@ function renderProjects() {
     + '</div>';
 }
 '''
-# === END: quant_app.py (第 6 段 - 大市/黃金/個股預測覆盤渲染、觀察股增刪與個股專案工作區 JS) ===
+# === END: quant_app.py (第 6B 段 - 觀察股增刪與個股專案工作區前端 JS) ===
+
 
 
 # === START: quant_app.py (第 7 段 - 精準對齊 15 欄實倉/模擬倉交易表單、流水渲染、初始化與路由組裝) ===
