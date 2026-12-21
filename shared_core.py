@@ -120,7 +120,8 @@ def _call_gemini(prompt, system_prompt="", json_mode=False, image_b64="", image_
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         return {"ok": False, "error": "Missing GEMINI_API_KEY"}
-    model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+    raw_model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    model = raw_model.replace("models/", "").strip()
     url = f"https://googleapis.com{model}:generateContent?key={api_key}"
 
     parts = []
@@ -145,7 +146,10 @@ def _call_gemini(prompt, system_prompt="", json_mode=False, image_b64="", image_
 
     try:
         res = requests.post(url, json=payload, timeout=35)
-        data = res.json()
+        try:
+            data = res.json()
+        except Exception:
+            return {"ok": False, "error": f"Gemini HTTP {res.status_code}: {res.text[:100]}"}
         if res.status_code != 200:
             err_msg = data.get("error", {}).get("message", f"HTTP {res.status_code}")
             return {"ok": False, "error": f"Gemini: {err_msg}"}
@@ -167,7 +171,10 @@ def _call_openai_compat(url, api_key, model, prompt, system_prompt="", json_mode
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     try:
         res = requests.post(url, headers=headers, json=payload, timeout=25)
-        data = res.json()
+        try:
+            data = res.json()
+        except Exception:
+            return {"ok": False, "error": f"{tag} HTTP {res.status_code}: {res.text[:100]}"}
         if res.status_code != 200:
             err_msg = data.get("error", {}).get("message", f"HTTP {res.status_code}")
             return {"ok": False, "error": f"{tag}: {err_msg}"}
@@ -178,7 +185,7 @@ def _call_openai_compat(url, api_key, model, prompt, system_prompt="", json_mode
 
 def _call_groq(prompt, system_prompt="", json_mode=False):
     api_key = os.environ.get("GROQ_API_KEY", "").strip()
-    model = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
+    model = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile").strip() or "llama-3.3-70b-versatile"
     return _call_openai_compat(
         "https://groq.com",
         api_key, model, prompt, system_prompt, json_mode, tag="Groq"
@@ -186,7 +193,7 @@ def _call_groq(prompt, system_prompt="", json_mode=False):
 
 def _call_openrouter(prompt, system_prompt="", json_mode=False):
     api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
-    model = os.environ.get("OPENROUTER_MODEL", "google/gemini-2.0-flash-001").strip()
+    model = os.environ.get("OPENROUTER_MODEL", "google/gemini-2.0-flash-001").strip() or "google/gemini-2.0-flash-001"
     return _call_openai_compat(
         "https://openrouter.ai",
         api_key, model, prompt, system_prompt, json_mode, tag="OpenRouter"
@@ -213,5 +220,4 @@ def ask_ai(prompt, system_prompt="", json_mode=False, prefer="gemini", image_b64
         errors.append(res.get("error", name))
     return {"ok": False, "error": " | ".join(errors)}
 # === END: shared_core.py (第 2 段 - 多模型 AI 引擎支援文字與單據圖片 Vision 識別) ===
-
 
