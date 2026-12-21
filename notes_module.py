@@ -1,4 +1,4 @@
-# === START: notes_module.py (第 1 段 - 共用主題筆記後端讀取、改名、編輯、刪除與寫入引擎) ===
+# === START: notes_module.py (第 1 段 - 共用主題筆記後端讀取、同名去重、改名、編輯與寫入引擎) ===
 import time
 from shared_core import get_hk_date_str
 
@@ -9,6 +9,7 @@ def _split_lines(raw_text):
 
 def parse_notes_sheet(values, sheet_name="notes"):
     notes = []
+    seen_titles = {}
     if not values or not isinstance(values, list) or len(values) < 2:
         return notes
 
@@ -24,15 +25,30 @@ def parse_notes_sheet(values, sheet_name="notes"):
         if not title and not nid:
             continue
 
+        clean_title = title or "未命名主題"
         lines = _split_lines(raw_content)
-        notes.append({
+
+        if clean_title in seen_titles:
+            existing = seen_titles[clean_title]
+            if pinned and not existing["pinned"]:
+                existing["pinned"] = pinned
+            if gem_url and not existing["gemini_url"]:
+                existing["gemini_url"] = gem_url
+            for l in lines:
+                if l not in existing["lines"]:
+                    existing["lines"].append(l)
+            continue
+
+        obj = {
             "row_id": f"{sheet_name}:{idx}",
-            "id": nid or f"note_{idx}",
-            "title": title or "未命名主題",
+            "id": f"row_{idx}_{nid}" if nid else f"note_{idx}",
+            "title": clean_title,
             "pinned": pinned,
             "gemini_url": gem_url,
             "lines": lines
-        })
+        }
+        seen_titles[clean_title] = obj
+        notes.append(obj)
     return notes
 
 def _find_note_row(gas_client, sheet_name, row_id, note_id):
@@ -113,7 +129,8 @@ def handle_notes_action(gas_client, sheet_name, body):
         "row": cur[:5]
     })
     return {"ok": True, "res": res}
-# === END: notes_module.py (第 1 段 - 共用主題筆記後端讀取、改名、編輯、刪除與寫入引擎) ===
+# === END: notes_module.py (第 1 段 - 共用主題筆記後端讀取、同名去重、改名、編輯與寫入引擎) ===
+
 
 # === START: notes_module.py (第 2 段 - 共用主題筆記分頁膠囊版 HTML 與編輯彈窗) ===
 NOTES_HTML_CARD = r'''<div id="editNoteLineMask" class="modal-mask hidden">
