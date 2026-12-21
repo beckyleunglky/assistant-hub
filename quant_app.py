@@ -1,4 +1,4 @@
-# === START: quant_app.py (第 1 段 - 藍圖、PIN 驗證、暖焦糖金 PNG 圖示、SW 與原生對接 Quant GAS 儀表板) ===
+# === START: quant_app.py (第 1 段 - 藍圖、PIN 驗證、暖焦糖金 PNG 圖示、SW 與並行讀取 9 張表儀表板) ===
 import os
 import json
 import zlib
@@ -15,6 +15,7 @@ from shared_core import (
     get_hk_date_str,
 )
 from quant_engine import (
+    DEFAULT_QUANT_RULES,
     get_et_date_str,
     get_et_time_str,
     fetch_quote_and_technicals,
@@ -171,22 +172,15 @@ def quant_auth():
 def quant_dash():
     if not _check_quant_pin(request):
         return jsonify({"ok": False, "error": "Unauthorized"}), 401
-
     try:
         if not quant_gas.url:
             return jsonify({"ok": False, "error": "Missing QUANT_GAS_URL"}), 500
-
         target_sheets = [
-            "Watchlist",
-            "Stock_Projects",
-            "Stock_Chats",
-            "Market_Logs",
-            "Stock_Logs",
-            "Real_Trades",
-            "Paper_Trades",
-            "notes"
+            "Watchlist", "Stock_Projects", "Stock_Chats",
+            "Market_Logs", "Stock_Logs", "Real_Trades",
+            "Paper_Trades", "Catalyst_Calendar", "notes"
         ]
-        with ThreadPoolExecutor(max_workers=8) as pool:
+        with ThreadPoolExecutor(max_workers=9) as pool:
             futures = {s: pool.submit(q_gas_get, s) for s in target_sheets}
             sheets = {s: f.result() for s, f in futures.items()}
 
@@ -199,11 +193,16 @@ def quant_dash():
             "stock_logs": list(reversed(sheets["Stock_Logs"])),
             "real_trades": list(reversed(sheets["Real_Trades"])),
             "paper_trades": list(reversed(sheets["Paper_Trades"])),
-            "notes": _parse_quant_notes(sheets["notes"])
+            "catalysts": sorted(sheets["Catalyst_Calendar"], key=lambda x: str(x.get("Date") or "")),
+            "notes": _parse_quant_notes(sheets["notes"]),
+            "default_rules": DEFAULT_QUANT_RULES
         })
     except Exception as e:
         return jsonify({"ok": False, "error": str(e), "trace": traceback.format_exc()[-400:]}), 500
-# === END: quant_app.py (第 1 段 - 藍圖、PIN 驗證、暖焦糖金 PNG 圖示、SW 與原生對接 Quant GAS 儀表板) ===
+# === END: quant_app.py (第 1 段 - 藍圖、PIN 驗證、暖焦糖金 PNG 圖示、SW 與並行讀取 9 張表儀表板) ===
+
+
+
 
 # === START: quant_app.py (第 2A 段 - 報價、觀察股與個股專案工作區 API) ===
 import time
@@ -316,7 +315,7 @@ def quant_project():
 
 
 
-# === START: quant_app.py (第 2B 段 - 實倉與模擬倉交易、Notes 與 Cron API) ===
+# === START: quant_app.py (第 2B 段 - 交易、重要日曆、閉環規則保存、Notes 與 Cron API) ===
 @quant_bp.route("/api/trade", methods=["POST"])
 def quant_trade():
     if not _check_quant_pin(request):
@@ -355,29 +354,55 @@ def quant_trade():
         return jsonify({"ok": False, "error": "請填寫標的代碼與數量"}), 400
 
     row_dict = {
-        "Date": date_s,
-        "Broker": broker,
-        "Action": action,
-        "Asset_Type": asset_type,
-        "Ticker": ticker,
-        "Option_Type": opt_type,
-        "Strike": strike,
-        "Expiry": expiry,
-        "Qty": qty,
-        "Price": price,
-        "Fee": fee,
-        "Total_Amount": total_amount,
-        "Note": note,
-        "Status": "OPEN",
-        "Created_At": now_s
+        "Date": date_s, "Broker": broker, "Action": action, "Asset_Type": asset_type,
+        "Ticker": ticker, "Option_Type": opt_type, "Strike": strike, "Expiry": expiry,
+        "Qty": qty, "Price": price, "Fee": fee, "Total_Amount": total_amount,
+        "Note": note, "Status": "OPEN", "Created_At": now_s
     }
-    if sub == "edit":
+    q_gas_post({"sheet": sheet_name, "action": "append", "data": row_dict})
+    return jsonify({"ok": True})
+
+@quant_bp.route("/api/calendar", methods=["POST"])
+def quant_calendar():
+    if not _check_quant_pin(request):
+        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+    body = request.get_json(silent=True) or {}
+    sub = str(body.get("sub_action") or "add").strip()
+    if sub == "delete":
         row_id = str(body.get("row_id") or "")
-        s_name, idx_str = row_id.split(":", 1)
-        q_gas_post({"sheet": s_name, "action": "update", "row": int(idx_str), "data": row_dict})
+        if ":" not in row_id:
+            return jsonify({"ok": False, "error": "Invalid row_id"}), 400
+        _, idx_str = row_id.split(":", 1)
+        q_gas_post({"sheet": "Catalyst_Calendar", "action": "delete", "row": int(idx_str)})
         return jsonify({"ok": True})
 
-    q_gas_post({"sheet": sheet_name, "action": "append", "data": row_dict})
+    date_s = str(body.get("date") or get_et_date_str()).strip()
+    ticker = str(body.get("ticker") or "MACRO").strip().upper()
+    ev_type = str(body.get("event_type") or "事件").strip()
+    title = str(body.get("title") or "").strip()
+    impact = str(body.get("impact_note") or "").strip()
+    if not title:
+        return jsonify({"ok": False, "error": "請輸入事件標題"}), 400
+    q_gas_post({
+        "sheet": "Catalyst_Calendar",
+        "action": "append",
+        "data": {"Date": date_s, "Ticker": ticker, "Event_Type": ev_type, "Title": title, "Impact_Note": impact}
+    })
+    return jsonify({"ok": True})
+
+@quant_bp.route("/api/rules", methods=["POST"])
+def quant_rules():
+    if not _check_quant_pin(request):
+        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+    body = request.get_json(silent=True) or {}
+    rules_txt = str(body.get("rules") or "").strip()
+    rows = q_gas_get("notes")
+    existing = next((r for r in rows if str(r.get("主題名稱") or "").strip() == "🧠 閉環規則"), None)
+    if existing and existing.get("_row"):
+        q_gas_post({"sheet": "notes", "action": "update", "row": int(existing["_row"]), "data": {"置頂重點": rules_txt}})
+    else:
+        nid = f"note_{int(time.time() * 1000)}"
+        q_gas_post({"sheet": "notes", "action": "append", "data": {"NoteID": nid, "主題名稱": "🧠 閉環規則", "置頂重點": rules_txt, "Gemini連結": "", "筆記內容": ""}})
     return jsonify({"ok": True})
 
 @quant_bp.route("/api/notes", methods=["POST"])
@@ -433,10 +458,12 @@ def quant_cron():
     if expected_secret and provided != expected_secret:
         return jsonify({"ok": False, "error": "Invalid CRON_SECRET"}), 401
     mode = str(request.args.get("mode") or "pre").strip().lower()
+    force_30d = request.args.get("force_30d") == "1"
+    only_tk = str(request.args.get("ticker") or "").strip().upper()
     if mode == "post":
         return jsonify(run_post_market_cycle(q_gas_get, q_gas_post))
-    return jsonify(run_pre_market_cycle(q_gas_get, q_gas_post))
-# === END: quant_app.py (第 2B 段 - 實倉與模擬倉交易、Notes 與 Cron API) ===
+    return jsonify(run_pre_market_cycle(q_gas_get, q_gas_post, force_30d=force_30d, only_ticker=only_tk))
+# === END: quant_app.py (第 2B 段 - 交易、重要日曆、閉環規則保存、Notes 與 Cron API) ===
 
 
 
@@ -499,7 +526,7 @@ textarea { resize: vertical; min-height: 76px; }
 # === END: quant_app.py (第 3 段 - HTML 頭部、暖焦糖棕 × 深午夜藍黑雙主題 CSS) ===
 
 
-# === START: quant_app.py (第 4 段 - 頂部列、PIN 驗證、市場觀察/實倉/模擬倉/Notes 4 分頁 HTML) ===
+# === START: quant_app.py (第 4 段 - 大市/金價/重要日曆/觀察股清單 4 次分頁與研究筆記合一 HTML) ===
 QUANT_HTML_BODY = r'''<body>
 
 <div id="pinMask" class="modal-mask">
@@ -521,12 +548,13 @@ QUANT_HTML_BODY = r'''<body>
 </div>
 
 <div class="container">
-  <!-- 分頁 1：市場觀察（含 大市走勢 | 金價走勢 | 個股觀察） -->
+  <!-- 分頁 1：市場觀察（大市走勢 | 金價走勢 | 重要日曆 | 觀察股清單） -->
   <div id="page-market" class="page active">
     <div class="pill-group" id="mktSubTabs">
       <button type="button" class="pill active" onclick="switchMktSub('index', this)">大市走勢</button>
       <button type="button" class="pill" onclick="switchMktSub('gold', this)">金價走勢</button>
-      <button type="button" class="pill" onclick="switchMktSub('stock', this)">個股觀察</button>
+      <button type="button" class="pill" onclick="switchMktSub('cal', this)">重要日曆</button>
+      <button type="button" class="pill" onclick="switchMktSub('stock', this)">觀察股清單</button>
     </div>
 
     <!-- 次分頁 A：大市走勢 -->
@@ -536,7 +564,13 @@ QUANT_HTML_BODY = r'''<body>
         <div id="indexQuoteBox"><div class="muted">點擊「刷新報價」取得即時數據與 RSI/MA</div></div>
       </div>
       <div class="card">
-        <div class="card-title"><span>🔮 大市預測與收市覆盤紀錄</span><span class="muted" id="mktLogCount">0 筆</span></div>
+        <div class="card-title">
+          <span>🔮 大市預測與收市覆盤紀錄</span>
+          <div style="display:flex;gap:6px;">
+            <button class="btn btn-sub btn-sm" onclick="triggerManualPred('', true)">+ 30D展望</button>
+            <span class="muted" id="mktLogCount" style="align-self:center;">0 筆</span>
+          </div>
+        </div>
         <div id="marketLogList"><div class="muted">載入中...</div></div>
       </div>
     </div>
@@ -553,7 +587,28 @@ QUANT_HTML_BODY = r'''<body>
       </div>
     </div>
 
-    <!-- 次分頁 C：個股觀察 + 個股專案工作區 -->
+    <!-- 次分頁 C：重要日曆 (Catalyst_Calendar) -->
+    <div id="sub-cal" class="hidden">
+      <div class="card">
+        <div class="card-title"><span>📅 新增重要日曆事件（財報 / 議息 / CPI）</span></div>
+        <div class="row">
+          <input type="date" id="calDateInput" style="max-width:155px;">
+          <input type="text" id="calTickerInput" placeholder="標的 (MACRO 或 NVDA)" style="max-width:155px;">
+          <input type="text" id="calTypeInput" placeholder="類型 (如 財報 / FOMC)">
+        </div>
+        <div class="row">
+          <input type="text" id="calTitleInput" placeholder="事件標題（如：Q4 業績公布 / 聯儲局議息）">
+          <input type="text" id="calImpactInput" placeholder="影響備註（選填）">
+          <button class="btn" style="width:auto;white-space:nowrap;" onclick="addCatalystEvent()">加入</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-title"><span>🗓️ 已登記重要事件（自動納入 AI 預測與覆盤）</span><span class="muted" id="calCount">0 項</span></div>
+        <div id="catalystList"><div class="muted">載入中...</div></div>
+      </div>
+    </div>
+
+    <!-- 次分頁 D：觀察股清單 -->
     <div id="sub-stock" class="hidden">
       <div class="card">
         <div class="card-title"><span>🔭 觀察股清單 (Watchlist)</span><button class="btn btn-sub btn-sm" onclick="refreshWatchlistQuotes()">刷新全部報價</button></div>
@@ -562,20 +617,6 @@ QUANT_HTML_BODY = r'''<body>
           <button class="btn" style="width:auto;white-space:nowrap;" onclick="addWatchTicker()">加入</button>
         </div>
         <div id="watchlistBox"><div class="muted">載入中...</div></div>
-      </div>
-
-      <div class="card">
-        <div class="card-title">
-          <span>🔬 個股研究工作區</span>
-          <button class="btn btn-sub btn-sm" style="padding:3px 8px;font-size:11px;" onclick="createStockProject()">+ 新專案</button>
-        </div>
-        <div class="pill-group" id="projTabs"></div>
-        <div id="projWorkspace"><div class="muted">選擇或建立個股研究專案</div></div>
-      </div>
-
-      <div class="card">
-        <div class="card-title"><span>📋 個股開市預測與覆盤紀錄</span></div>
-        <div id="stockLogList"><div class="muted">載入中...</div></div>
       </div>
     </div>
   </div>
@@ -598,9 +639,30 @@ QUANT_HTML_BODY = r'''<body>
     </div>
   </div>
 
-  <!-- 分頁 4：Notes -->
+  <!-- 分頁 4：研究與筆記（🧠 閉環規則 | 個股獨立觀察 | 主題筆記 橫向切換合一） -->
   <div id="page-notes" class="page">
-''' + NOTES_HTML_CARD + r'''
+    <div id="editNoteLineMask" class="modal-mask hidden">
+      <div class="modal-box" style="max-width:440px;">
+        <div style="font-size:16px;font-weight:800;margin-bottom:10px;">✏️ 修改筆記紀錄</div>
+        <input type="hidden" id="editNoteLineIdx">
+        <div style="margin-bottom:8px;">
+          <textarea id="editNoteLineInput" oninput="autoGrowNoteBox(this)" style="min-height:80px;overflow-y:hidden;line-height:1.55;"></textarea>
+        </div>
+        <div class="row" style="margin-top:12px;margin-bottom:0;justify-content:flex-end;gap:8px;">
+          <button class="btn btn-sub btn-sm" onclick="closeEditNoteLineModal()">取消</button>
+          <button class="btn btn-sm" style="background:var(--success);" onclick="saveEditedNoteLine()">儲存修改</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>📂 研究與筆記基地</span>
+        <button class="btn btn-sub btn-sm" style="padding:3px 8px;font-size:11px;" onclick="createNoteTopic()">+ 新主題</button>
+      </div>
+      <div class="pill-group" id="unifiedHubTabs" style="margin-bottom:10px;"></div>
+      <div id="unifiedHubBody"><div class="muted">載入中...</div></div>
+    </div>
   </div>
 </div>
 
@@ -608,18 +670,21 @@ QUANT_HTML_BODY = r'''<body>
   <button class="nav-btn active" onclick="switchTab('market', this)"><span class="ico">📈</span>市場觀察</button>
   <button class="nav-btn" onclick="switchTab('real', this)"><span class="ico">💰</span>實倉</button>
   <button class="nav-btn" onclick="switchTab('paper', this)"><span class="ico">📄</span>模擬倉</button>
-  <button class="nav-btn" onclick="switchTab('notes', this)"><span class="ico">📂</span>Notes</button>
+  <button class="nav-btn" onclick="switchTab('notes', this)"><span class="ico">📂</span>研究筆記</button>
 </nav>
 '''
-# === END: quant_app.py (第 4 段 - 頂部列、PIN 驗證、市場觀察/實倉/模擬倉/Notes 4 分頁 HTML) ===
+# === END: quant_app.py (第 4 段 - 大市/金價/重要日曆/觀察股清單 4 次分頁與研究筆記合一 HTML) ===
 
-# === START: quant_app.py (第 5 段 - 前端核心 JS：PIN 驗證、自動雙主題、報價渲染、Watchlist 與個股工作區) ===
+
+# === START: quant_app.py (第 5 段 - 前端核心 JS：PIN 驗證、自動雙主題、4 次分頁切換與儀表板載入) ===
 QUANT_JS_CORE = r'''<script>
 const BASE_PATH = "/quant";
 let APP_PIN = localStorage.getItem("quant_pin") || "";
-let DASH_DATA = { watchlist: [], projects: [], chats: [], market_logs: [], stock_logs: [], real_trades: [], paper_trades: [], notes: [] };
+let DASH_DATA = {
+  watchlist: [], projects: [], chats: [], market_logs: [], stock_logs: [],
+  real_trades: [], paper_trades: [], catalysts: [], notes: [], default_rules: ""
+};
 let QUOTE_CACHE = {};
-let ACTIVE_PROJ_ID = "";
 
 function apiHeaders() {
   return { "Content-Type": "application/json", "X-App-Pin": APP_PIN };
@@ -659,7 +724,7 @@ function switchTab(tab, btn) {
 function switchMktSub(sub, btn) {
   document.querySelectorAll("#mktSubTabs .pill").forEach(p => p.classList.remove("active"));
   if (btn) btn.classList.add("active");
-  ["index", "gold", "stock"].forEach(k => {
+  ["index", "gold", "cal", "stock"].forEach(k => {
     const el = document.getElementById("sub-" + k);
     if (el) el.classList.toggle("hidden", k !== sub);
   });
@@ -713,14 +778,16 @@ async function loadDash(force = false) {
       stock_logs: data.stock_logs || [],
       real_trades: data.real_trades || [],
       paper_trades: data.paper_trades || [],
-      notes: data.notes || []
+      catalysts: data.catalysts || [],
+      notes: data.notes || [],
+      default_rules: data.default_rules || ""
     };
     renderMarketLogs();
+    renderCatalysts();
     renderWatchlist();
-    renderProjects();
     renderTrades("real");
     renderTrades("paper");
-    renderNotes();
+    renderUnifiedHub();
     setSync("已同步");
   } catch (e) {
     setSync("離線", false);
@@ -733,7 +800,7 @@ function _quoteCardHtml(q) {
   const cls = chg >= 0 ? "up" : "down";
   const sign = chg >= 0 ? "+" : "";
   return '<div class="list-item"><div style="flex:1;"><div style="font-weight:800;font-size:15px;">' + q.ticker + ' <span style="font-size:16px;">$' + q.price + '</span> <span class="' + cls + '">(' + sign + chg + '%)</span></div>'
-    + '<div class="muted" style="margin-top:3px;">RSI(14): ' + (q.rsi14 ?? "-") + ' · MA20: $' + (q.ma20 ?? "-") + ' · MA50: $' + (q.ma50 ?? "-") + '</div></div></div>';
+    + '<div class="muted" style="margin-top:3px;">RSI:' + (q.rsi14 ?? "-") + ' · MA20:$' + (q.ma20 ?? "-") + ' · MA50:$' + (q.ma50 ?? "-") + ' · MA200:$' + (q.ma200 ?? "-") + '</div></div></div>';
 }
 
 async function refreshMarketQuotes(tickers) {
@@ -756,6 +823,7 @@ async function refreshMarketQuotes(tickers) {
         gEl.innerHTML = _quoteCardHtml(QUOTE_CACHE["GC=F"]);
       }
       renderWatchlist();
+      renderUnifiedHub();
       setSync("報價已更新");
     }
   } catch (e) {
@@ -769,10 +837,11 @@ async function refreshWatchlistQuotes() {
   await refreshMarketQuotes(tks);
 }
 '''
-# === END: quant_app.py (第 5 段 - 前端核心 JS：PIN 驗證、自動雙主題、報價渲染、Watchlist 與個股工作區) ===
+# === END: quant_app.py (第 5 段 - 前端核心 JS：PIN 驗證、自動雙主題、4 次分頁切換與儀表板載入) ===
 
 
-# === START: quant_app.py (第 6A 段 - 同日單一 Bubble 框、乾淨日期與百分比格式化 JS) ===
+
+# === START: quant_app.py (第 6A 段 - 同日單一 Bubble 框、1D/30D 標籤、重要日曆與觀察股清單 JS) ===
 QUANT_JS_MARKET = r'''
 function _cleanDateStr(val) {
   const s = String(val || "").trim();
@@ -800,19 +869,21 @@ function _fmtPctVal(val) {
   return s;
 }
 
-function _renderLogBubble(r, showTicker = false) {
+function _renderLogBubble(r) {
   const dt = _cleanDateStr(r.Date);
   const st = String(r.Status || "PENDING").toUpperCase();
   const dir = r.Pre_Pred_Dir || "-";
   const pct = _fmtPctVal(r.Pre_Pred_Pct);
   const actual = _fmtPctVal(r.Post_Actual_Pct);
-  const titlePrefix = showTicker && r.Ticker ? (r.Ticker + " · ") : "";
+  const anaRaw = String(r.Pre_Analysis || "");
+  const is30d = anaRaw.includes("[30D");
+  const horizonTag = is30d ? '<span class="badge" style="background:#7c3aed;color:#fff;margin-right:4px;">30D波段</span>' : '<span class="badge" style="margin-right:4px;">1D即日</span>';
   return '<div style="padding:12px;margin-bottom:10px;border-radius:12px;background:var(--bg);border:1px solid var(--border);">'
     + '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">'
-    + '<div style="font-weight:800;font-size:14px;"><span class="badge" style="margin-right:6px;">' + dt + '</span>' + titlePrefix + '預測 ' + dir + (pct ? ' (' + pct + ')' : '') + '</div>'
+    + '<div style="font-weight:800;font-size:14px;"><span class="badge" style="margin-right:4px;">' + dt + '</span>' + horizonTag + '預測 ' + dir + (pct ? ' (' + pct + ')' : '') + '</div>'
     + '<span class="badge">' + st + '</span>'
     + '</div>'
-    + (r.Pre_Analysis ? '<div style="font-size:13px;line-height:1.55;margin-bottom:6px;"><b>📈 市前推演：</b>' + r.Pre_Analysis + '</div>' : '')
+    + (anaRaw ? '<div style="font-size:13px;line-height:1.55;margin-bottom:6px;"><b>📈 市前推演：</b>' + anaRaw + '</div>' : '')
     + ((actual || r.Post_Analysis) ? '<div style="font-size:13px;line-height:1.55;padding-top:6px;border-top:1px dashed var(--border);margin-bottom:6px;"><b>🔔 收市回顧：</b>' + (actual ? '<span style="font-weight:700;">' + actual + '</span> ' : '') + (r.Post_Analysis || '') + '</div>' : '')
     + (r.Reflection_Lesson ? '<div style="font-size:12.5px;line-height:1.5;color:var(--primary);padding-top:6px;border-top:1px dashed var(--border);"><b>💡 覆盤教訓：</b>' + r.Reflection_Lesson + '</div>' : '')
     + '</div>';
@@ -822,30 +893,70 @@ function renderMarketLogs() {
   const mList = DASH_DATA.market_logs || [];
   const gBox = document.getElementById("goldLogList");
   const mBox = document.getElementById("marketLogList");
-  const sBox = document.getElementById("stockLogList");
   const cntEl = document.getElementById("mktLogCount");
-
   const idxLogs = mList.filter(r => !String(r.Category || "").toUpperCase().includes("GOLD"));
   const goldLogs = mList.filter(r => String(r.Category || "").toUpperCase().includes("GOLD"));
   if (cntEl) cntEl.textContent = idxLogs.length + " 筆";
-
-  if (mBox) {
-    mBox.innerHTML = idxLogs.length ? idxLogs.slice(0, 20).map(r => _renderLogBubble(r, false)).join("") : '<div class="muted">暫無大市預測紀錄</div>';
-  }
-  if (gBox) {
-    gBox.innerHTML = goldLogs.length ? goldLogs.slice(0, 20).map(r => _renderLogBubble(r, false)).join("") : '<div class="muted">暫無黃金預測紀錄</div>';
-  }
-  const sList = DASH_DATA.stock_logs || [];
-  if (sBox) {
-    sBox.innerHTML = sList.length ? sList.slice(0, 25).map(r => _renderLogBubble(r, true)).join("") : '<div class="muted">暫無個股預測紀錄</div>';
-  }
+  if (mBox) mBox.innerHTML = idxLogs.length ? idxLogs.slice(0, 20).map(_renderLogBubble).join("") : '<div class="muted">暫無大市預測紀錄</div>';
+  if (gBox) gBox.innerHTML = goldLogs.length ? goldLogs.slice(0, 20).map(_renderLogBubble).join("") : '<div class="muted">暫無黃金預測紀錄</div>';
 }
-'''
-# === END: quant_app.py (第 6A 段 - 同日單一 Bubble 框、乾淨日期與百分比格式化 JS) ===
 
+async function triggerManualPred(ticker = "", force30d = false) {
+  setSync("AI 推演中...");
+  const qs = "?mode=pre" + (force30d ? "&force_30d=1" : "") + (ticker ? "&ticker=" + encodeURIComponent(ticker) : "");
+  const res = await fetch(BASE_PATH + "/api/cron" + qs, { headers: apiHeaders() });
+  const out = await res.json();
+  if (!out.ok) {
+    setSync("推演失敗", false);
+    return alert(out.error || "推演失敗");
+  }
+  await loadDash(true);
+}
 
-# === START: quant_app.py (第 6B 段 - 觀察股增刪與個股專案工作區前端 JS) ===
-QUANT_JS_MARKET += r'''
+async function addCatalystEvent() {
+  const dt = document.getElementById("calDateInput").value;
+  const tk = document.getElementById("calTickerInput").value.trim().toUpperCase() || "MACRO";
+  const tp = document.getElementById("calTypeInput").value.trim() || "事件";
+  const title = document.getElementById("calTitleInput").value.trim();
+  const imp = document.getElementById("calImpactInput").value.trim();
+  if (!dt || !title) return alert("請填寫日期與事件標題");
+  setSync("新增日曆...");
+  await fetch(BASE_PATH + "/api/calendar", {
+    method: "POST",
+    headers: apiHeaders(),
+    body: JSON.stringify({ sub_action: "add", date: dt, ticker: tk, event_type: tp, title, impact_note: imp })
+  });
+  ["calTitleInput", "calImpactInput"].forEach(id => { const el = document.getElementById(id); if (el) el.value = ""; });
+  await loadDash(true);
+}
+
+async function deleteCatalystEvent(rowId) {
+  if (!confirm("確定刪除此重要日曆事件？")) return;
+  setSync("刪除中...");
+  await fetch(BASE_PATH + "/api/calendar", {
+    method: "POST",
+    headers: apiHeaders(),
+    body: JSON.stringify({ sub_action: "delete", row_id: rowId })
+  });
+  await loadDash(true);
+}
+
+function renderCatalysts() {
+  const box = document.getElementById("catalystList");
+  const cnt = document.getElementById("calCount");
+  const list = DASH_DATA.catalysts || [];
+  if (cnt) cnt.textContent = list.length + " 項";
+  if (!box) return;
+  if (!list.length) {
+    box.innerHTML = '<div class="muted">暫無已登記重要事件（新增後 AI 預測與覆盤會自動參考）</div>';
+    return;
+  }
+  box.innerHTML = list.map(c => '<div class="list-item"><div style="flex:1;">'
+    + '<div style="font-weight:800;font-size:13.5px;"><span class="badge">' + _cleanDateStr(c.Date) + '</span> <span class="badge">' + (c.Ticker || "MACRO") + '</span> ' + (c.Event_Type || "") + ' · ' + (c.Title || "") + '</div>'
+    + (c.Impact_Note ? '<div class="muted" style="margin-top:3px;">影響：' + c.Impact_Note + '</div>' : '')
+    + '</div><button class="icon-btn" style="padding:3px 7px;font-size:11px;color:var(--danger);" onclick="deleteCatalystEvent(\'' + (c.row_id || "") + '\')">刪除</button></div>').join("");
+}
+
 async function addWatchTicker() {
   const inp = document.getElementById("newWatchTicker");
   const tk = inp.value.trim().toUpperCase();
@@ -876,16 +987,19 @@ async function deleteWatchTicker(rowId) {
 function renderWatchlist() {
   const box = document.getElementById("watchlistBox");
   if (!box) return;
-  const list = DASH_DATA.watchlist || [];
+  const list = (DASH_DATA.watchlist || []).filter(w => {
+    const tk = String(w.Ticker || "").toUpperCase();
+    return tk && tk !== "SPY" && tk !== "QQQ" && tk !== "GC=F";
+  });
   if (!list.length) {
-    box.innerHTML = '<div class="muted">觀察清單為空，請在上方輸入代碼加入</div>';
+    box.innerHTML = '<div class="muted">觀察股清單為空，請在上方輸入代碼加入</div>';
     return;
   }
   box.innerHTML = list.map(w => {
     const tk = String(w.Ticker || "").toUpperCase();
     const q = QUOTE_CACHE[tk];
     const qText = (q && q.ok) ? ('$' + q.price + ' (' + (q.change_pct >= 0 ? "+" : "") + q.change_pct + '%) · RSI:' + (q.rsi14 ?? "-")) : ('加入日期：' + _cleanDateStr(w.Added_Date));
-    return '<div class="list-item"><div style="flex:1;"><div style="font-weight:800;font-size:14px;">' + tk + ' <span class="badge">' + (w.Asset_Type || "STOCK") + '</span></div>'
+    return '<div class="list-item"><div style="flex:1;"><div style="font-weight:800;font-size:14px;">' + tk + '</div>'
       + '<div class="muted" style="margin-top:2px;">' + qText + '</div></div>'
       + '<div style="display:flex;gap:6px;">'
       + '<button class="btn btn-sub btn-sm" onclick="refreshMarketQuotes([\'' + tk + '\'])">報價</button>'
@@ -893,58 +1007,104 @@ function renderWatchlist() {
       + '</div></div>';
   }).join("");
 }
+'''
+# === END: quant_app.py (第 6A 段 - 同日單一 Bubble 框、1D/30D 標籤、重要日曆與觀察股清單 JS) ===
 
-function selectStockProject(pid) {
-  ACTIVE_PROJ_ID = pid;
-  renderProjects();
+
+# === START: quant_app.py (第 6B 段 - 研究與筆記基地：🧠 閉環規則面板與個股獨立觀察 JS) ===
+QUANT_JS_MARKET += r'''
+let ACTIVE_HUB_KEY = "BRAIN";
+
+function selectHubTab(key) {
+  ACTIVE_HUB_KEY = key;
+  renderUnifiedHub();
 }
 
-async function createStockProject() {
-  const tk = prompt("請輸入研究標的代碼（例如：NVDA）：");
-  if (!tk || !tk.trim()) return;
-  const title = prompt("專案標題（選填）：", tk.trim().toUpperCase() + " 深度研究");
-  setSync("建立專案...");
-  const res = await fetch(BASE_PATH + "/api/project", {
+async function saveQuantRules() {
+  const el = document.getElementById("brainRulesBox");
+  if (!el) return;
+  setSync("儲存閉環規則...");
+  await fetch(BASE_PATH + "/api/rules", {
     method: "POST",
     headers: apiHeaders(),
-    body: JSON.stringify({ sub_action: "create", ticker: tk.trim().toUpperCase(), title: (title || "").trim() })
+    body: JSON.stringify({ rules: el.value.trim() })
   });
-  const out = await res.json();
-  if (out.project_id) ACTIVE_PROJ_ID = out.project_id;
   await loadDash(true);
 }
 
-async function sendProjectChat(muteSummary = false) {
-  const proj = (DASH_DATA.projects || []).find(p => p.Project_ID === ACTIVE_PROJ_ID);
-  if (!proj) return;
-  const inp = document.getElementById("projChatInput");
-  const msg = muteSummary ? "請總結目前對 " + proj.Ticker + " 的 3 個最核心結論" : (inp ? inp.value.trim() : "");
+function _latestLessonFromLogs(logs, is30d = false) {
+  for (let i = 0; i < (logs || []).length; i++) {
+    const r = logs[i];
+    const has30 = String(r.Pre_Analysis || "").includes("[30D");
+    if (is30d !== has30) continue;
+    if (r.Reflection_Lesson && String(r.Status || "").toUpperCase() === "COMPLETED") {
+      return "[" + _cleanDateStr(r.Date) + "] " + r.Reflection_Lesson;
+    }
+  }
+  return "（尚無已完成覆盤的累積鐵律）";
+}
+
+function _renderBrainView() {
+  const noteRule = (DASH_DATA.notes || []).find(n => n.title === "🧠 閉環規則");
+  const rulesVal = (noteRule && noteRule.pinned) ? noteRule.pinned : (DASH_DATA.default_rules || "");
+  const mLogs = DASH_DATA.market_logs || [];
+  const idxLogs = mLogs.filter(r => !String(r.Category || "").toUpperCase().includes("GOLD"));
+  const goldLogs = mLogs.filter(r => String(r.Category || "").toUpperCase().includes("GOLD"));
+
+  return '<div style="padding:10px;border-radius:10px;background:var(--bg);border:1px solid var(--border);margin-bottom:10px;font-size:12.5px;line-height:1.6;">'
+    + '<div style="font-weight:800;margin-bottom:4px;">🔄 遞歸累積自我學習閉環運作流程：</div>'
+    + '1️⃣ <b>開市前 (Pre)</b>：抓取最新技術指標 (RSI/MA20/MA50/MA200) ＋ 讀取<b>未來 7/30 日重要日曆</b> ＋ 讀取<b>上一筆最新累積鐵律</b>，生成 1D 即日（及每週一 30D 波段）方向預測。<br>'
+    + '2️⃣ <b>收市後 (Post)</b>：比對實際收市價格與當日日曆事件，讓 AI 將今日新教訓<b>融合進昨日累積鐵律</b>，覆蓋更新為最新一版長期原則（永不遺忘早期教訓）。'
+    + '</div>'
+    + '<div style="margin-bottom:10px;">'
+    + '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">'
+    + '<span class="muted" style="font-weight:700;">⚙️ AI 思考與覆盤準則（可直接修改儲存）</span>'
+    + '<button class="btn btn-sm" style="background:var(--success);padding:3px 10px;" onclick="saveQuantRules()">💾 儲存準則</button>'
+    + '</div>'
+    + '<textarea id="brainRulesBox" style="min-height:110px;font-size:12.5px;line-height:1.55;">' + rulesVal + '</textarea>'
+    + '</div>'
+    + '<div style="padding:10px;border-radius:10px;background:var(--bg);border:1px dashed var(--border);font-size:12.5px;line-height:1.55;">'
+    + '<div style="font-weight:800;margin-bottom:4px;">📌 目前最新累積鐵律快照：</div>'
+    + '<div style="margin-bottom:4px;"><b>🇺🇸 大市 (1D)：</b>' + _latestLessonFromLogs(idxLogs, false) + '</div>'
+    + '<div><b>🥇 黃金 (1D)：</b>' + _latestLessonFromLogs(goldLogs, false) + '</div>'
+    + '</div>';
+}
+
+async function ensureAndChatStock(ticker, muteSummary = false) {
+  let proj = (DASH_DATA.projects || []).find(p => String(p.Ticker || "").toUpperCase() === ticker);
+  if (!proj) {
+    setSync("初始化工作區...");
+    const cRes = await fetch(BASE_PATH + "/api/project", {
+      method: "POST",
+      headers: apiHeaders(),
+      body: JSON.stringify({ sub_action: "create", ticker, title: ticker + " 專屬研究" })
+    });
+    const cOut = await cRes.json();
+    proj = { Project_ID: cOut.project_id, Ticker: ticker, Persona: "" };
+  }
+  const inp = document.getElementById("stkChatInput");
+  const msg = muteSummary ? ("請總結目前對 " + ticker + " 的 3 個最核心結論") : (inp ? inp.value.trim() : "");
   if (!msg) return alert("請輸入問題");
   if (inp && !muteSummary) inp.value = "";
   setSync("AI 分析中...");
-  const res = await fetch(BASE_PATH + "/api/project", {
+  await fetch(BASE_PATH + "/api/project", {
     method: "POST",
     headers: apiHeaders(),
     body: JSON.stringify({
       sub_action: "chat",
       project_id: proj.Project_ID,
-      ticker: proj.Ticker,
+      ticker,
       persona: proj.Persona || "",
       message: msg,
       mute_summary: muteSummary
     })
   });
-  const out = await res.json();
-  if (!out.ok) {
-    setSync("分析失敗", false);
-    return alert(out.error || "分析失敗");
-  }
   await loadDash(true);
 }
 
-async function clearProjectChat() {
-  const proj = (DASH_DATA.projects || []).find(p => p.Project_ID === ACTIVE_PROJ_ID);
-  if (!proj || !confirm("確定清空此專案的所有對話紀錄？")) return;
+async function clearStockProjectChat(ticker) {
+  const proj = (DASH_DATA.projects || []).find(p => String(p.Ticker || "").toUpperCase() === ticker);
+  if (!proj || !confirm("確定清空 " + ticker + " 的對話紀錄？")) return;
   setSync("清空中...");
   await fetch(BASE_PATH + "/api/project", {
     method: "POST",
@@ -953,56 +1113,106 @@ async function clearProjectChat() {
   });
   await loadDash(true);
 }
+'''
+# === END: quant_app.py (第 6B 段 - 研究與筆記基地：🧠 閉環規則面板與個股獨立觀察 JS) ===
 
-function renderProjects() {
-  const tabEl = document.getElementById("projTabs");
-  const wsEl = document.getElementById("projWorkspace");
-  if (!tabEl || !wsEl) return;
-  const list = DASH_DATA.projects || [];
-  if (!list.length) {
-    tabEl.innerHTML = "";
-    wsEl.innerHTML = '<div class="muted">尚無個股研究專案，按右上「+ 新專案」建立</div>';
-    return;
+
+
+# === START: quant_app.py (第 6C 段 - 個股獨立觀察視圖與研究筆記基地橫向膠囊渲染 JS) ===
+QUANT_JS_MARKET += r'''
+function _renderStockHubView(ticker) {
+  const q = QUOTE_CACHE[ticker];
+  const qHtml = (q && q.ok)
+    ? _quoteCardHtml(q)
+    : '<div class="muted" style="margin-bottom:8px;">點擊右上「刷新報價」取得 ' + ticker + ' 即時技術指標</div>';
+
+  const stkLogs = (DASH_DATA.stock_logs || []).filter(r => String(r.Ticker || "").toUpperCase() === ticker);
+  const cum1d = _latestLessonFromLogs(stkLogs, false);
+  const cum30d = _latestLessonFromLogs(stkLogs, true);
+  const logsHtml = stkLogs.length
+    ? stkLogs.slice(0, 15).map(_renderLogBubble).join("")
+    : '<div class="muted">尚無 ' + ticker + ' 的預測覆盤紀錄，可按上方按鈕立即推演</div>';
+
+  const proj = (DASH_DATA.projects || []).find(p => String(p.Ticker || "").toUpperCase() === ticker);
+  const msgs = proj ? (DASH_DATA.chats || []).filter(c => c.Project_ID === proj.Project_ID) : [];
+  const chatHtml = msgs.length
+    ? msgs.slice(-15).map(m => {
+        const isU = String(m.Role || "").toLowerCase() === "user";
+        return '<div style="margin-bottom:6px;padding:8px;border-radius:10px;background:' + (isU ? "var(--primary-soft)" : "var(--bg)") + ';border:1px solid var(--border);">'
+          + '<div class="muted" style="font-size:10px;margin-bottom:2px;">' + (isU ? "👤 你" : "🤖 研究分析") + ' · ' + (m.Created_At || "") + '</div>'
+          + '<div style="font-size:13px;line-height:1.5;white-space:pre-wrap;">' + (m.Content || "") + '</div></div>';
+      }).join("")
+    : '<div class="muted" style="padding:4px 0;">尚無研究對話紀錄</div>';
+
+  return '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">'
+    + '<span style="font-size:16px;font-weight:800;">🔭 ' + ticker + ' 獨立觀察與研究</span>'
+    + '<div style="display:flex;gap:6px;">'
+    + '<button class="btn btn-sub btn-sm" onclick="refreshMarketQuotes([\'' + ticker + '\'])">刷新報價</button>'
+    + '<button class="btn btn-sub btn-sm" onclick="triggerManualPred(\'' + ticker + '\', false)">+ 1D推演</button>'
+    + '<button class="btn btn-sm" onclick="triggerManualPred(\'' + ticker + '\', true)">+ 30D展望</button>'
+    + '</div></div>'
+    + qHtml
+    + '<div style="padding:8px 10px;border-radius:10px;background:var(--bg);border:1px dashed var(--border);margin:8px 0;font-size:12px;line-height:1.5;">'
+    + '<div><b>💡 1D 累積鐵律：</b>' + cum1d + '</div>'
+    + '<div style="margin-top:3px;"><b>📅 30D 累積鐵律：</b>' + cum30d + '</div>'
+    + '</div>'
+    + '<div style="font-weight:700;font-size:13px;margin:10px 0 6px;">💬 專屬研究工作區</div>'
+    + '<div style="margin-bottom:8px;">' + chatHtml + '</div>'
+    + '<div class="row" style="margin-bottom:12px;">'
+    + '<input type="text" id="stkChatInput" placeholder="問關於 ' + ticker + ' 的財報、支撐阻力或期權策略..." onkeydown="if(event.key===\'Enter\')ensureAndChatStock(\'' + ticker + '\', false)">'
+    + '<button class="btn" style="width:auto;white-space:nowrap;" onclick="ensureAndChatStock(\'' + ticker + '\', false)">發送</button>'
+    + '<button class="btn btn-sub btn-sm" onclick="ensureAndChatStock(\'' + ticker + '\', true)">🔇 總結</button>'
+    + '<button class="btn btn-sub btn-sm" style="color:var(--danger);" onclick="clearStockProjectChat(\'' + ticker + '\')">清空</button>'
+    + '</div>'
+    + '<div style="font-weight:700;font-size:13px;margin:10px 0 6px;padding-top:8px;border-top:1px dashed var(--border);">🔮 ' + ticker + ' 專屬預測與收市覆盤（' + stkLogs.length + ' 筆）</div>'
+    + logsHtml;
+}
+
+function renderUnifiedHub() {
+  const tabEl = document.getElementById("unifiedHubTabs");
+  const bodyEl = document.getElementById("unifiedHubBody");
+  if (!tabEl || !bodyEl) return;
+
+  const stocks = (DASH_DATA.watchlist || [])
+    .map(w => String(w.Ticker || "").trim().toUpperCase())
+    .filter(tk => tk && tk !== "SPY" && tk !== "QQQ" && tk !== "GC=F");
+  const uniqueStocks = [...new Set(stocks)];
+  const notes = (DASH_DATA.notes || []).filter(n => n.title !== "🧠 閉環規則");
+
+  const tabs = [{ key: "BRAIN", label: "🧠 閉環規則" }];
+  uniqueStocks.forEach(tk => tabs.push({ key: "STK:" + tk, label: "📈 " + tk }));
+  notes.forEach(n => tabs.push({ key: "NOTE:" + n.id, label: "📝 " + (n.title || "未命名") }));
+
+  if (!tabs.some(t => t.key === ACTIVE_HUB_KEY)) {
+    ACTIVE_HUB_KEY = "BRAIN";
   }
-  if (!list.some(p => p.Project_ID === ACTIVE_PROJ_ID)) ACTIVE_PROJ_ID = list[0].Project_ID;
 
-  tabEl.innerHTML = list.map(p => {
-    const act = p.Project_ID === ACTIVE_PROJ_ID ? " active" : "";
-    return '<button type="button" class="pill' + act + '" onclick="selectStockProject(\'' + p.Project_ID + '\')">' + p.Ticker + ' · ' + (p.Title || "") + '</button>';
+  tabEl.innerHTML = tabs.map(t => {
+    const act = t.key === ACTIVE_HUB_KEY ? " active" : "";
+    return '<button type="button" class="pill' + act + '" onclick="selectHubTab(\'' + t.key.replace(/'/g, "\\'") + '\')">' + t.label + '</button>';
   }).join("");
 
-  const cur = list.find(p => p.Project_ID === ACTIVE_PROJ_ID) || list[0];
-  const msgs = (DASH_DATA.chats || []).filter(c => c.Project_ID === cur.Project_ID);
-  const chatHtml = msgs.length ? msgs.slice(-20).map(m => {
-    const isUser = String(m.Role || "").toLowerCase() === "user";
-    return '<div style="margin-bottom:8px;padding:8px 10px;border-radius:10px;background:' + (isUser ? "var(--primary-soft)" : "var(--bg)") + ';border:1px solid var(--border);">'
-      + '<div class="muted" style="font-size:10px;margin-bottom:2px;">' + (isUser ? "👤 你" : "🤖 量化分析") + ' · ' + (m.Created_At || "") + '</div>'
-      + '<div style="font-size:13px;line-height:1.5;white-space:pre-wrap;">' + (m.Content || "") + '</div></div>';
-  }).join("") : '<div class="muted" style="padding:6px 0;">尚無對話紀錄，可直接輸入問題開始分析 ' + cur.Ticker + '</div>';
-
-  wsEl.innerHTML =
-    '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">'
-    + '<span style="font-weight:800;font-size:14px;">' + cur.Ticker + ' — ' + (cur.Title || "") + '</span>'
-    + '<div style="display:flex;gap:6px;">'
-    + '<button class="btn btn-sub btn-sm" onclick="sendProjectChat(true)">🔇 一鍵總結</button>'
-    + '<button class="btn btn-sub btn-sm" style="color:var(--danger);" onclick="clearProjectChat()">清空對話</button>'
-    + '</div></div>'
-    + '<div style="margin-bottom:8px;">' + chatHtml + '</div>'
-    + '<div class="row" style="margin-bottom:0;">'
-    + '<input type="text" id="projChatInput" placeholder="問關於 ' + cur.Ticker + ' 的走勢、財報或期權策略..." onkeydown="if(event.key===\'Enter\')sendProjectChat(false)">'
-    + '<button class="btn" style="width:auto;white-space:nowrap;" onclick="sendProjectChat(false)">發送</button>'
-    + '</div>';
+  if (ACTIVE_HUB_KEY === "BRAIN") {
+    bodyEl.innerHTML = _renderBrainView();
+    return;
+  }
+  if (ACTIVE_HUB_KEY.startsWith("STK:")) {
+    bodyEl.innerHTML = _renderStockHubView(ACTIVE_HUB_KEY.slice(4));
+    return;
+  }
+  if (ACTIVE_HUB_KEY.startsWith("NOTE:")) {
+    ACTIVE_NOTE_ID = ACTIVE_HUB_KEY.slice(5);
+    renderNotes();
+  }
 }
 '''
-# === END: quant_app.py (第 6B 段 - 觀察股增刪與個股專案工作區前端 JS) ===
+# === END: quant_app.py (第 6C 段 - 個股獨立觀察視圖與研究筆記基地橫向膠囊渲染 JS) ===
 
-
-
-# === START: quant_app.py (第 7 段 - 精準對齊 15 欄實倉/模擬倉交易表單、流水渲染、初始化與路由組裝) ===
+# === START: quant_app.py (第 7 段 - 模擬倉 📄 圖示、交易渲染與研究筆記基地容器對接) ===
 QUANT_JS_TRADES = r'''
 function _buildTradeFormHtml(acct) {
   const p = acct === "paper" ? "p_" : "r_";
-  const label = acct === "paper" ? "🧪 新增模擬倉交易" : "💰 新增實倉交易";
+  const label = acct === "paper" ? "📄 新增模擬倉交易" : "💰 新增實倉交易";
   return '<div class="card">'
     + '<div class="card-title"><span>' + label + '</span><span class="muted">自動計算雙券商手續費</span></div>'
     + '<div class="row">'
@@ -1097,13 +1307,13 @@ function renderTrades(acct) {
   box.innerHTML = list.slice(0, 60).map(t => {
     const act = String(t.Action || "").toUpperCase();
     const cls = (act === "SELL" || act === "STO" || act === "STC") ? "up" : "down";
-    const optParts = [t.Option_Type, t.Strike ? ("$" + t.Strike) : "", t.Expiry].filter(Boolean);
+    const optParts = [t.Option_Type, t.Strike ? ("$" + t.Strike) : "", _cleanDateStr(t.Expiry)].filter(Boolean);
     const optTxt = optParts.length ? (" · " + optParts.join(" ")) : "";
     const totVal = t.Total_Amount !== undefined ? t.Total_Amount : (t.Net_Amount || 0);
     const noteVal = t.Note || t.Notes || "";
     return '<div class="list-item"><div style="flex:1;">'
       + '<div style="font-weight:800;font-size:14px;"><span class="badge">' + (t.Broker || "") + '</span> <span class="' + cls + '">' + act + '</span> ' + (t.Ticker || "") + optTxt + '</div>'
-      + '<div class="muted" style="margin-top:3px;">' + (t.Date || "") + ' · 數量:' + (t.Qty || 0) + ' @ $' + (t.Price || 0) + ' · 手續費:$' + (t.Fee || 0) + ' · 淨額:$' + totVal + '</div>'
+      + '<div class="muted" style="margin-top:3px;">' + _cleanDateStr(t.Date) + ' · 數量:' + (t.Qty || 0) + ' @ $' + (t.Price || 0) + ' · 手續費:$' + (t.Fee || 0) + ' · 淨額:$' + totVal + '</div>'
       + (noteVal ? '<div class="muted" style="margin-top:2px;">備註：' + noteVal + '</div>' : '')
       + '</div><button class="icon-btn" style="padding:3px 7px;font-size:11px;color:var(--danger);" onclick="deleteQuantTrade(\'' + (t.row_id || "") + '\')">刪除</button></div>';
   }).join("");
@@ -1128,6 +1338,8 @@ document.addEventListener("DOMContentLoaded", () => {
 </html>
 '''
 
+_QUANT_NOTES_JS = NOTES_JS_LOGIC.replace('document.getElementById("noteActiveBody")', 'document.getElementById("unifiedHubBody")')
+
 @quant_bp.route("/app")
 def quant_app_page():
     full_html = (
@@ -1135,8 +1347,8 @@ def quant_app_page():
         + QUANT_HTML_BODY
         + QUANT_JS_CORE
         + QUANT_JS_MARKET
-        + NOTES_JS_LOGIC
+        + _QUANT_NOTES_JS
         + QUANT_JS_TRADES
     )
     return Response(full_html, mimetype="text/html")
-# === END: quant_app.py (第 7 段 - 精準對齊 15 欄實倉/模擬倉交易表單、流水渲染、初始化與路由組裝) ===
+# === END: quant_app.py (第 7 段 - 模擬倉 📄 圖示、交易渲染與研究筆記基地容器對接) ===
