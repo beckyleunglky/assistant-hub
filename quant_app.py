@@ -1,4 +1,4 @@
-# === START: quant_app.py (第 1 段 - 藍圖、PIN 驗證、暖焦糖金 PNG 圖示、SW 與並行讀取 9 張表儀表板) ===
+# === START: quant_app.py (第 1 段 - 藍圖、PIN 驗證、暖焦糖金 PNG 圖示、SW 與並行讀取 10 張表儀表板) ===
 import os
 import json
 import zlib
@@ -15,7 +15,9 @@ from shared_core import (
     get_hk_date_str,
 )
 from quant_engine import (
-    DEFAULT_QUANT_RULES,
+    load_system_rules,
+    save_system_rule,
+    sync_online_catalysts,
     get_et_date_str,
     get_et_time_str,
     fetch_quote_and_technicals,
@@ -178,11 +180,23 @@ def quant_dash():
         target_sheets = [
             "Watchlist", "Stock_Projects", "Stock_Chats",
             "Market_Logs", "Stock_Logs", "Real_Trades",
-            "Paper_Trades", "Catalyst_Calendar", "notes"
+            "Paper_Trades", "Catalyst_Calendar", "System_Rules", "notes"
         ]
-        with ThreadPoolExecutor(max_workers=9) as pool:
+        with ThreadPoolExecutor(max_workers=10) as pool:
             futures = {s: pool.submit(q_gas_get, s) for s in target_sheets}
             sheets = {s: f.result() for s, f in futures.items()}
+
+        rules_map = {
+            "PRE_RULES": "", "POST_RULES": "",
+            "GLOBAL_LESSON_1D": "", "GLOBAL_LESSON_30D": ""
+        }
+        from quant_engine import DEFAULT_RULES_MAP
+        rules_map.update(DEFAULT_RULES_MAP)
+        for r in sheets["System_Rules"]:
+            k = str(r.get("Rule_Key") or "").strip()
+            v = str(r.get("Rule_Value") or "").strip()
+            if k in rules_map and v:
+                rules_map[k] = v
 
         return jsonify({
             "ok": True,
@@ -194,128 +208,102 @@ def quant_dash():
             "real_trades": list(reversed(sheets["Real_Trades"])),
             "paper_trades": list(reversed(sheets["Paper_Trades"])),
             "catalysts": sorted(sheets["Catalyst_Calendar"], key=lambda x: str(x.get("Date") or "")),
-            "notes": _parse_quant_notes(sheets["notes"]),
-            "default_rules": DEFAULT_QUANT_RULES
+            "system_rules": rules_map,
+            "notes": _parse_quant_notes(sheets["notes"])
         })
     except Exception as e:
         return jsonify({"ok": False, "error": str(e), "trace": traceback.format_exc()[-400:]}), 500
-# === END: quant_app.py (第 1 段 - 藍圖、PIN 驗證、暖焦糖金 PNG 圖示、SW 與並行讀取 9 張表儀表板) ===
+# === END: quant_app.py (第 1 段 - 藍圖、PIN 驗證、暖焦糖金 PNG 圖示、SW 與並行讀取 10 張表儀表板) ===
 
 
 
 
-# === START: quant_app.py (第 2A 段 - 報價、觀察股與個股專案工作區 API) ===
-import time
-from notes_module import NOTES_HTML_CARD, NOTES_JS_LOGIC
+# === START: quant_engine.py (第 2A 段 - 獨立 System_Rules 讀寫與自動 Online 抓取日曆助手) ===
+from shared_core import ask_ai, safe_json_extract
 
-@quant_bp.route("/api/quotes", methods=["POST"])
-def quant_quotes():
-    if not _check_quant_pin(request):
-        return jsonify({"ok": False, "error": "Unauthorized"}), 401
-    body = request.get_json(silent=True) or {}
-    tickers = body.get("tickers") or ["SPY", "QQQ", "GC=F"]
-    results = {}
-    for tk in tickers[:15]:
-        t_clean = str(tk or "").strip().upper()
-        if t_clean:
-            results[t_clean] = fetch_quote_and_technicals(t_clean)
-    return jsonify({"ok": True, "quotes": results})
+DEFAULT_RULES_MAP = {
+    "PRE_RULES": "1. 優先檢查未來7日/30日重要日曆(財報/FOMC/CPI)，遇重大催化劑須提醒波幅放大。\n2. 嚴格遵守全域累積覆盤鐵律。\n3. 即日看盤前動能與RSI/MA20；30D波段看MA50/MA200趨勢與30日區間。",
+    "POST_RULES": "1. 結合當日日曆事件判斷偏差原因。\n2. 將新發現融合進原有的全域累積鐵律中（精煉保留3-5條長期有效原則）。",
+    "GLOBAL_LESSON_1D": "（尚無歷史1D累積教訓，今日為初始基準日）",
+    "GLOBAL_LESSON_30D": "（尚無歷史30D累積教訓，今日為初始基準日）"
+}
 
-@quant_bp.route("/api/watchlist", methods=["POST"])
-def quant_watchlist():
-    if not _check_quant_pin(request):
-        return jsonify({"ok": False, "error": "Unauthorized"}), 401
-    body = request.get_json(silent=True) or {}
-    sub = str(body.get("sub_action") or "add").strip()
-    if sub == "delete":
-        row_id = str(body.get("row_id") or "")
-        if ":" not in row_id:
-            return jsonify({"ok": False, "error": "Invalid row_id"}), 400
-        _, idx_str = row_id.split(":", 1)
-        q_gas_post({"sheet": "Watchlist", "action": "delete", "row": int(idx_str)})
-        return jsonify({"ok": True})
+def load_system_rules(q_gas_get):
+    rows = q_gas_get("System_Rules")
+    res = dict(DEFAULT_RULES_MAP)
+    for r in (rows or []):
+        k = str(r.get("Rule_Key") or "").strip()
+        v = str(r.get("Rule_Value") or "").strip()
+        if k in res and v:
+            res[k] = v
+    return res
 
-    ticker = str(body.get("ticker") or "").strip().upper()
-    asset_type = str(body.get("asset_type") or "STOCK").strip().upper()
-    if not ticker:
-        return jsonify({"ok": False, "error": "請輸入代碼"}), 400
-    today_s = str(body.get("client_date") or get_et_date_str()).strip()
-    q_gas_post({
-        "sheet": "Watchlist",
-        "action": "append",
-        "data": {"Ticker": ticker, "Asset_Type": asset_type, "Added_Date": today_s}
-    })
-    return jsonify({"ok": True})
+def save_system_rule(q_gas_get, q_gas_post, rule_key, rule_val):
+    now_et = get_et_time_str()
+    rows = q_gas_get("System_Rules")
+    for r in (rows or []):
+        if str(r.get("Rule_Key") or "").strip() == rule_key and r.get("_row"):
+            q_gas_post({"sheet": "System_Rules", "action": "update", "row": int(r["_row"]), "data": {"Rule_Value": rule_val, "Updated_At": now_et}})
+            return
+    q_gas_post({"sheet": "System_Rules", "action": "append", "data": {"Rule_Key": rule_key, "Rule_Value": rule_val, "Updated_At": now_et}})
 
-@quant_bp.route("/api/project", methods=["POST"])
-def quant_project():
-    if not _check_quant_pin(request):
-        return jsonify({"ok": False, "error": "Unauthorized"}), 401
-    body = request.get_json(silent=True) or {}
-    sub = str(body.get("sub_action") or "").strip()
+def get_upcoming_catalysts(cal_rows, ticker="MACRO", days_ahead=7):
+    today_dt = datetime.now(ET_TZ).date()
+    end_dt = today_dt + timedelta(days=days_ahead)
+    matched = []
+    for r in (cal_rows or []):
+        d_str = str(r.get("Date") or "")[:10]
+        try:
+            ev_dt = datetime.strptime(d_str, "%Y-%m-%d").date()
+        except Exception:
+            continue
+        if not (today_dt - timedelta(days=1) <= ev_dt <= end_dt):
+            continue
+        tk = str(r.get("Ticker") or "MACRO").strip().upper()
+        if tk in ("MACRO", ticker.upper()):
+            diff_d = (ev_dt - today_dt).days
+            tag = "今日" if diff_d == 0 else ("昨日" if diff_d < 0 else f"{diff_d}日後")
+            matched.append(f"- [{d_str} ({tag})] {tk} {r.get('Event_Type','')}: {r.get('Title','')} ({r.get('Impact_Note','')})")
+    return "\n".join(matched) if matched else "未來區間內暫無已登記重大日曆事件。"
 
-    if sub == "create":
-        ticker = str(body.get("ticker") or "").strip().upper()
-        title = str(body.get("title") or f"{ticker} 研究專案").strip()
-        persona = str(body.get("persona") or "你是嚴謹的美股與期權量化分析師，善用技術面、基本面與風險報酬比分析。").strip()
-        pid = f"proj_{int(time.time() * 1000)}"
-        now_s = get_et_time_str()
-        q_gas_post({
-            "sheet": "Stock_Projects",
-            "action": "append",
-            "data": {"Project_ID": pid, "Ticker": ticker, "Title": title, "Persona": persona, "Created_At": now_s}
-        })
-        return jsonify({"ok": True, "project_id": pid})
-
-    if sub == "clear_chat":
-        pid = str(body.get("project_id") or "").strip()
-        chats = q_gas_get("Stock_Chats")
-        del_indices = sorted([int(r["_row"]) for r in chats if str(r.get("Project_ID") or "").strip() == pid and r.get("_row")], reverse=True)
-        for idx in del_indices:
-            q_gas_post({"sheet": "Stock_Chats", "action": "delete", "row": idx})
-        return jsonify({"ok": True, "deleted": len(del_indices)})
-
-    if sub == "chat":
-        pid = str(body.get("project_id") or "").strip()
-        ticker = str(body.get("ticker") or "").strip().upper()
-        persona = str(body.get("persona") or "").strip()
-        user_msg = str(body.get("message") or "").strip()
-        mute_summary = bool(body.get("mute_summary"))
-        if not pid or not user_msg:
-            return jsonify({"ok": False, "error": "缺少專案 ID 或訊息"}), 400
-
-        q_info = fetch_quote_and_technicals(ticker) if ticker else {}
-        chats = q_gas_get("Stock_Chats")
-        hist = [f"{r.get('Role','')}: {r.get('Content','')}" for r in chats if str(r.get("Project_ID") or "").strip() == pid]
-        hist_txt = "\n".join(hist[-12:])
-
-        sys_p = (
-            f"{persona}\n當前研究標的：{ticker}，最新報價與技術指標：{json.dumps(q_info, ensure_ascii=False)}\n"
-            + ("請用極精簡的 3 點核心結論（每點一句話，總字數 150 字內）直接回答，不寫長篇背景。" if mute_summary else "請直接給出重點分析與可執行觀察點。")
-        )
-        full_p = (f"過往對話脈絡：\n{hist_txt}\n\n" if hist_txt else "") + f"使用者提問：{user_msg}"
-        ai_res = ask_ai(full_p, system_prompt=sys_p)
-        if not ai_res.get("ok"):
-            return jsonify(ai_res), 500
-
-        reply = str(ai_res.get("text") or "").strip()
-        now_s = get_et_time_str()
-        q_gas_post({
-            "sheet": "Stock_Chats",
-            "action": "append",
-            "data": [
-                {"Project_ID": pid, "Role": "user", "Content": user_msg, "Created_At": now_s},
-                {"Project_ID": pid, "Role": "assistant", "Content": reply, "Created_At": now_s}
-            ]
-        })
-        return jsonify({"ok": True, "reply": reply})
-
-    return jsonify({"ok": False, "error": "未知專案操作"}), 400
-# === END: quant_app.py (第 2A 段 - 報價、觀察股與個股專案工作區 API) ===
+def sync_online_catalysts(q_gas_get, q_gas_post):
+    today_et = get_et_date_str()
+    existing = q_gas_get("Catalyst_Calendar")
+    seen = {f"{str(r.get('Date',''))[:10]}|{str(r.get('Ticker','')).upper()}|{str(r.get('Title','')).strip()}" for r in existing}
+    new_events = []
+    y_host = "query2.finance." + "yahoo.com"
+    for w in q_gas_get("Watchlist"):
+        tk = str(w.get("Ticker") or "").strip().upper()
+        if not tk or tk in ("SPY", "QQQ", "GC=F"):
+            continue
+        try:
+            url = f"https://{y_host}/v10/finance/quoteSummary/{tk}?modules=calendarEvents"
+            res = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=10).json()
+            earn_arr = res.get("quoteSummary", {}).get("result", [{}])[0].get("calendarEvents", {}).get("earnings", {}).get("earningsDate", [])
+            if earn_arr:
+                fmt_d = str(earn_arr[0].get("fmt") or "")[:10]
+                k = f"{fmt_d}|{tk}|財報公布 (Earnings)"
+                if fmt_d >= today_et and k not in seen:
+                    seen.add(k)
+                    new_events.append({"Date": fmt_d, "Ticker": tk, "Event_Type": "財報", "Title": "財報公布 (Earnings)", "Impact_Note": "Yahoo Finance 自動同步"})
+        except Exception:
+            pass
+    ai_cal = safe_json_extract(ask_ai(
+        f"美東日期 {today_et}，列出未來30天美國重要宏觀經濟日程(FOMC/CPI/NFP)。輸出純JSON陣列：[{\"date\":\"YYYY-MM-DD\",\"title\":\"事件\",\"impact\":\"影響\"}]",
+        system_prompt="你是美股宏觀日曆助手，只輸出確定排程的純JSON陣列。", json_mode=True
+    ).get("text", ""))
+    if isinstance(ai_cal, list):
+        for ev in ai_cal[:8]:
+            d_s, t_s = str(ev.get("date") or "")[:10], str(ev.get("title") or "").strip()
+            if d_s >= today_et and t_s and f"{d_s}|MACRO|{t_s}" not in seen:
+                new_events.append({"Date": d_s, "Ticker": "MACRO", "Event_Type": "宏觀", "Title": t_s, "Impact_Note": str(ev.get("impact") or "")})
+    if new_events:
+        q_gas_post({"sheet": "Catalyst_Calendar", "action": "append", "data": new_events})
+    return {"ok": True, "added": len(new_events)}
+# === END: quant_engine.py (第 2A 段 - 獨立 System_Rules 讀寫與自動 Online 抓取日曆助手) ===
 
 
-
-# === START: quant_app.py (第 2B 段 - 交易、重要日曆、閉環規則保存、Notes 與 Cron API) ===
+# === START: quant_app.py (第 2B 段 - 交易、Online 同步日曆、System_Rules 儲存、Notes 與 Cron API) ===
 @quant_bp.route("/api/trade", methods=["POST"])
 def quant_trade():
     if not _check_quant_pin(request):
@@ -328,8 +316,8 @@ def quant_trade():
         row_id = str(body.get("row_id") or "")
         if ":" not in row_id:
             return jsonify({"ok": False, "error": "Invalid row_id"}), 400
-        s_name, idx_str = row_id.split(":", 1)
-        q_gas_post({"sheet": s_name, "action": "delete", "row": int(idx_str)})
+        _, idx_str = row_id.split(":", 1)
+        q_gas_post({"sheet": sheet_name, "action": "delete", "row": int(idx_str)})
         return jsonify({"ok": True})
 
     date_s = str(body.get("date") or body.get("client_date") or get_et_date_str()).strip()
@@ -368,6 +356,8 @@ def quant_calendar():
         return jsonify({"ok": False, "error": "Unauthorized"}), 401
     body = request.get_json(silent=True) or {}
     sub = str(body.get("sub_action") or "add").strip()
+    if sub == "sync_online":
+        return jsonify(sync_online_catalysts(q_gas_get, q_gas_post))
     if sub == "delete":
         row_id = str(body.get("row_id") or "")
         if ":" not in row_id:
@@ -395,14 +385,9 @@ def quant_rules():
     if not _check_quant_pin(request):
         return jsonify({"ok": False, "error": "Unauthorized"}), 401
     body = request.get_json(silent=True) or {}
-    rules_txt = str(body.get("rules") or "").strip()
-    rows = q_gas_get("notes")
-    existing = next((r for r in rows if str(r.get("主題名稱") or "").strip() == "🧠 閉環規則"), None)
-    if existing and existing.get("_row"):
-        q_gas_post({"sheet": "notes", "action": "update", "row": int(existing["_row"]), "data": {"置頂重點": rules_txt}})
-    else:
-        nid = f"note_{int(time.time() * 1000)}"
-        q_gas_post({"sheet": "notes", "action": "append", "data": {"NoteID": nid, "主題名稱": "🧠 閉環規則", "置頂重點": rules_txt, "Gemini連結": "", "筆記內容": ""}})
+    for k in ("PRE_RULES", "POST_RULES", "GLOBAL_LESSON_1D", "GLOBAL_LESSON_30D"):
+        if k in body:
+            save_system_rule(q_gas_get, q_gas_post, k, str(body[k] or "").strip())
     return jsonify({"ok": True})
 
 @quant_bp.route("/api/notes", methods=["POST"])
@@ -455,7 +440,8 @@ def quant_notes():
 def quant_cron():
     expected_secret = os.environ.get("CRON_SECRET", "").strip()
     provided = request.args.get("secret", "").strip() or request.headers.get("X-Cron-Secret", "").strip()
-    if expected_secret and provided != expected_secret:
+    pin_ok = bool(request.headers.get("X-App-Pin", "").strip()) and _check_quant_pin(request)
+    if not pin_ok and expected_secret and provided != expected_secret:
         return jsonify({"ok": False, "error": "Invalid CRON_SECRET"}), 401
     mode = str(request.args.get("mode") or "pre").strip().lower()
     force_30d = request.args.get("force_30d") == "1"
@@ -463,7 +449,126 @@ def quant_cron():
     if mode == "post":
         return jsonify(run_post_market_cycle(q_gas_get, q_gas_post))
     return jsonify(run_pre_market_cycle(q_gas_get, q_gas_post, force_30d=force_30d, only_ticker=only_tk))
-# === END: quant_app.py (第 2B 段 - 交易、重要日曆、閉環規則保存、Notes 與 Cron API) ===
+# === END: quant_app.py (第 2B 段 - 交易、Online 同步日曆、System_Rules 儲存、Notes 與 Cron API) ===
+
+
+
+# === START: quant_engine.py (第 2C 段 - 收市後覆盤自動融合更新 System_Rules 全域累積鐵律引擎) ===
+import re
+
+def _is_30d_due(pre_analysis, today_et):
+    m = re.search(r"\[30D→(\d{4}-\d{2}-\d{2})\]", str(pre_analysis or ""))
+    if not m:
+        return True
+    return today_et >= m.group(1)
+
+def run_post_market_cycle(q_gas_get, q_gas_post):
+    today_et = get_et_date_str()
+    now_et = get_et_time_str()
+    mkt_logs = q_gas_get("Market_Logs")
+    stk_logs = q_gas_get("Stock_Logs")
+    cal_rows = q_gas_get("Catalyst_Calendar")
+    rules_map = load_system_rules(q_gas_get)
+    post_rules = rules_map["POST_RULES"]
+    cur_lesson_1d = rules_map["GLOBAL_LESSON_1D"]
+    cur_lesson_30d = rules_map["GLOBAL_LESSON_30D"]
+    updated_mkt, updated_stk = 0, 0
+    changed_1d, changed_30d = False, False
+
+    for r in mkt_logs:
+        if str(r.get("Status") or "").strip().upper() not in ("PENDING", "PRE_DONE"):
+            continue
+        ana = str(r.get("Pre_Analysis") or "")
+        is_30d = "[30D" in ana
+        if is_30d and not _is_30d_due(ana, today_et):
+            continue
+        row_num = int(r.get("_row") or 0)
+        if not row_num:
+            continue
+
+        cat = str(r.get("Category") or "").upper()
+        if "GOLD" in cat:
+            g_q = fetch_quote_and_technicals("GC=F")
+            g_s = "+" if float(g_q.get("change_pct") or 0) >= 0 else ""
+            actual_str = f"GC=F ${g_q.get('price','-')} ({g_s}{g_q.get('change_pct',0)}%)"
+        else:
+            s_q = fetch_quote_and_technicals("SPY")
+            q_q = fetch_quote_and_technicals("QQQ")
+            s_s = "+" if float(s_q.get("change_pct") or 0) >= 0 else ""
+            q_s = "+" if float(q_q.get("change_pct") or 0) >= 0 else ""
+            actual_str = f"SPY ${s_q.get('price','-')} ({s_s}{s_q.get('change_pct',0)}%) · QQQ ${q_q.get('price','-')} ({q_s}{q_q.get('change_pct',0)}%)"
+
+        base_lesson = cur_lesson_30d if is_30d else cur_lesson_1d
+        cal_ctx = get_upcoming_catalysts(cal_rows, "MACRO", 1)
+        ref_p = safe_json_extract(ask_ai(
+            f"類別：{cat}（{'30D波段' if is_30d else '1D即日'}）\n【覆盤準則】\n{post_rules}\n"
+            f"【目前全域累積鐵律（Apply For All）】\n{base_lesson}\n【當日/昨日重要日曆】\n{cal_ctx}\n"
+            f"開市前預測：{r.get('Pre_Pred_Dir','')} ({r.get('Pre_Pred_Pct','')})｜推演：{ana}\n實際表現：{actual_str}\n"
+            "輸出純JSON：{\"post_analysis\":\"一句話點評實際走勢與日曆影響\",\"cumulative_lesson\":\"融合原有鐵律與今日新發現的最新全域累積鐵律(精煉3-5條，180字內)\"}",
+            system_prompt="你是量化覆盤教練，負責維護全市場通用的遞歸累積鐵律，只輸出純JSON。", json_mode=True
+        ).get("text", "")) or {}
+
+        new_lesson = str(ref_p.get("cumulative_lesson") or base_lesson).strip()
+        if is_30d:
+            cur_lesson_30d = new_lesson
+            changed_30d = True
+        else:
+            cur_lesson_1d = new_lesson
+            changed_1d = True
+
+        q_gas_post({"sheet": "Market_Logs", "action": "update", "row": row_num,
+                    "data": {"Post_Actual_Pct": actual_str, "Post_Analysis": ref_p.get("post_analysis", "已完成收市核對"),
+                             "Reflection_Lesson": new_lesson, "Updated_At": now_et, "Status": "COMPLETED"}})
+        updated_mkt += 1
+
+    for r in stk_logs:
+        if str(r.get("Status") or "").strip().upper() not in ("PENDING", "PRE_DONE"):
+            continue
+        ana = str(r.get("Pre_Analysis") or "")
+        is_30d = "[30D" in ana
+        if is_30d and not _is_30d_due(ana, today_et):
+            continue
+        row_num = int(r.get("_row") or 0)
+        tk = str(r.get("Ticker") or "").strip().upper()
+        if not row_num or not tk:
+            continue
+        q_d = fetch_quote_and_technicals(tk)
+        if not q_d.get("ok"):
+            continue
+
+        sign = "+" if float(q_d.get("change_pct") or 0) >= 0 else ""
+        actual_str = f"${q_d.get('price','-')} ({sign}{q_d.get('change_pct',0)}%)"
+        base_lesson = cur_lesson_30d if is_30d else cur_lesson_1d
+        cal_ctx = get_upcoming_catalysts(cal_rows, tk, 1)
+        ref_p = safe_json_extract(ask_ai(
+            f"標的：{tk}（{'30D波段' if is_30d else '1D即日'}）\n【覆盤準則】\n{post_rules}\n"
+            f"【目前全域累積鐵律（Apply For All）】\n{base_lesson}\n【當日/昨日重要日曆】\n{cal_ctx}\n"
+            f"開市前預測：{r.get('Pre_Pred_Dir','')} ({r.get('Pre_Pred_Pct','')})｜推演：{ana}\n實際表現：{actual_str}\n"
+            "輸出純JSON：{\"post_analysis\":\"一句話點評收市表現\",\"cumulative_lesson\":\"融合原有鐵律與今日新發現的最新全域累積鐵律(精煉3-5條，180字內)\"}",
+            system_prompt="你是量化覆盤教練，負責維護全市場通用的遞歸累積鐵律，只輸出純JSON。", json_mode=True
+        ).get("text", "")) or {}
+
+        new_lesson = str(ref_p.get("cumulative_lesson") or base_lesson).strip()
+        if is_30d:
+            cur_lesson_30d = new_lesson
+            changed_30d = True
+        else:
+            cur_lesson_1d = new_lesson
+            changed_1d = True
+
+        q_gas_post({"sheet": "Stock_Logs", "action": "update", "row": row_num,
+                    "data": {"Post_Actual_Pct": actual_str, "Post_Analysis": ref_p.get("post_analysis", "已完成收市核對"),
+                             "Reflection_Lesson": new_lesson, "Updated_At": now_et, "Status": "COMPLETED"}})
+        updated_stk += 1
+
+    if changed_1d:
+        save_system_rule(q_gas_get, q_gas_post, "GLOBAL_LESSON_1D", cur_lesson_1d)
+    if changed_30d:
+        save_system_rule(q_gas_get, q_gas_post, "GLOBAL_LESSON_30D", cur_lesson_30d)
+
+    return {"ok": True, "updated_market": updated_mkt, "updated_stocks": updated_stk}
+# === END: quant_engine.py (第 2C 段 - 收市後覆盤自動融合更新 System_Rules 全域累積鐵律引擎) ===
+
 
 
 
@@ -526,7 +631,7 @@ textarea { resize: vertical; min-height: 76px; }
 # === END: quant_app.py (第 3 段 - HTML 頭部、暖焦糖棕 × 深午夜藍黑雙主題 CSS) ===
 
 
-# === START: quant_app.py (第 4 段 - 大市/金價/重要日曆/觀察股清單 4 次分頁與研究筆記合一 HTML) ===
+# === START: quant_app.py (第 4 段 - 市場觀察 4 次分頁與 Online 同步重要日曆按鈕 HTML) ===
 QUANT_HTML_BODY = r'''<body>
 
 <div id="pinMask" class="modal-mask">
@@ -548,7 +653,6 @@ QUANT_HTML_BODY = r'''<body>
 </div>
 
 <div class="container">
-  <!-- 分頁 1：市場觀察（大市走勢 | 金價走勢 | 重要日曆 | 觀察股清單） -->
   <div id="page-market" class="page active">
     <div class="pill-group" id="mktSubTabs">
       <button type="button" class="pill active" onclick="switchMktSub('index', this)">大市走勢</button>
@@ -557,7 +661,6 @@ QUANT_HTML_BODY = r'''<body>
       <button type="button" class="pill" onclick="switchMktSub('stock', this)">觀察股清單</button>
     </div>
 
-    <!-- 次分頁 A：大市走勢 -->
     <div id="sub-index">
       <div class="card">
         <div class="card-title"><span>🇺🇸 美股大市即時報價 (SPY / QQQ)</span><button class="btn btn-sub btn-sm" onclick="refreshMarketQuotes(['SPY','QQQ'])">刷新報價</button></div>
@@ -575,7 +678,6 @@ QUANT_HTML_BODY = r'''<body>
       </div>
     </div>
 
-    <!-- 次分頁 B：金價走勢 -->
     <div id="sub-gold" class="hidden">
       <div class="card">
         <div class="card-title"><span>🥇 黃金期貨即時走勢 (GC=F)</span><button class="btn btn-sub btn-sm" onclick="refreshMarketQuotes(['GC=F'])">刷新報價</button></div>
@@ -587,10 +689,12 @@ QUANT_HTML_BODY = r'''<body>
       </div>
     </div>
 
-    <!-- 次分頁 C：重要日曆 (Catalyst_Calendar) -->
     <div id="sub-cal" class="hidden">
       <div class="card">
-        <div class="card-title"><span>📅 新增重要日曆事件（財報 / 議息 / CPI）</span></div>
+        <div class="card-title">
+          <span>📅 重要日曆（財報 / 議息 / CPI）</span>
+          <button class="btn btn-sm" onclick="syncOnlineCalendar()">🌐 Online 同步日曆</button>
+        </div>
         <div class="row">
           <input type="date" id="calDateInput" style="max-width:155px;">
           <input type="text" id="calTickerInput" placeholder="標的 (MACRO 或 NVDA)" style="max-width:155px;">
@@ -601,14 +705,10 @@ QUANT_HTML_BODY = r'''<body>
           <input type="text" id="calImpactInput" placeholder="影響備註（選填）">
           <button class="btn" style="width:auto;white-space:nowrap;" onclick="addCatalystEvent()">加入</button>
         </div>
-      </div>
-      <div class="card">
-        <div class="card-title"><span>🗓️ 已登記重要事件（自動納入 AI 預測與覆盤）</span><span class="muted" id="calCount">0 項</span></div>
-        <div id="catalystList"><div class="muted">載入中...</div></div>
+        <div id="catalystList" style="margin-top:8px;"><div class="muted">載入中...</div></div>
       </div>
     </div>
 
-    <!-- 次分頁 D：觀察股清單 -->
     <div id="sub-stock" class="hidden">
       <div class="card">
         <div class="card-title"><span>🔭 觀察股清單 (Watchlist)</span><button class="btn btn-sub btn-sm" onclick="refreshWatchlistQuotes()">刷新全部報價</button></div>
@@ -621,7 +721,6 @@ QUANT_HTML_BODY = r'''<body>
     </div>
   </div>
 
-  <!-- 分頁 2：實倉 -->
   <div id="page-real" class="page">
     <div id="realTradeFormWrap"></div>
     <div class="card">
@@ -630,7 +729,6 @@ QUANT_HTML_BODY = r'''<body>
     </div>
   </div>
 
-  <!-- 分頁 3：模擬倉 -->
   <div id="page-paper" class="page">
     <div id="paperTradeFormWrap"></div>
     <div class="card">
@@ -639,7 +737,6 @@ QUANT_HTML_BODY = r'''<body>
     </div>
   </div>
 
-  <!-- 分頁 4：研究與筆記（🧠 閉環規則 | 個股獨立觀察 | 主題筆記 橫向切換合一） -->
   <div id="page-notes" class="page">
     <div id="editNoteLineMask" class="modal-mask hidden">
       <div class="modal-box" style="max-width:440px;">
@@ -673,16 +770,16 @@ QUANT_HTML_BODY = r'''<body>
   <button class="nav-btn" onclick="switchTab('notes', this)"><span class="ico">📂</span>研究筆記</button>
 </nav>
 '''
-# === END: quant_app.py (第 4 段 - 大市/金價/重要日曆/觀察股清單 4 次分頁與研究筆記合一 HTML) ===
+# === END: quant_app.py (第 4 段 - 市場觀察 4 次分頁與 Online 同步重要日曆按鈕 HTML) ===
 
 
-# === START: quant_app.py (第 5 段 - 前端核心 JS：PIN 驗證、自動雙主題、4 次分頁切換與儀表板載入) ===
+# === START: quant_app.py (第 5 段 - 前端核心 JS：PIN 驗證、自動雙主題與 10 張表儀表板載入) ===
 QUANT_JS_CORE = r'''<script>
 const BASE_PATH = "/quant";
 let APP_PIN = localStorage.getItem("quant_pin") || "";
 let DASH_DATA = {
   watchlist: [], projects: [], chats: [], market_logs: [], stock_logs: [],
-  real_trades: [], paper_trades: [], catalysts: [], notes: [], default_rules: ""
+  real_trades: [], paper_trades: [], catalysts: [], system_rules: {}, notes: []
 };
 let QUOTE_CACHE = {};
 
@@ -779,8 +876,8 @@ async function loadDash(force = false) {
       real_trades: data.real_trades || [],
       paper_trades: data.paper_trades || [],
       catalysts: data.catalysts || [],
-      notes: data.notes || [],
-      default_rules: data.default_rules || ""
+      system_rules: data.system_rules || {},
+      notes: data.notes || []
     };
     renderMarketLogs();
     renderCatalysts();
@@ -837,11 +934,10 @@ async function refreshWatchlistQuotes() {
   await refreshMarketQuotes(tks);
 }
 '''
-# === END: quant_app.py (第 5 段 - 前端核心 JS：PIN 驗證、自動雙主題、4 次分頁切換與儀表板載入) ===
+# === END: quant_app.py (第 5 段 - 前端核心 JS：PIN 驗證、自動雙主題與 10 張表儀表板載入) ===
 
 
-
-# === START: quant_app.py (第 6A 段 - 同日單一 Bubble 框、1D/30D 標籤、重要日曆與觀察股清單 JS) ===
+# === START: quant_app.py (第 6A 段 - 極簡綠紅幅度同字級標題、Online 同步重要日曆與觀察股清單 JS) ===
 QUANT_JS_MARKET = r'''
 function _cleanDateStr(val) {
   const s = String(val || "").trim();
@@ -872,15 +968,21 @@ function _fmtPctVal(val) {
 function _renderLogBubble(r) {
   const dt = _cleanDateStr(r.Date);
   const st = String(r.Status || "PENDING").toUpperCase();
-  const dir = r.Pre_Pred_Dir || "-";
+  const dir = String(r.Pre_Pred_Dir || "").trim();
   const pct = _fmtPctVal(r.Pre_Pred_Pct);
   const actual = _fmtPctVal(r.Post_Actual_Pct);
   const anaRaw = String(r.Pre_Analysis || "");
   const is30d = anaRaw.includes("[30D");
-  const horizonTag = is30d ? '<span class="badge" style="background:#7c3aed;color:#fff;margin-right:4px;">30D波段</span>' : '<span class="badge" style="margin-right:4px;">1D即日</span>';
+  const isUp = dir.includes("升") || dir.toUpperCase().includes("UP") || pct.startsWith("+");
+  const isDown = dir.includes("跌") || dir.toUpperCase().includes("DOWN") || pct.startsWith("-");
+  const pctColor = isUp ? "var(--success)" : (isDown ? "var(--danger)" : "var(--text)");
+  const pctDisplay = pct || dir || "-";
+  const horizonTag = is30d ? '<span class="badge" style="background:#7c3aed;color:#fff;margin-right:6px;">30D波段</span>' : '';
+
   return '<div style="padding:12px;margin-bottom:10px;border-radius:12px;background:var(--bg);border:1px solid var(--border);">'
     + '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">'
-    + '<div style="font-weight:800;font-size:14px;"><span class="badge" style="margin-right:4px;">' + dt + '</span>' + horizonTag + '預測 ' + dir + (pct ? ' (' + pct + ')' : '') + '</div>'
+    + '<div style="display:flex;align-items:center;font-size:11.5px;font-weight:700;"><span class="badge" style="margin-right:6px;">' + dt + '</span>' + horizonTag
+    + '<span style="color:' + pctColor + ';font-weight:800;font-size:11.5px;">' + pctDisplay + '</span></div>'
     + '<span class="badge">' + st + '</span>'
     + '</div>'
     + (anaRaw ? '<div style="font-size:13px;line-height:1.55;margin-bottom:6px;"><b>📈 市前推演：</b>' + anaRaw + '</div>' : '')
@@ -913,6 +1015,22 @@ async function triggerManualPred(ticker = "", force30d = false) {
   await loadDash(true);
 }
 
+async function syncOnlineCalendar() {
+  setSync("同步日曆中...");
+  const res = await fetch(BASE_PATH + "/api/calendar", {
+    method: "POST",
+    headers: apiHeaders(),
+    body: JSON.stringify({ sub_action: "sync_online" })
+  });
+  const out = await res.json();
+  if (!out.ok) {
+    setSync("同步失敗", false);
+    return alert(out.error || "同步失敗");
+  }
+  await loadDash(true);
+  alert("已從 Online 同步新增 " + (out.added || 0) + " 項重要日曆事件！");
+}
+
 async function addCatalystEvent() {
   const dt = document.getElementById("calDateInput").value;
   const tk = document.getElementById("calTickerInput").value.trim().toUpperCase() || "MACRO";
@@ -943,12 +1061,10 @@ async function deleteCatalystEvent(rowId) {
 
 function renderCatalysts() {
   const box = document.getElementById("catalystList");
-  const cnt = document.getElementById("calCount");
   const list = DASH_DATA.catalysts || [];
-  if (cnt) cnt.textContent = list.length + " 項";
   if (!box) return;
   if (!list.length) {
-    box.innerHTML = '<div class="muted">暫無已登記重要事件（新增後 AI 預測與覆盤會自動參考）</div>';
+    box.innerHTML = '<div class="muted">暫無已登記重要事件（可按右上「🌐 Online 同步日曆」或手動新增）</div>';
     return;
   }
   box.innerHTML = list.map(c => '<div class="list-item"><div style="flex:1;">'
@@ -1008,10 +1124,10 @@ function renderWatchlist() {
   }).join("");
 }
 '''
-# === END: quant_app.py (第 6A 段 - 同日單一 Bubble 框、1D/30D 標籤、重要日曆與觀察股清單 JS) ===
+# === END: quant_app.py (第 6A 段 - 極簡綠紅幅度同字級標題、Online 同步重要日曆與觀察股清單 JS) ===
 
 
-# === START: quant_app.py (第 6B 段 - 研究與筆記基地：🧠 閉環規則面板與個股獨立觀察 JS) ===
+# === START: quant_app.py (第 6B 段 - 獨立 System_Rules 四框編輯器與個股研究工作區 JS) ===
 QUANT_JS_MARKET += r'''
 let ACTIVE_HUB_KEY = "BRAIN";
 
@@ -1021,53 +1137,40 @@ function selectHubTab(key) {
 }
 
 async function saveQuantRules() {
-  const el = document.getElementById("brainRulesBox");
-  if (!el) return;
-  setSync("儲存閉環規則...");
+  const payload = {
+    PRE_RULES: (document.getElementById("sr_PRE_RULES") || {}).value || "",
+    POST_RULES: (document.getElementById("sr_POST_RULES") || {}).value || "",
+    GLOBAL_LESSON_1D: (document.getElementById("sr_GLOBAL_LESSON_1D") || {}).value || "",
+    GLOBAL_LESSON_30D: (document.getElementById("sr_GLOBAL_LESSON_30D") || {}).value || ""
+  };
+  setSync("儲存系統規則...");
   await fetch(BASE_PATH + "/api/rules", {
     method: "POST",
     headers: apiHeaders(),
-    body: JSON.stringify({ rules: el.value.trim() })
+    body: JSON.stringify(payload)
   });
   await loadDash(true);
 }
 
-function _latestLessonFromLogs(logs, is30d = false) {
-  for (let i = 0; i < (logs || []).length; i++) {
-    const r = logs[i];
-    const has30 = String(r.Pre_Analysis || "").includes("[30D");
-    if (is30d !== has30) continue;
-    if (r.Reflection_Lesson && String(r.Status || "").toUpperCase() === "COMPLETED") {
-      return "[" + _cleanDateStr(r.Date) + "] " + r.Reflection_Lesson;
-    }
-  }
-  return "（尚無已完成覆盤的累積鐵律）";
-}
-
 function _renderBrainView() {
-  const noteRule = (DASH_DATA.notes || []).find(n => n.title === "🧠 閉環規則");
-  const rulesVal = (noteRule && noteRule.pinned) ? noteRule.pinned : (DASH_DATA.default_rules || "");
-  const mLogs = DASH_DATA.market_logs || [];
-  const idxLogs = mLogs.filter(r => !String(r.Category || "").toUpperCase().includes("GOLD"));
-  const goldLogs = mLogs.filter(r => String(r.Category || "").toUpperCase().includes("GOLD"));
-
+  const sr = DASH_DATA.system_rules || {};
   return '<div style="padding:10px;border-radius:10px;background:var(--bg);border:1px solid var(--border);margin-bottom:10px;font-size:12.5px;line-height:1.6;">'
-    + '<div style="font-weight:800;margin-bottom:4px;">🔄 遞歸累積自我學習閉環運作流程：</div>'
-    + '1️⃣ <b>開市前 (Pre)</b>：抓取最新技術指標 (RSI/MA20/MA50/MA200) ＋ 讀取<b>未來 7/30 日重要日曆</b> ＋ 讀取<b>上一筆最新累積鐵律</b>，生成 1D 即日（及每週一 30D 波段）方向預測。<br>'
-    + '2️⃣ <b>收市後 (Post)</b>：比對實際收市價格與當日日曆事件，讓 AI 將今日新教訓<b>融合進昨日累積鐵律</b>，覆蓋更新為最新一版長期原則（永不遺忘早期教訓）。'
+    + '<div style="font-weight:800;margin-bottom:4px;">🔄 遞歸累積自我學習閉環（獨立儲存於 System_Rules 分頁）：</div>'
+    + '1️⃣ <b>開市前 (Pre)</b>：讀取【開市前準則】＋【未來 7/30 日重要日曆】＋【全域累積鐵律】，結合技術指標推演方向與幅度。<br>'
+    + '2️⃣ <b>收市後 (Post)</b>：結合【收市覆盤準則】與當日日曆事件，將新發現融合更新進【全域累積鐵律】（Apply For All）。'
     + '</div>'
-    + '<div style="margin-bottom:10px;">'
-    + '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">'
-    + '<span class="muted" style="font-weight:700;">⚙️ AI 思考與覆盤準則（可直接修改儲存）</span>'
-    + '<button class="btn btn-sm" style="background:var(--success);padding:3px 10px;" onclick="saveQuantRules()">💾 儲存準則</button>'
+    + '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">'
+    + '<span style="font-weight:800;font-size:13.5px;">⚙️ 可隨時調整的 AI 思考與累積鐵律</span>'
+    + '<button class="btn btn-sm" style="background:var(--success);" onclick="saveQuantRules()">💾 儲存全部規則</button>'
     + '</div>'
-    + '<textarea id="brainRulesBox" style="min-height:110px;font-size:12.5px;line-height:1.55;">' + rulesVal + '</textarea>'
-    + '</div>'
-    + '<div style="padding:10px;border-radius:10px;background:var(--bg);border:1px dashed var(--border);font-size:12.5px;line-height:1.55;">'
-    + '<div style="font-weight:800;margin-bottom:4px;">📌 目前最新累積鐵律快照：</div>'
-    + '<div style="margin-bottom:4px;"><b>🇺🇸 大市 (1D)：</b>' + _latestLessonFromLogs(idxLogs, false) + '</div>'
-    + '<div><b>🥇 黃金 (1D)：</b>' + _latestLessonFromLogs(goldLogs, false) + '</div>'
-    + '</div>';
+    + '<div style="margin-bottom:8px;"><div class="muted" style="font-weight:700;margin-bottom:3px;">📈 開市前思考準則 (PRE_RULES)</div>'
+    + '<textarea id="sr_PRE_RULES" style="min-height:76px;font-size:12.5px;line-height:1.5;">' + (sr.PRE_RULES || "") + '</textarea></div>'
+    + '<div style="margin-bottom:8px;"><div class="muted" style="font-weight:700;margin-bottom:3px;">🔔 收市後覆盤準則 (POST_RULES)</div>'
+    + '<textarea id="sr_POST_RULES" style="min-height:66px;font-size:12.5px;line-height:1.5;">' + (sr.POST_RULES || "") + '</textarea></div>'
+    + '<div style="margin-bottom:8px;"><div class="muted" style="font-weight:700;margin-bottom:3px;">💡 全域 1D 即日累積鐵律（Apply For All，AI 每日自動融合更新）</div>'
+    + '<textarea id="sr_GLOBAL_LESSON_1D" style="min-height:80px;font-size:12.5px;line-height:1.5;">' + (sr.GLOBAL_LESSON_1D || "") + '</textarea></div>'
+    + '<div><div class="muted" style="font-weight:700;margin-bottom:3px;">📅 全域 30D 波段累積鐵律（Apply For All，到期自動融合更新）</div>'
+    + '<textarea id="sr_GLOBAL_LESSON_30D" style="min-height:80px;font-size:12.5px;line-height:1.5;">' + (sr.GLOBAL_LESSON_30D || "") + '</textarea></div>';
 }
 
 async function ensureAndChatStock(ticker, muteSummary = false) {
@@ -1114,7 +1217,7 @@ async function clearStockProjectChat(ticker) {
   await loadDash(true);
 }
 '''
-# === END: quant_app.py (第 6B 段 - 研究與筆記基地：🧠 閉環規則面板與個股獨立觀察 JS) ===
+# === END: quant_app.py (第 6B 段 - 獨立 System_Rules 四框編輯器與個股研究工作區 JS) ===
 
 
 
@@ -1127,8 +1230,6 @@ function _renderStockHubView(ticker) {
     : '<div class="muted" style="margin-bottom:8px;">點擊右上「刷新報價」取得 ' + ticker + ' 即時技術指標</div>';
 
   const stkLogs = (DASH_DATA.stock_logs || []).filter(r => String(r.Ticker || "").toUpperCase() === ticker);
-  const cum1d = _latestLessonFromLogs(stkLogs, false);
-  const cum30d = _latestLessonFromLogs(stkLogs, true);
   const logsHtml = stkLogs.length
     ? stkLogs.slice(0, 15).map(_renderLogBubble).join("")
     : '<div class="muted">尚無 ' + ticker + ' 的預測覆盤紀錄，可按上方按鈕立即推演</div>';
@@ -1148,14 +1249,10 @@ function _renderStockHubView(ticker) {
     + '<span style="font-size:16px;font-weight:800;">🔭 ' + ticker + ' 獨立觀察與研究</span>'
     + '<div style="display:flex;gap:6px;">'
     + '<button class="btn btn-sub btn-sm" onclick="refreshMarketQuotes([\'' + ticker + '\'])">刷新報價</button>'
-    + '<button class="btn btn-sub btn-sm" onclick="triggerManualPred(\'' + ticker + '\', false)">+ 1D推演</button>'
+    + '<button class="btn btn-sub btn-sm" onclick="triggerManualPred(\'' + ticker + '\', false)">+ 推演</button>'
     + '<button class="btn btn-sm" onclick="triggerManualPred(\'' + ticker + '\', true)">+ 30D展望</button>'
     + '</div></div>'
     + qHtml
-    + '<div style="padding:8px 10px;border-radius:10px;background:var(--bg);border:1px dashed var(--border);margin:8px 0;font-size:12px;line-height:1.5;">'
-    + '<div><b>💡 1D 累積鐵律：</b>' + cum1d + '</div>'
-    + '<div style="margin-top:3px;"><b>📅 30D 累積鐵律：</b>' + cum30d + '</div>'
-    + '</div>'
     + '<div style="font-weight:700;font-size:13px;margin:10px 0 6px;">💬 專屬研究工作區</div>'
     + '<div style="margin-bottom:8px;">' + chatHtml + '</div>'
     + '<div class="row" style="margin-bottom:12px;">'
@@ -1207,6 +1304,8 @@ function renderUnifiedHub() {
 }
 '''
 # === END: quant_app.py (第 6C 段 - 個股獨立觀察視圖與研究筆記基地橫向膠囊渲染 JS) ===
+
+
 
 # === START: quant_app.py (第 7 段 - 模擬倉 📄 圖示、交易渲染與研究筆記基地容器對接) ===
 QUANT_JS_TRADES = r'''
