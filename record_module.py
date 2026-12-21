@@ -182,8 +182,10 @@ function getDeviceClock() {
 function clearSelectedPhoto() {
   SELECTED_PHOTO_B64 = "";
   SELECTED_PHOTO_MIME = "image/jpeg";
-  const inp = document.getElementById("receiptFileInput");
-  if (inp) inp.value = "";
+  ["receiptFileInput", "cameraFileInput", "galleryFileInput"].forEach(id => {
+    const inp = document.getElementById(id);
+    if (inp) inp.value = "";
+  });
   const wrap = document.getElementById("photoPreviewWrap");
   if (wrap) wrap.classList.add("hidden");
   const thumb = document.getElementById("photoThumb");
@@ -361,7 +363,6 @@ async function confirmSaveRecord() {
 }
 '''
 # === END: record_module.py (第 2 段 - 共用單據圖片壓縮上傳、無捲軸自動撐高預覽框與小標題修改彈窗) ===
-
 
 
 
