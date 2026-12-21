@@ -129,7 +129,7 @@ def calc_us_trade_fee(broker, asset_type, action, qty, price):
 # === END: quant_engine.py (第 1 段 - 雙源即時報價、技術指標 RSI/MA20/MA50 與手續費計算引擎) ===
 
 
-# === START: quant_engine.py (第 2 段 - 原生對接 Quant GAS 字典協議的開市前預測與收市後覆盤閉環引擎) ===
+# === START: quant_engine.py (第 2A 段 - 帶實質指數價格的開市前方向預測引擎) ===
 from shared_core import ask_ai, safe_json_extract
 
 def _collect_past_lessons(log_dicts, ticker=None, limit=5):
@@ -159,15 +159,18 @@ def run_pre_market_cycle(q_gas_get, q_gas_post):
     gold_q = fetch_quote_and_technicals("GC=F")
     mkt_lessons = _collect_past_lessons(mkt_logs, limit=5)
 
+    idx_price_prefix = f"【開市前基準】SPY ${spy_q.get('price','-')} / QQQ ${qqq_q.get('price','-')}｜"
+    gold_price_prefix = f"【開市前基準】GC=F ${gold_q.get('price','-')}｜"
+
     mkt_prompt = (
         f"美東開市前日期：{today_et}\n"
         f"SPY 報價與技術面：{json.dumps(spy_q, ensure_ascii=False)}\n"
         f"QQQ 報價與技術面：{json.dumps(qqq_q, ensure_ascii=False)}\n"
         f"黃金 GC=F 報價與技術面：{json.dumps(gold_q, ensure_ascii=False)}\n"
         f"過去覆盤教訓：\n{mkt_lessons}\n"
-        "請輸出純 JSON 預測今日大市與黃金走勢："
-        "{\"index_dir\":\"UP|DOWN|FLAT\",\"index_pct\":\"如+0.6%\",\"index_analysis\":\"SPY/QQQ 簡潔推演邏輯(100字內)\","
-        "\"gold_dir\":\"UP|DOWN|FLAT\",\"gold_pct\":\"如+0.4%\",\"gold_analysis\":\"黃金簡潔推演邏輯(80字內)\"}"
+        "請輸出純 JSON 預測今日大市與黃金走勢（百分比請寫如 +0.60% 字串）："
+        "{\"index_dir\":\"升|跌|震盪\",\"index_pct\":\"如+0.60%\",\"index_analysis\":\"SPY/QQQ 簡潔推演邏輯(100字內)\","
+        "\"gold_dir\":\"升|跌|震盪\",\"gold_pct\":\"如+0.40%\",\"gold_analysis\":\"黃金簡潔推演邏輯(80字內)\"}"
     )
     mkt_ai = ask_ai(mkt_prompt, system_prompt="你是美股與大宗商品量化分析師，只輸出純 JSON。", json_mode=True)
     mkt_p = safe_json_extract(mkt_ai.get("text", "")) or {}
@@ -182,7 +185,7 @@ def run_pre_market_cycle(q_gas_get, q_gas_post):
                     "Category": "INDEX (SPY/QQQ)",
                     "Pre_Pred_Dir": mkt_p.get("index_dir", ""),
                     "Pre_Pred_Pct": mkt_p.get("index_pct", ""),
-                    "Pre_Analysis": mkt_p.get("index_analysis", ""),
+                    "Pre_Analysis": idx_price_prefix + str(mkt_p.get("index_analysis", "")).strip(),
                     "Post_Actual_Pct": "",
                     "Post_Analysis": "",
                     "Reflection_Lesson": "",
@@ -194,7 +197,7 @@ def run_pre_market_cycle(q_gas_get, q_gas_post):
                     "Category": "GOLD (GC=F)",
                     "Pre_Pred_Dir": mkt_p.get("gold_dir", ""),
                     "Pre_Pred_Pct": mkt_p.get("gold_pct", ""),
-                    "Pre_Analysis": mkt_p.get("gold_analysis", ""),
+                    "Pre_Analysis": gold_price_prefix + str(mkt_p.get("gold_analysis", "")).strip(),
                     "Post_Actual_Pct": "",
                     "Post_Analysis": "",
                     "Reflection_Lesson": "",
@@ -213,11 +216,12 @@ def run_pre_market_cycle(q_gas_get, q_gas_post):
         if not q_data.get("ok"):
             continue
         past_l = _collect_past_lessons(stk_logs, ticker=tk, limit=4)
+        stk_prefix = f"【開市前基準】${q_data.get('price','-')}｜"
         s_prompt = (
             f"美東日期：{today_et}，標的：{tk}\n"
             f"報價與技術指標：{json.dumps(q_data, ensure_ascii=False)}\n"
             f"該股歷史覆盤教訓：\n{past_l}\n"
-            "請輸出純 JSON：{\"dir\":\"UP|DOWN|FLAT\",\"pct\":\"如+1.2%\",\"logic\":\"核心推演理由(80字內)\"}"
+            "請輸出純 JSON：{\"dir\":\"升|跌|震盪\",\"pct\":\"如+1.20%\",\"logic\":\"核心推演理由(80字內)\"}"
         )
         s_ai = ask_ai(s_prompt, system_prompt="你是美股個股量化研究員，只輸出純 JSON。", json_mode=True)
         s_p = safe_json_extract(s_ai.get("text", "")) or {}
@@ -227,7 +231,7 @@ def run_pre_market_cycle(q_gas_get, q_gas_post):
                 "Ticker": tk,
                 "Pre_Pred_Dir": s_p.get("dir", ""),
                 "Pre_Pred_Pct": s_p.get("pct", ""),
-                "Pre_Analysis": s_p.get("logic", ""),
+                "Pre_Analysis": stk_prefix + str(s_p.get("logic", "")).strip(),
                 "Post_Actual_Pct": "",
                 "Post_Analysis": "",
                 "Reflection_Lesson": "",
@@ -239,7 +243,10 @@ def run_pre_market_cycle(q_gas_get, q_gas_post):
         q_gas_post({"sheet": "Stock_Logs", "action": "append", "data": stk_rows})
 
     return {"ok": True, "date": today_et, "market_logged": bool(mkt_p), "stocks_logged": len(stk_rows)}
+# === END: quant_engine.py (第 2A 段 - 帶實質指數價格的開市前方向預測引擎) ===
 
+
+# === START: quant_engine.py (第 2B 段 - 帶實質收市指數價格的收市後自動覆盤閉環引擎) ===
 def run_post_market_cycle(q_gas_get, q_gas_post):
     now_et = get_et_time_str()
     mkt_logs = q_gas_get("Market_Logs")
@@ -247,7 +254,8 @@ def run_post_market_cycle(q_gas_get, q_gas_post):
     updated_mkt, updated_stk = 0, 0
 
     for r in mkt_logs:
-        if str(r.get("Status") or "").strip().upper() != "PENDING":
+        st = str(r.get("Status") or "").strip().upper()
+        if st not in ("PENDING", "PRE_DONE"):
             continue
         row_num = int(r.get("_row") or 0)
         if not row_num:
@@ -255,11 +263,17 @@ def run_post_market_cycle(q_gas_get, q_gas_post):
         cat = str(r.get("Category") or "").upper()
         if "GOLD" in cat:
             g_q = fetch_quote_and_technicals("GC=F")
-            actual_str = f"GC=F: ${g_q.get('price','')} ({g_q.get('change_pct','')}%)"
+            g_chg = g_q.get("change_pct", 0)
+            g_sign = "+" if float(g_chg or 0) >= 0 else ""
+            actual_str = f"GC=F ${g_q.get('price','-')} ({g_sign}{g_chg}%)"
         else:
             s_q = fetch_quote_and_technicals("SPY")
             q_q = fetch_quote_and_technicals("QQQ")
-            actual_str = f"SPY {s_q.get('change_pct','')}%, QQQ {q_q.get('change_pct','')}%"
+            s_chg = s_q.get("change_pct", 0)
+            q_chg = q_q.get("change_pct", 0)
+            s_sign = "+" if float(s_chg or 0) >= 0 else ""
+            q_sign = "+" if float(q_chg or 0) >= 0 else ""
+            actual_str = f"SPY ${s_q.get('price','-')} ({s_sign}{s_chg}%) · QQQ ${q_q.get('price','-')} ({q_sign}{q_chg}%)"
 
         ref_prompt = (
             f"類別：{cat}，開市前預測：{r.get('Pre_Pred_Dir','')} ({r.get('Pre_Pred_Pct','')})\n"
@@ -284,7 +298,8 @@ def run_post_market_cycle(q_gas_get, q_gas_post):
         updated_mkt += 1
 
     for r in stk_logs:
-        if str(r.get("Status") or "").strip().upper() != "PENDING":
+        st = str(r.get("Status") or "").strip().upper()
+        if st not in ("PENDING", "PRE_DONE"):
             continue
         row_num = int(r.get("_row") or 0)
         tk = str(r.get("Ticker") or "").strip().upper()
@@ -293,7 +308,9 @@ def run_post_market_cycle(q_gas_get, q_gas_post):
         q_data = fetch_quote_and_technicals(tk)
         if not q_data.get("ok"):
             continue
-        actual_str = f"${q_data.get('price','')} ({q_data.get('change_pct', 0)}%)"
+        chg = q_data.get("change_pct", 0)
+        sign = "+" if float(chg or 0) >= 0 else ""
+        actual_str = f"${q_data.get('price','-')} ({sign}{chg}%)"
         ref_prompt = (
             f"標的：{tk}，開市前預測：{r.get('Pre_Pred_Dir','')} ({r.get('Pre_Pred_Pct','')})\n"
             f"開市前推演：{r.get('Pre_Analysis','')}\n"
@@ -317,4 +334,5 @@ def run_post_market_cycle(q_gas_get, q_gas_post):
         updated_stk += 1
 
     return {"ok": True, "updated_market": updated_mkt, "updated_stocks": updated_stk}
-# === END: quant_engine.py (第 2 段 - 原生對接 Quant GAS 字典協議的開市前預測與收市後覆盤閉環引擎) ===
+# === END: quant_engine.py (第 2B 段 - 帶實質收市指數價格的收市後自動覆盤閉環引擎) ===
+
