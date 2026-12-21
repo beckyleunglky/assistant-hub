@@ -142,6 +142,8 @@ NOTES_HTML_CARD = r'''<div id="editNoteLineMask" class="modal-mask hidden">
 </div>'''
 # === END: notes_module.py (第 2 段 - 共用主題筆記分頁膠囊版 HTML 與編輯彈窗) ===
 
+
+
 # === START: notes_module.py (第 3 段 - 主題改名、複製與筆記增刪改前端 JS) ===
 NOTES_JS_LOGIC = r'''
 let ACTIVE_NOTE_ID = "";
