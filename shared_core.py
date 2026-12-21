@@ -114,7 +114,6 @@ def safe_json_extract(raw_text):
 # === END: shared_core.py (第 1 段 - 雙 GAS 試算表引擎，支援 GET/POST 與並發讀取) ===
 
 
-
 # === START: shared_core.py (第 2 段 - 多模型 AI 引擎支援文字與單據圖片 Vision 識別) ===
 def _call_gemini(prompt, system_prompt="", json_mode=False, image_b64="", image_mime="image/jpeg"):
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -220,4 +219,3 @@ def ask_ai(prompt, system_prompt="", json_mode=False, prefer="gemini", image_b64
         errors.append(res.get("error", name))
     return {"ok": False, "error": " | ".join(errors)}
 # === END: shared_core.py (第 2 段 - 多模型 AI 引擎支援文字與單據圖片 Vision 識別) ===
-
