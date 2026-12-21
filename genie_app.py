@@ -639,7 +639,8 @@ GENIE_HTML_TOP = r'''<body>
 
 
 
-# === START: genie_app.py (第 5 段 - Record 介面引用共用修改彈窗、📷 單據識別與無捲軸預覽框 HTML) ===
+
+# === START: genie_app.py (第 5 段 - Record 介面純圖示 📷 拍照 + 🖼️ 選圖與無捲軸預覽框 HTML) ===
 GENIE_HTML_RECORD = EDIT_MODAL_HTML + r'''
 <div class="container">
   <div id="page-record" class="page active">
@@ -660,9 +661,11 @@ GENIE_HTML_RECORD = EDIT_MODAL_HTML + r'''
         </div>
         <button type="button" class="btn btn-sub btn-sm" onclick="clearSelectedPhoto()">移除圖片</button>
       </div>
-      <input type="file" id="receiptFileInput" accept="image/*" class="hidden" onchange="handlePhotoSelected(this)">
+      <input type="file" id="cameraFileInput" accept="image/*" capture="environment" class="hidden" onchange="handlePhotoSelected(this)">
+      <input type="file" id="galleryFileInput" accept="image/*" class="hidden" onchange="handlePhotoSelected(this)">
       <div class="row" style="margin-top:8px;">
-        <button type="button" class="btn btn-sub" style="width:auto;padding:10px 12px;" onclick="document.getElementById('receiptFileInput').click()">📷 單據</button>
+        <button type="button" class="btn btn-sub" style="width:auto;padding:10px 12px;font-size:16px;" title="即影拍照" onclick="document.getElementById('cameraFileInput').click()">📷</button>
+        <button type="button" class="btn btn-sub" style="width:auto;padding:10px 12px;font-size:16px;" title="選取相片" onclick="document.getElementById('galleryFileInput').click()">🖼️</button>
         <button class="btn" style="flex:1;" onclick="aiParseInput()">解析 / 查詢</button>
         <button class="btn btn-sub" onclick="clearPreviewBox()">清除</button>
       </div>
@@ -691,8 +694,7 @@ GENIE_HTML_RECORD = EDIT_MODAL_HTML + r'''
     </div>
   </div>
 '''
-# === END: genie_app.py (第 5 段 - Record 介面引用共用修改彈窗、📷 單據識別與無捲軸預覽框 HTML) ===
-
+# === END: genie_app.py (第 5 段 - Record 介面純圖示 📷 拍照 + 🖼️ 選圖與無捲軸預覽框 HTML) ===
 
 
 
