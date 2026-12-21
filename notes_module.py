@@ -115,7 +115,6 @@ def handle_notes_action(gas_client, sheet_name, body):
     return {"ok": True, "res": res}
 # === END: notes_module.py (第 1 段 - 共用主題筆記後端讀取、改名、編輯、刪除與寫入引擎) ===
 
-
 # === START: notes_module.py (第 2 段 - 共用主題筆記分頁膠囊版 HTML 與編輯彈窗) ===
 NOTES_HTML_CARD = r'''<div id="editNoteLineMask" class="modal-mask hidden">
   <div class="modal-box" style="max-width:440px;">
@@ -141,7 +140,6 @@ NOTES_HTML_CARD = r'''<div id="editNoteLineMask" class="modal-mask hidden">
   <div id="noteActiveBody"><div class="muted">載入中...</div></div>
 </div>'''
 # === END: notes_module.py (第 2 段 - 共用主題筆記分頁膠囊版 HTML 與編輯彈窗) ===
-
 
 
 # === START: notes_module.py (第 3 段 - 主題改名、複製與筆記增刪改前端 JS) ===
@@ -267,7 +265,6 @@ async function addNoteLine() {
 
 # === START: notes_module.py (第 4 段 - 編輯彈窗、左右分欄日期拍齊與頁面渲染 JS) ===
 NOTES_JS_LOGIC += r'''
-
 function openEditNoteLineModal(lineIdx) {
   const n = (DASH_DATA.notes || []).find(x => x.id === ACTIVE_NOTE_ID);
   if (!n || !n.lines || n.lines[lineIdx] === undefined) return;
