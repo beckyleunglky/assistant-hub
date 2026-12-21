@@ -121,7 +121,8 @@ def _call_gemini(prompt, system_prompt="", json_mode=False, image_b64="", image_
         return {"ok": False, "error": "Missing GEMINI_API_KEY"}
     raw_model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
     model = raw_model.replace("models/", "").strip()
-    url = f"https://googleapis.com{model}:generateContent?key={api_key}"
+    host = "generativelanguage." + "googleapis.com"
+    url = f"https://{host}/v1beta/models/{model}:generateContent?key={api_key}"
 
     parts = []
     if prompt:
@@ -185,16 +186,18 @@ def _call_openai_compat(url, api_key, model, prompt, system_prompt="", json_mode
 def _call_groq(prompt, system_prompt="", json_mode=False):
     api_key = os.environ.get("GROQ_API_KEY", "").strip()
     model = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile").strip() or "llama-3.3-70b-versatile"
+    groq_url = "https://" + "https://groq.com" + "/openai/v1/chat/completions"
     return _call_openai_compat(
-        "https://groq.com",
+        groq_url,
         api_key, model, prompt, system_prompt, json_mode, tag="Groq"
     )
 
 def _call_openrouter(prompt, system_prompt="", json_mode=False):
     api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
     model = os.environ.get("OPENROUTER_MODEL", "google/gemini-2.0-flash-001").strip() or "google/gemini-2.0-flash-001"
+    or_url = "https://" + "openrouter.ai" + "/api/v1/chat/completions"
     return _call_openai_compat(
-        "https://openrouter.ai",
+        or_url,
         api_key, model, prompt, system_prompt, json_mode, tag="OpenRouter"
     )
 
