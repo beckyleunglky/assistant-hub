@@ -1,4 +1,4 @@
-# === START: ops_app.py (第 1A 段 - 藍圖設定、PIN 驗證與引入庫存模組) ===
+# === START: ops_app.py (第 1A 段 - 藍圖設定、PIN 驗證與引入四大共用模組) ===
 import os
 import json
 import zlib
@@ -16,6 +16,12 @@ from todo_module import (
     handle_todo_action,
     TODO_HTML_CARD,
     TODO_JS_LOGIC,
+)
+from notes_module import (
+    parse_notes_sheet,
+    handle_notes_action,
+    NOTES_HTML_CARD,
+    NOTES_JS_LOGIC,
 )
 from record_module import (
     calc_qty_unit_total,
