@@ -973,8 +973,9 @@ def quant_app_page():
         + QUANT_HTML_BODY
         + QUANT_JS_CORE
         + QUANT_JS_MARKET
-        + QUANT_JS_TRADES
         + NOTES_JS_LOGIC
+        + QUANT_JS_TRADES
     )
     return Response(full_html, mimetype="text/html")
 # === END: quant_app.py (第 7 段 - 實倉與模擬倉交易表單、流水渲染、初始化與路由組裝) ===
+
