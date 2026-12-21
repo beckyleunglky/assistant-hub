@@ -226,4 +226,3 @@ def ask_ai(prompt, system_prompt="", json_mode=False, prefer="gemini", image_b64
         errors.append(res.get("error", name))
     return {"ok": False, "error": " | ".join(errors)}
 # === END: shared_core.py (第 2 段 - 多模型 AI 引擎支援文字與單據圖片 Vision 識別) ===
-
