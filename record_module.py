@@ -1,4 +1,4 @@
-# === START: record_module.py (第 1 段 - 共用智慧一句寫入、查詢與自動跟隨裝置時區引擎) ===
+# === START: record_module.py (第 1 段 - 共用智慧一句寫入、單據圖片識別與無前綴查詢引擎) ===
 import re
 from shared_core import ask_ai, safe_json_extract, get_hk_date_str, get_hk_time_str
 
@@ -30,26 +30,50 @@ def calc_qty_unit_total(qty, unit_price, amount):
     a_out = int(a) if a.is_integer() else round(a, 2)
     return q_out, u_out, a_out
 
-def smart_parse_or_query(text, schema_hint, records_summary, prefer="gemini", client_date="", client_time="", client_tz=""):
+def smart_parse_or_query(
+    text,
+    schema_hint,
+    records_summary,
+    prefer="gemini",
+    client_date="",
+    client_time="",
+    client_tz="",
+    image_b64="",
+    image_mime="image/jpeg",
+):
     today = client_date or get_hk_date_str()
     now_time = client_time or get_hk_time_str()
     tz_label = f"（時區：{client_tz}）" if client_tz else ""
+    img_note = (
+        "\n【單據圖片識別指引】：使用者附加了一張單據、收據或截圖，請仔細辨識圖中的日期、商戶、各個商品/維修/庫存項目、數量、單價與總金額，"
+        "若圖中有多樣商品請拆成多筆獨立項目；若使用者同時輸入補充文字（如付款方式、部門或分類），請套用到各項中。"
+        if image_b64
+        else ""
+    )
+
     sys_prompt = (
         f"你是智能資料管家。使用者所在地當前日期 {today}，時間 {now_time}{tz_label}。\n"
         "請先判斷使用者的輸入是【A. 新增紀錄】還是【B. 查詢/提問過往紀錄】：\n"
         "【情況 A：新增紀錄】\n"
-        "如果使用者在記錄一筆或多筆新事件（例如消費、飲食、庫存變動、測量數值、維修、採購），"
+        "如果使用者在記錄一筆或多筆新事件（或上傳單據圖片要求入帳），"
         "請嚴格依照以下欄位規則拆解成獨立項目，回傳 JSON：{\"mode\":\"write\",\"items\":[...]}\n"
-        f"{schema_hint}\n"
+        f"{schema_hint}{img_note}\n"
         "【情況 B：查詢/提問過往紀錄】\n"
         "如果使用者在發問、統計、搜尋或核對過去的紀錄，請嚴格根據下方【紀錄清單】實際存在的資料回答，"
-        "絕不可編造或虛構不存在的日期與時間；若實際只有 1 筆就只列 1 筆並說明目前僅有 1 筆紀錄。"
-        "回傳 JSON：{\"mode\":\"query\",\"answer\":\"你的精準回答\"}\n"
+        "絕不可編造或虛構不存在的日期與時間；直接輸出重點答案，絕對不要加上「你的精準回答：」或「根據紀錄：」等開場前綴。"
+        "回傳 JSON：{\"mode\":\"query\",\"answer\":\"直接回答內容\"}\n"
         f"【紀錄清單】：\n{records_summary}\n"
         "只輸出純 JSON，不要加任何 Markdown 標記。"
     )
 
-    ai_res = ask_ai(text, system_prompt=sys_prompt, json_mode=True, prefer=prefer)
+    ai_res = ask_ai(
+        text,
+        system_prompt=sys_prompt,
+        json_mode=True,
+        prefer=prefer,
+        image_b64=image_b64,
+        image_mime=image_mime,
+    )
     if not ai_res.get("ok"):
         return {"ok": False, "error": ai_res.get("error", "AI 處理失敗")}
 
@@ -59,11 +83,13 @@ def smart_parse_or_query(text, schema_hint, records_summary, prefer="gemini", cl
 
     mode = str(parsed.get("mode") or "write").strip().lower()
     if mode == "query":
+        ans = str(parsed.get("answer") or "找不到相關紀錄。").strip()
+        ans = re.sub(r"^(你的精準回答|精準回答|回答|查詢結果)\s*[：:]\s*", "", ans)
         return {
             "ok": True,
             "mode": "query",
             "engine": ai_res.get("engine"),
-            "answer": str(parsed.get("answer") or "找不到相關紀錄。").strip()
+            "answer": ans,
         }
 
     items = parsed.get("items")
@@ -74,7 +100,7 @@ def smart_parse_or_query(text, schema_hint, records_summary, prefer="gemini", cl
         "ok": True,
         "mode": "write",
         "engine": ai_res.get("engine"),
-        "items": items
+        "items": items,
     }
 
 def build_records_context(records, query_text="", limit=100):
@@ -109,10 +135,11 @@ def build_records_context(records, query_text="", limit=100):
         amt_s = f"${amt}" if amt else ""
         lines.append(f"{dt} [{cat}] {item} {amt_s} {sub} {note}".strip())
     return "\n".join(lines)
-# === END: record_module.py (第 1 段 - 共用智慧一句寫入、查詢與自動跟隨裝置時區引擎) ===
+# === END: record_module.py (第 1 段 - 共用智慧一句寫入、單據圖片識別與無前綴查詢引擎) ===
 
 
-# === START: record_module.py (第 2 段 - 共用雙模式預覽、小標題修改彈窗與自動傳送裝置時區) ===
+
+# === START: record_module.py (第 2 段 - 共用單據圖片壓縮上傳、無捲軸自動撐高預覽框與小標題修改彈窗) ===
 EDIT_MODAL_HTML = r'''<div id="editRecMask" class="modal-mask hidden">
   <div class="modal-box" style="max-width:440px;">
     <div style="font-size:16px;font-weight:800;margin-bottom:10px;" id="editModalTitle">✏️ 修改紀錄內容</div>
@@ -131,6 +158,14 @@ EDIT_MODAL_HTML = r'''<div id="editRecMask" class="modal-mask hidden">
 
 RECORD_JS_COMMON = r'''
 let PARSED_ITEMS = [];
+let SELECTED_PHOTO_B64 = "";
+let SELECTED_PHOTO_MIME = "image/jpeg";
+
+function autoResizeBox(el) {
+  if (!el) return;
+  el.style.height = "auto";
+  el.style.height = (el.scrollHeight + 4) + "px";
+}
 
 function getDeviceClock() {
   const d = new Date();
@@ -144,10 +179,60 @@ function getDeviceClock() {
   return { client_date: y + "-" + m + "-" + day, client_time: hh + ":" + mm, client_tz: tz };
 }
 
+function clearSelectedPhoto() {
+  SELECTED_PHOTO_B64 = "";
+  SELECTED_PHOTO_MIME = "image/jpeg";
+  const inp = document.getElementById("receiptFileInput");
+  if (inp) inp.value = "";
+  const wrap = document.getElementById("photoPreviewWrap");
+  if (wrap) wrap.classList.add("hidden");
+  const thumb = document.getElementById("photoThumb");
+  if (thumb) thumb.src = "";
+}
+
+function handlePhotoSelected(inputEl) {
+  const file = inputEl && inputEl.files && inputEl.files[0];
+  if (!file) return;
+  setSync("壓縮圖片...");
+  const reader = new FileReader();
+  reader.onload = function(e) {
+    const img = new Image();
+    img.onload = function() {
+      const maxDim = 1280;
+      let w = img.width, h = img.height;
+      if (w > maxDim || h > maxDim) {
+        if (w > h) { h = Math.round(h * maxDim / w); w = maxDim; }
+        else { w = Math.round(w * maxDim / h); h = maxDim; }
+      }
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(img, 0, 0, w, h);
+      const dataUrl = canvas.toDataURL("image/jpeg", 0.82);
+      SELECTED_PHOTO_B64 = dataUrl;
+      SELECTED_PHOTO_MIME = "image/jpeg";
+
+      const thumb = document.getElementById("photoThumb");
+      if (thumb) thumb.src = dataUrl;
+      const lbl = document.getElementById("photoNameLabel");
+      if (lbl) lbl.textContent = file.name || "已選取單據圖片";
+      const wrap = document.getElementById("photoPreviewWrap");
+      if (wrap) wrap.classList.remove("hidden");
+      setSync("圖片就緒");
+    };
+    img.src = e.target.result;
+  };
+  reader.readAsDataURL(file);
+}
+
 function clearPreviewBox() {
   document.getElementById("smartInput").value = "";
+  clearSelectedPhoto();
   document.getElementById("previewBox").classList.add("hidden");
-  document.getElementById("previewTextArea").value = "";
+  const pArea = document.getElementById("previewTextArea");
+  pArea.value = "";
+  pArea.style.height = "auto";
   const saveBtn = document.getElementById("confirmSaveBtn");
   if (saveBtn) saveBtn.classList.remove("hidden");
   PARSED_ITEMS = [];
@@ -201,14 +286,19 @@ function closeEditModal() {
 
 async function aiParseInput() {
   const text = document.getElementById("smartInput").value.trim();
-  if (!text) return alert("請先輸入內容或問題");
-  setSync("處理中...");
+  if (!text && !SELECTED_PHOTO_B64) return alert("請先輸入內容、問題或選取單據圖片");
+  setSync(SELECTED_PHOTO_B64 ? "識別單據中..." : "處理中...");
   try {
     const clk = getDeviceClock();
     const res = await fetch(BASE_PATH + "/api/parse", {
       method: "POST",
       headers: apiHeaders(),
-      body: JSON.stringify({ text, ...clk })
+      body: JSON.stringify({
+        text,
+        image_b64: SELECTED_PHOTO_B64,
+        image_mime: SELECTED_PHOTO_MIME,
+        ...clk
+      })
     });
     const out = await res.json();
     if (!out.ok) {
@@ -228,6 +318,7 @@ async function aiParseInput() {
       pArea.value = out.answer || "找不到相關紀錄。";
       if (saveBtn) saveBtn.classList.add("hidden");
       pBox.classList.remove("hidden");
+      autoResizeBox(pArea);
       setSync("已回答");
       return;
     }
@@ -238,6 +329,7 @@ async function aiParseInput() {
     pArea.value = formatItemsToLines(PARSED_ITEMS);
     if (saveBtn) saveBtn.classList.remove("hidden");
     pBox.classList.remove("hidden");
+    autoResizeBox(pArea);
     setSync("已解析");
   } catch (e) {
     setSync("連線錯誤", false);
@@ -268,7 +360,8 @@ async function confirmSaveRecord() {
   }
 }
 '''
-# === END: record_module.py (第 2 段 - 共用雙模式預覽、小標題修改彈窗與自動傳送裝置時區) ===
+# === END: record_module.py (第 2 段 - 共用單據圖片壓縮上傳、無捲軸自動撐高預覽框與小標題修改彈窗) ===
+
 
 
 
