@@ -259,11 +259,13 @@ async function addNoteLine() {
   });
   await loadDash(true);
 }
+'''
 # === END: notes_module.py (第 3 段 - 主題改名、複製與筆記增刪改前端 JS) ===
 
 
 # === START: notes_module.py (第 4 段 - 編輯彈窗、左右分欄日期拍齊與頁面渲染 JS) ===
 NOTES_JS_LOGIC += r'''
+
 function openEditNoteLineModal(lineIdx) {
   const n = (DASH_DATA.notes || []).find(x => x.id === ACTIVE_NOTE_ID);
   if (!n || !n.lines || n.lines[lineIdx] === undefined) return;
