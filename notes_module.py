@@ -1,57 +1,56 @@
-# === START: notes_module.py (第 1 段 - 共用主題筆記後端讀取、置頂重點、Gemini連結與條列筆記引擎) ===
+# === START: notes_module.py (第 1 段 - 共用主題筆記後端讀取、改名、編輯、刪除與寫入引擎) ===
 import time
 from shared_core import get_hk_date_str
 
-def parse_notes_sheet(values, sheet_name="notes"):
-    if not values or len(values) < 2:
+def _split_lines(raw_text):
+    if not raw_text:
         return []
+    return [line.strip() for line in str(raw_text).split("\n") if line.strip()]
 
-    headers = [str(h).strip() for h in values[0]]
-    note_map = {}
+def parse_notes_sheet(values, sheet_name="notes"):
+    notes = []
+    if not values or not isinstance(values, list) or len(values) < 2:
+        return notes
 
     for idx, row in enumerate(values[1:], start=2):
-        r = {}
-        for col_i, h in enumerate(headers):
-            r[h] = row[col_i] if col_i < len(row) else ""
-
-        nid = str(r.get("NoteID") or r.get("ProjectID") or "").strip()
-        title = str(r.get("主題名稱") or r.get("Project名") or nid).strip()
-        if not nid and not title:
+        if not isinstance(row, list):
             continue
-        if not nid:
-            nid = title.lower().replace(" ", "_")[:24]
+        nid = str(row[0]).strip() if len(row) > 0 else ""
+        title = str(row[1]).strip() if len(row) > 1 else ""
+        pinned = str(row[2]).strip() if len(row) > 2 else ""
+        gem_url = str(row[3]).strip() if len(row) > 3 else ""
+        raw_content = str(row[4]).strip() if len(row) > 4 else ""
 
-        pinned = str(r.get("置頂重點") or r.get("人設指令") or "").strip()
-        gem_url = str(r.get("Gemini連結") or "").strip()
-        item_txt = str(r.get("筆記內容") or r.get("內容") or "").strip()
+        if not title and not nid:
+            continue
 
-        if nid not in note_map:
-            note_map[nid] = {
-                "note_id": nid,
-                "title": title,
-                "pinned": pinned,
-                "gemini_url": gem_url,
-                "meta_row_id": f"{sheet_name}:{idx}",
-                "entries": []
-            }
-        else:
-            if pinned:
-                note_map[nid]["pinned"] = pinned
-                note_map[nid]["meta_row_id"] = f"{sheet_name}:{idx}"
-            if gem_url:
-                note_map[nid]["gemini_url"] = gem_url
-                note_map[nid]["meta_row_id"] = f"{sheet_name}:{idx}"
+        lines = _split_lines(raw_content)
+        notes.append({
+            "row_id": f"{sheet_name}:{idx}",
+            "id": nid or f"note_{idx}",
+            "title": title or "未命名主題",
+            "pinned": pinned,
+            "gemini_url": gem_url,
+            "lines": lines
+        })
+    return notes
 
-        if item_txt:
-            note_map[nid]["entries"].append({
-                "row_id": f"{sheet_name}:{idx}",
-                "text": item_txt
-            })
-
-    for obj in note_map.values():
-        obj["entries"].reverse()
-
-    return list(note_map.values())
+def _find_note_row(gas_client, sheet_name, row_id, note_id):
+    values = gas_client.read_sheet(sheet_name, use_cache=False)
+    if not values or len(values) < 2:
+        return None, None
+    target_idx = None
+    if row_id and ":" in str(row_id):
+        try:
+            target_idx = int(str(row_id).split(":", 1)[1])
+        except Exception:
+            target_idx = None
+    if target_idx and 2 <= target_idx <= len(values):
+        return target_idx, list(values[target_idx - 1])
+    for idx, row in enumerate(values[1:], start=2):
+        if row and str(row[0]).strip() == str(note_id).strip():
+            return idx, list(row)
+    return None, None
 
 def handle_notes_action(gas_client, sheet_name, body):
     sub = str(body.get("sub_action") or "").strip()
@@ -59,86 +58,118 @@ def handle_notes_action(gas_client, sheet_name, body):
     if sub == "create_topic":
         title = str(body.get("title") or "").strip()
         if not title:
-            return {"ok": False, "error": "請輸入主題名稱"}
+            return {"ok": False, "error": "主題名稱不能為空"}
         nid = f"note_{int(time.time() * 1000)}"
-        pinned = str(body.get("pinned") or "").strip()
-        gem_url = str(body.get("gemini_url") or "").strip()
-        row = [nid, title, pinned, gem_url, ""]
+        row = [nid, title, "", "", ""]
         res = gas_client.post_json({"sheet": sheet_name, "action": "append", "rows": [row]})
-        return {"ok": True, "note_id": nid, "res": res}
+        return {"ok": True, "id": nid, "res": res}
 
-    if sub == "save_meta":
-        meta_row_id = str(body.get("meta_row_id") or "")
-        nid = str(body.get("note_id") or "").strip()
-        title = str(body.get("title") or "").strip()
-        pinned = str(body.get("pinned") or "").strip()
-        gem_url = str(body.get("gemini_url") or "").strip()
+    row_index, cur = _find_note_row(gas_client, sheet_name, body.get("row_id"), body.get("id"))
+    if not row_index or cur is None:
+        return {"ok": False, "error": "找不到該主題筆記"}
 
-        if ":" in meta_row_id:
-            _, idx_str = meta_row_id.split(":", 1)
-            row_index = int(idx_str)
-            values = gas_client.read_sheet(sheet_name, use_cache=False)
-            existing_entry = ""
-            if values and len(values) >= row_index and len(values[row_index - 1]) >= 5:
-                existing_entry = values[row_index - 1][4]
-            row = [nid, title, pinned, gem_url, existing_entry]
-            res = gas_client.post_json({
-                "sheet": sheet_name,
-                "action": "update",
-                "row_index": row_index,
-                "row": row
-            })
-            return {"ok": True, "res": res}
+    while len(cur) < 5:
+        cur.append("")
 
-        row = [nid, title, pinned, gem_url, ""]
-        res = gas_client.post_json({"sheet": sheet_name, "action": "append", "rows": [row]})
-        return {"ok": True, "res": res}
-
-    if sub == "add_entry":
-        nid = str(body.get("note_id") or "").strip()
-        title = str(body.get("title") or "").strip()
+    if sub == "rename_topic":
+        new_title = str(body.get("title") or "").strip()
+        if not new_title:
+            return {"ok": False, "error": "主題名稱不能為空"}
+        cur[1] = new_title
+    elif sub == "save_meta":
+        cur[2] = str(body.get("pinned") or "").strip()
+        cur[3] = str(body.get("gemini_url") or "").strip()
+    elif sub == "add_line":
         text = str(body.get("text") or "").strip()
         if not text:
-            return {"ok": False, "error": "請輸入筆記內容"}
-        dated_text = f"[{get_hk_date_str()}] {text}"
-        row = [nid, title, "", "", dated_text]
-        res = gas_client.post_json({"sheet": sheet_name, "action": "append", "rows": [row]})
-        return {"ok": True, "res": res}
+            return {"ok": False, "error": "筆記內容不能為空"}
+        date_prefix = str(body.get("client_date") or get_hk_date_str()).strip()
+        new_entry = f"[{date_prefix}] {text}"
+        lines = _split_lines(cur[4])
+        lines.insert(0, new_entry)
+        cur[4] = "\n".join(lines)
+    elif sub == "edit_line":
+        line_idx = int(body.get("line_index", -1))
+        new_line = str(body.get("new_line") or "").strip()
+        if not new_line:
+            return {"ok": False, "error": "筆記內容不能為空"}
+        lines = _split_lines(cur[4])
+        if 0 <= line_idx < len(lines):
+            lines[line_idx] = new_line
+            cur[4] = "\n".join(lines)
+    elif sub == "delete_line":
+        line_idx = int(body.get("line_index", -1))
+        lines = _split_lines(cur[4])
+        if 0 <= line_idx < len(lines):
+            lines.pop(line_idx)
+            cur[4] = "\n".join(lines)
+    else:
+        return {"ok": False, "error": "未知操作"}
 
-    if sub == "delete_entry":
-        row_id = str(body.get("row_id") or "")
-        if ":" not in row_id:
-            return {"ok": False, "error": "Invalid row_id"}
-        _, idx_str = row_id.split(":", 1)
-        res = gas_client.post_json({
-            "sheet": sheet_name,
-            "action": "delete",
-            "row_index": int(idx_str)
-        })
-        return {"ok": True, "res": res}
+    res = gas_client.post_json({
+        "sheet": sheet_name,
+        "action": "update",
+        "row_index": row_index,
+        "row": cur[:5]
+    })
+    return {"ok": True, "res": res}
+# === END: notes_module.py (第 1 段 - 共用主題筆記後端讀取、改名、編輯、刪除與寫入引擎) ===
 
-    return {"ok": False, "error": "Unknown sub_action"}
-# === END: notes_module.py (第 1 段 - 共用主題筆記後端讀取、置頂重點、Gemini連結與條列筆記引擎) ===
 
-# === START: notes_module.py (第 2 段 - 共用主題筆記前端 HTML 手風琴介面與 JS 邏輯) ===
-NOTES_HTML_CARD = r'''<div class="card">
-  <div class="card-title">
-    <span>📂 主題筆記（點擊展開）</span>
-    <button class="btn btn-sub btn-sm" style="padding:4px 10px;font-size:12px;" onclick="createNewNoteTopic()">+ 新主題</button>
+# === START: notes_module.py (第 2 段 - 共用主題筆記分頁膠囊版 HTML 與編輯彈窗) ===
+NOTES_HTML_CARD = r'''<div id="editNoteLineMask" class="modal-mask hidden">
+  <div class="modal-box" style="max-width:440px;">
+    <div style="font-size:16px;font-weight:800;margin-bottom:10px;">✏️ 修改筆記紀錄</div>
+    <input type="hidden" id="editNoteLineIdx">
+    <div style="margin-bottom:8px;">
+      <div class="muted" style="font-size:11px;margin-bottom:3px;font-weight:600;">筆記內容（含日期標籤）</div>
+      <textarea id="editNoteLineInput" oninput="autoGrowNoteBox(this)" style="min-height:80px;overflow-y:hidden;line-height:1.55;"></textarea>
+    </div>
+    <div class="row" style="margin-top:12px;margin-bottom:0;justify-content:flex-end;gap:8px;">
+      <button class="btn btn-sub btn-sm" onclick="closeEditNoteLineModal()">取消</button>
+      <button class="btn btn-sm" style="background:var(--success);" onclick="saveEditedNoteLine()">儲存修改</button>
+    </div>
   </div>
-  <div id="notesAccordionList"><div class="muted">載入中...</div></div>
+</div>
+
+<div class="card">
+  <div class="card-title">
+    <span>📂 主題筆記</span>
+    <button class="btn btn-sub btn-sm" style="padding:3px 8px;font-size:11px;" onclick="createNoteTopic()">+ 新主題</button>
+  </div>
+  <div class="pill-group" id="noteTopicTabs" style="margin-bottom:10px;"></div>
+  <div id="noteActiveBody"><div class="muted">載入中...</div></div>
 </div>'''
+# === END: notes_module.py (第 2 段 - 共用主題筆記分頁膠囊版 HTML 與編輯彈窗) ===
 
+# === START: notes_module.py (第 3 段 - 主題改名、複製與筆記增刪改前端 JS) ===
 NOTES_JS_LOGIC = r'''
-let OPEN_NOTE_ID = "";
+let ACTIVE_NOTE_ID = "";
 
-function toggleNoteTopic(nid) {
-  OPEN_NOTE_ID = (OPEN_NOTE_ID === nid) ? "" : nid;
+function autoGrowNoteBox(el) {
+  if (!el) return;
+  el.style.height = "auto";
+  el.style.height = (el.scrollHeight + 2) + "px";
+}
+
+function selectNoteTopic(nid) {
+  ACTIVE_NOTE_ID = nid;
   renderNotes();
 }
 
-async function createNewNoteTopic() {
-  const title = prompt("請輸入新主題名稱（例如：Diet、Skin、旅遊、工作）：");
+function _copyTextSafe(txt, msg) {
+  if (!txt) return alert("目前沒有可複製的內容");
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(() => setSync(msg || "已複製")).catch(() => {
+      prompt("請手動複製以下內容：", txt);
+    });
+  } else {
+    prompt("請手動複製以下內容：", txt);
+  }
+}
+
+async function createNoteTopic() {
+  const title = prompt("請輸入新筆記主題名稱（例如：投資策略、公司制度、旅遊）：");
   if (!title || !title.trim()) return;
   setSync("建立主題...");
   const res = await fetch(BASE_PATH + "/api/notes", {
@@ -147,129 +178,212 @@ async function createNewNoteTopic() {
     body: JSON.stringify({ sub_action: "create_topic", title: title.trim() })
   });
   const out = await res.json();
-  if (out.ok && out.note_id) OPEN_NOTE_ID = out.note_id;
+  if (out.id) ACTIVE_NOTE_ID = out.id;
   await loadDash(true);
 }
 
-async function saveNoteMeta(idx) {
-  const n = (DASH_DATA.notes || [])[idx];
+async function renameCurrentTopic() {
+  const n = (DASH_DATA.notes || []).find(x => x.id === ACTIVE_NOTE_ID);
   if (!n) return;
-  const pinned = document.getElementById("note_pin_" + idx).value.trim();
-  const gemini_url = document.getElementById("note_url_" + idx).value.trim();
-  setSync("儲存主題資料...");
+  const nextTitle = prompt("請輸入新的主題名稱：", n.title || "");
+  if (!nextTitle || !nextTitle.trim() || nextTitle.trim() === n.title) return;
+  n.title = nextTitle.trim();
+  renderNotes();
+  setSync("更新主題名...");
   await fetch(BASE_PATH + "/api/notes", {
     method: "POST",
     headers: apiHeaders(),
-    body: JSON.stringify({
-      sub_action: "save_meta",
-      meta_row_id: n.meta_row_id,
-      note_id: n.note_id,
-      title: n.title,
-      pinned,
-      gemini_url
-    })
+    body: JSON.stringify({ sub_action: "rename_topic", row_id: n.row_id, id: n.id, title: nextTitle.trim() })
   });
-  await loadDash(true);
+  setSync("已同步");
 }
 
-async function addNoteEntry(idx) {
-  const n = (DASH_DATA.notes || [])[idx];
+function copyPinnedOnly() {
+  const el = document.getElementById("notePinnedBox");
+  _copyTextSafe(el ? el.value.trim() : "", "已複製置頂重點");
+}
+
+function copySingleNoteLine(lineIdx) {
+  const n = (DASH_DATA.notes || []).find(x => x.id === ACTIVE_NOTE_ID);
+  if (!n || !n.lines || !n.lines[lineIdx]) return;
+  _copyTextSafe(n.lines[lineIdx], "已複製該條筆記");
+}
+
+function copyFullTopicForAI() {
+  const n = (DASH_DATA.notes || []).find(x => x.id === ACTIVE_NOTE_ID);
   if (!n) return;
-  const input = document.getElementById("note_add_" + idx);
-  const text = input.value.trim();
+  const pinnedEl = document.getElementById("notePinnedBox");
+  const pinnedTxt = pinnedEl ? pinnedEl.value.trim() : (n.pinned || "");
+  const parts = ["# 主題：" + (n.title || "未命名主題")];
+  if (pinnedTxt) {
+    parts.push("\n## 📌 置頂重點 / 長期備忘\n" + pinnedTxt);
+  }
+  if (n.lines && n.lines.length) {
+    parts.push("\n## 📝 近期筆記紀錄\n" + n.lines.map(l => "- " + l).join("\n"));
+  }
+  _copyTextSafe(parts.join("\n"), "已複製 AI 整理格式");
+}
+
+async function saveNoteMeta() {
+  const n = (DASH_DATA.notes || []).find(x => x.id === ACTIVE_NOTE_ID);
+  if (!n) return;
+  const pinned = document.getElementById("notePinnedBox").value.trim();
+  const gemini_url = document.getElementById("noteUrlBox").value.trim();
+  n.pinned = pinned;
+  n.gemini_url = gemini_url;
+  setSync("儲存設定...");
+  await fetch(BASE_PATH + "/api/notes", {
+    method: "POST",
+    headers: apiHeaders(),
+    body: JSON.stringify({ sub_action: "save_meta", row_id: n.row_id, id: n.id, pinned, gemini_url })
+  });
+  setSync("已儲存");
+}
+
+async function addNoteLine() {
+  const n = (DASH_DATA.notes || []).find(x => x.id === ACTIVE_NOTE_ID);
+  if (!n) return;
+  const inp = document.getElementById("noteNewLineInput");
+  const text = inp.value.trim();
   if (!text) return alert("請輸入筆記內容");
-  input.value = "";
-  setSync("新增筆記...");
+  const d = new Date();
+  const client_date = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+  inp.value = "";
+  n.lines = ["[" + client_date + "] " + text, ...(n.lines || [])];
+  renderNotes();
+  setSync("寫入筆記...");
   await fetch(BASE_PATH + "/api/notes", {
     method: "POST",
     headers: apiHeaders(),
-    body: JSON.stringify({
-      sub_action: "add_entry",
-      note_id: n.note_id,
-      title: n.title,
-      text
-    })
+    body: JSON.stringify({ sub_action: "add_line", row_id: n.row_id, id: n.id, text, client_date })
   });
   await loadDash(true);
 }
+# === END: notes_module.py (第 3 段 - 主題改名、複製與筆記增刪改前端 JS) ===
 
-async function deleteNoteEntry(rowId) {
+
+# === START: notes_module.py (第 4 段 - 編輯彈窗、左右分欄日期拍齊與頁面渲染 JS) ===
+NOTES_JS_LOGIC += r'''
+function openEditNoteLineModal(lineIdx) {
+  const n = (DASH_DATA.notes || []).find(x => x.id === ACTIVE_NOTE_ID);
+  if (!n || !n.lines || n.lines[lineIdx] === undefined) return;
+  document.getElementById("editNoteLineIdx").value = lineIdx;
+  const inp = document.getElementById("editNoteLineInput");
+  inp.value = n.lines[lineIdx];
+  document.getElementById("editNoteLineMask").classList.remove("hidden");
+  setTimeout(() => autoGrowNoteBox(inp), 10);
+}
+
+function closeEditNoteLineModal() {
+  const m = document.getElementById("editNoteLineMask");
+  if (m) m.classList.add("hidden");
+}
+
+async function saveEditedNoteLine() {
+  const n = (DASH_DATA.notes || []).find(x => x.id === ACTIVE_NOTE_ID);
+  if (!n) return;
+  const lineIdx = Number(document.getElementById("editNoteLineIdx").value);
+  const newLine = document.getElementById("editNoteLineInput").value.trim();
+  if (!newLine) return alert("筆記內容不能為空");
+  n.lines[lineIdx] = newLine;
+  closeEditNoteLineModal();
+  renderNotes();
+  setSync("更新筆記...");
+  await fetch(BASE_PATH + "/api/notes", {
+    method: "POST",
+    headers: apiHeaders(),
+    body: JSON.stringify({ sub_action: "edit_line", row_id: n.row_id, id: n.id, line_index: lineIdx, new_line: newLine })
+  });
+  setSync("已同步");
+}
+
+async function deleteNoteLine(lineIdx) {
   if (!confirm("確定刪除此條筆記？")) return;
+  const n = (DASH_DATA.notes || []).find(x => x.id === ACTIVE_NOTE_ID);
+  if (!n) return;
+  n.lines.splice(lineIdx, 1);
+  renderNotes();
   setSync("刪除筆記...");
   await fetch(BASE_PATH + "/api/notes", {
     method: "POST",
     headers: apiHeaders(),
-    body: JSON.stringify({ sub_action: "delete_entry", row_id: rowId })
+    body: JSON.stringify({ sub_action: "delete_line", row_id: n.row_id, id: n.id, line_index: lineIdx })
   });
-  await loadDash(true);
-}
-
-function copyNoteBundle(idx) {
-  const n = (DASH_DATA.notes || [])[idx];
-  if (!n) return;
-  const lines = ["【主題：" + n.title + "】"];
-  if (n.pinned) lines.push("重點備忘：\n" + n.pinned);
-  if (n.entries && n.entries.length) {
-    lines.push("近期筆記：\n" + n.entries.map(e => "- " + e.text).join("\n"));
-  }
-  navigator.clipboard.writeText(lines.join("\n\n"));
-  setSync("已複製筆記");
+  setSync("已同步");
 }
 
 function renderNotes() {
-  const container = document.getElementById("notesAccordionList");
-  if (!container) return;
-  const notes = DASH_DATA.notes || [];
-  if (!notes.length) {
-    container.innerHTML = '<div class="muted">暫無主題筆記，按右上「+ 新主題」建立</div>';
+  const tabEl = document.getElementById("noteTopicTabs");
+  const bodyEl = document.getElementById("noteActiveBody");
+  if (!tabEl || !bodyEl) return;
+
+  const list = DASH_DATA.notes || [];
+  if (!list.length) {
+    tabEl.innerHTML = "";
+    bodyEl.innerHTML = '<div class="muted">暫無主題筆記，按右上「+ 新主題」建立</div>';
     return;
   }
+  if (!list.some(x => x.id === ACTIVE_NOTE_ID)) {
+    ACTIVE_NOTE_ID = list[0].id;
+  }
 
-  container.innerHTML = notes.map((n, idx) => {
-    const isOpen = OPEN_NOTE_ID === n.note_id;
-    const count = (n.entries || []).length;
-    const arrow = isOpen ? "▾" : "▸";
-    const gemBtn = n.gemini_url
-      ? '<a href="' + n.gemini_url + '" target="_blank" class="btn btn-sm" style="text-decoration:none;">✨ 開啟 Gemini</a>'
-      : '<a href="https://google.com" target="_blank" class="btn btn-sub btn-sm" style="text-decoration:none;">✨ Gemini</a>';
-
-    let bodyHtml = "";
-    if (isOpen) {
-      const entriesHtml = count
-        ? n.entries.map(e => '<div class="list-item" style="padding:7px 0;"><div style="flex:1;font-size:13px;line-height:1.45;">' + e.text + '</div><button class="icon-btn" style="padding:2px 6px;font-size:11px;color:var(--danger);" onclick="deleteNoteEntry(\'' + e.row_id + '\')">刪除</button></div>').join("")
-        : '<div class="muted" style="padding:6px 0;">尚無條列筆記</div>';
-
-      bodyHtml = '<div style="padding:10px;background:var(--bg);border-radius:10px;border:1px solid var(--border);margin-top:6px;">'
-        + '<div class="muted" style="margin-bottom:4px;">📌 置頂重點 / 長期備忘</div>'
-        + '<textarea id="note_pin_' + idx + '" style="min-height:68px;font-size:13px;margin-bottom:8px;" placeholder="輸入此主題的長期重點、個人偏好或常用資料...">' + (n.pinned || "") + '</textarea>'
-        + '<div class="muted" style="margin-bottom:4px;">🔗 專屬 Gemini 對話連結</div>'
-        + '<div class="row" style="margin-bottom:8px;">'
-        + '<input type="url" id="note_url_' + idx + '" placeholder="貼上 https://google.com... 連結" value="' + (n.gemini_url || "") + '" style="font-size:13px;">'
-        + '<button class="btn btn-sm" style="background:var(--success);white-space:nowrap;" onclick="saveNoteMeta(' + idx + ')">儲存</button>'
-        + '</div>'
-        + '<div class="row" style="margin-bottom:10px;justify-content:flex-start;">'
-        + gemBtn
-        + '<button class="btn btn-sub btn-sm" onclick="copyNoteBundle(' + idx + ')">📋 複製全部筆記</button>'
-        + '</div>'
-        + '<div style="border-top:1px dashed var(--border);padding-top:8px;">'
-        + '<div class="muted" style="margin-bottom:6px;">📝 條列筆記紀錄</div>'
-        + '<div class="row" style="margin-bottom:6px;">'
-        + '<input type="text" id="note_add_' + idx + '" placeholder="新增一條筆記..." onkeydown="if(event.key===\'Enter\')addNoteEntry(' + idx + ')">'
-        + '<button class="btn btn-sm" style="width:auto;" onclick="addNoteEntry(' + idx + ')">加入</button>'
-        + '</div>'
-        + entriesHtml
-        + '</div></div>';
-    }
-
-    return '<div style="border-bottom:1px solid var(--border);padding:8px 0;">'
-      + '<div onclick="toggleNoteTopic(\'' + n.note_id + '\')" style="display:flex;justify-content:space-between;align-items:center;cursor:pointer;padding:4px 2px;">'
-      + '<div style="font-weight:700;font-size:15px;">' + arrow + ' 📁 ' + n.title + '</div>'
-      + '<span class="badge">' + count + ' 條</span>'
-      + '</div>'
-      + bodyHtml
-      + '</div>';
+  tabEl.innerHTML = list.map(n => {
+    const act = n.id === ACTIVE_NOTE_ID ? " active" : "";
+    return '<button type="button" class="pill' + act + '" onclick="selectNoteTopic(\'' + n.id.replace(/'/g, "\\'") + '\')">' + (n.title || "未命名") + '</button>';
   }).join("");
+
+  const cur = list.find(x => x.id === ACTIVE_NOTE_ID) || list[0];
+  const lines = cur.lines || [];
+  const gemBtn = cur.gemini_url
+    ? '<a href="' + cur.gemini_url.replace(/"/g, "&quot;") + '" target="_blank" class="btn btn-sub btn-sm" style="text-decoration:none;">✨ Gemini</a>'
+    : '<button type="button" class="btn btn-sub btn-sm" onclick="alert(\'請先在下方貼上此主題的專屬 Gemini 對話連結並儲存\')">✨ Gemini</button>';
+
+  const linesHtml = lines.length
+    ? lines.map((line, i) => {
+        const m = line.match(/^\[([^\]]+)\]\s*(.*)$/);
+        const dtPart = m ? m[1] : "";
+        const txtPart = m ? m[2] : line;
+        return '<div class="list-item" style="align-items:flex-start;gap:8px;">'
+          + (dtPart ? '<span class="badge" style="flex-shrink:0;margin-top:2px;font-family:monospace;">' + dtPart + '</span>' : '')
+          + '<div style="flex:1;min-width:0;font-size:13.5px;line-height:1.5;word-break:break-word;">' + txtPart + '</div>'
+          + '<div style="display:flex;gap:4px;flex-shrink:0;">'
+          + '<button type="button" class="icon-btn" style="padding:3px 6px;font-size:11px;" title="複製" onclick="copySingleNoteLine(' + i + ')">📋</button>'
+          + '<button type="button" class="icon-btn" style="padding:3px 6px;font-size:11px;" title="修改" onclick="openEditNoteLineModal(' + i + ')">✏️</button>'
+          + '<button type="button" class="icon-btn" style="padding:3px 6px;font-size:11px;color:var(--danger);" title="刪除" onclick="deleteNoteLine(' + i + ')">🗑️</button>'
+          + '</div></div>';
+      }).join("")
+    : '<div class="muted" style="padding:6px 0;">尚無條列筆記</div>';
+
+  bodyEl.innerHTML =
+    '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid var(--border);">'
+    + '<div style="display:flex;align-items:center;gap:6px;"><span style="font-size:16px;font-weight:800;">' + (cur.title || "") + '</span>'
+    + '<button type="button" class="icon-btn" style="padding:2px 7px;font-size:11px;" onclick="renameCurrentTopic()">✏️ 改名</button></div>'
+    + '<div style="display:flex;gap:6px;">' + gemBtn
+    + '<button type="button" class="btn btn-sm" onclick="copyFullTopicForAI()">📋 複製全部 (AI)</button></div>'
+    + '</div>'
+    + '<div style="margin-bottom:10px;">'
+    + '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">'
+    + '<span class="muted" style="font-weight:700;">📌 置頂重點 / 長期備忘</span>'
+    + '<div style="display:flex;gap:6px;">'
+    + '<button type="button" class="btn btn-sub btn-sm" style="padding:2px 8px;font-size:11px;" onclick="copyPinnedOnly()">📋 複製</button>'
+    + '<button type="button" class="btn btn-sm" style="padding:2px 8px;font-size:11px;background:var(--success);" onclick="saveNoteMeta()">💾 儲存</button>'
+    + '</div></div>'
+    + '<textarea id="notePinnedBox" oninput="autoGrowNoteBox(this)" placeholder="輸入此主題的長期重點、規則或常用資料..." style="min-height:60px;overflow-y:hidden;font-size:13px;line-height:1.55;">' + (cur.pinned || "") + '</textarea>'
+    + '</div>'
+    + '<div class="row" style="margin-bottom:12px;">'
+    + '<input type="text" id="noteUrlBox" value="' + (cur.gemini_url || "").replace(/"/g, "&quot;") + '" placeholder="貼上專屬 Gemini 對話連結 (https://...)">'
+    + '<button type="button" class="btn btn-sub btn-sm" style="white-space:nowrap;" onclick="saveNoteMeta()">儲存連結</button>'
+    + '</div>'
+    + '<div style="border-top:1px dashed var(--border);padding-top:10px;">'
+    + '<div class="muted" style="font-weight:700;margin-bottom:6px;">📝 條列筆記紀錄（' + lines.length + ' 條）</div>'
+    + '<div class="row">'
+    + '<input type="text" id="noteNewLineInput" placeholder="新增一條筆記..." onkeydown="if(event.key===\'Enter\')addNoteLine()">'
+    + '<button type="button" class="btn" style="width:auto;white-space:nowrap;" onclick="addNoteLine()">加入</button>'
+    + '</div>'
+    + '<div>' + linesHtml + '</div>'
+    + '</div>';
+
+  setTimeout(() => autoGrowNoteBox(document.getElementById("notePinnedBox")), 10);
 }
 '''
-# === END: notes_module.py (第 2 段 - 共用主題筆記前端 HTML 手風琴介面與 JS 邏輯) ===
-
+# === END: notes_module.py (第 4 段 - 編輯彈窗、左右分欄日期拍齊與頁面渲染 JS) ===
