@@ -518,7 +518,7 @@ textarea { resize: vertical; min-height: 76px; }
 # === END: ops_app.py (第 3 段 - HTML 頭部、綠色 Favicon 與雙主題 CSS 4 分頁版) ===
 
 
-# === START: ops_app.py (第 4 段 - 綠色頂部列、📷 影單識別、無捲軸預覽框與 4 分頁 HTML) ===
+# === START: ops_app.py (第 4 段 - 綠色頂部列、純圖示 📷 拍照 + 🖼️ 選圖與 4 分頁 HTML) ===
 OPS_HTML_BODY = EDIT_MODAL_HTML + r'''<body>
 
 <div id="pinMask" class="modal-mask">
@@ -580,9 +580,11 @@ OPS_HTML_BODY = EDIT_MODAL_HTML + r'''<body>
         </div>
         <button type="button" class="btn btn-sub btn-sm" onclick="clearSelectedPhoto()">移除圖片</button>
       </div>
-      <input type="file" id="receiptFileInput" accept="image/*" class="hidden" onchange="handlePhotoSelected(this)">
+      <input type="file" id="cameraFileInput" accept="image/*" capture="environment" class="hidden" onchange="handlePhotoSelected(this)">
+      <input type="file" id="galleryFileInput" accept="image/*" class="hidden" onchange="handlePhotoSelected(this)">
       <div class="row" style="margin-top:8px;">
-        <button type="button" class="btn btn-sub" style="width:auto;padding:10px 12px;" onclick="document.getElementById('receiptFileInput').click()">📷 單據</button>
+        <button type="button" class="btn btn-sub" style="width:auto;padding:10px 12px;font-size:16px;" title="即影拍照" onclick="document.getElementById('cameraFileInput').click()">📷</button>
+        <button type="button" class="btn btn-sub" style="width:auto;padding:10px 12px;font-size:16px;" title="選取相片" onclick="document.getElementById('galleryFileInput').click()">🖼️</button>
         <button class="btn" style="flex:1;" onclick="aiParseInput()">解析 / 查詢</button>
         <button class="btn btn-sub" onclick="clearPreviewBox()">清除</button>
       </div>
@@ -625,7 +627,8 @@ OPS_HTML_BODY = EDIT_MODAL_HTML + r'''<body>
   <button class="nav-btn" onclick="switchTab('notes', this)"><span class="ico">📂</span>Notes</button>
 </nav>
 '''
-# === END: ops_app.py (第 4 段 - 綠色頂部列、📷 影單識別、無捲軸預覽框與 4 分頁 HTML) ===
+# === END: ops_app.py (第 4 段 - 綠色頂部列、純圖示 📷 拍照 + 🖼️ 選圖與 4 分頁 HTML) ===
+
 
 
 # === START: ops_app.py (第 5 段 - 前端 JS 核心狀態、PIN 驗證、Tag 快捷與儀表板載入含 Notes) ===
