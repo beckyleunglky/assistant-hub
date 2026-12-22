@@ -777,7 +777,7 @@ async function refreshWatchlistQuotes() {
 
 
 # === START: quant_app.py (第 6B 段 - 獨立 System_Rules 四框編輯器與個股研究工作區 JS) ===
-QUANT_JS_MARKET += r'''
+QUANT_JS_CORE += r'''
 let ACTIVE_HUB_KEY = "BRAIN";
 
 function selectHubTab(key) {
