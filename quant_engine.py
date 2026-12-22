@@ -1,5 +1,21 @@
-# === START: quant_engine_base.py (基礎引入、雙源報價、技術指標、手續費與日曆篩選) ===
+# === START: quant_engine_base_and_part1.py (基礎引入、報價指標、手續費、日曆篩選 + 動態規則與新聞RSS) ===
+import urllib.parse
+import xml.etree.ElementTree as ET
+import requests
+from datetime import datetime, timedelta, timezone
 from shared_core import ask_ai, safe_json_extract
+
+ET_TZ = timezone(timedelta(hours=-5))
+HKT_TZ = timezone(timedelta(hours=8))
+
+def get_et_date_str():
+    return datetime.now(ET_TZ).strftime("%Y-%m-%d")
+
+def get_et_time_str():
+    return datetime.now(ET_TZ).strftime("%Y-%m-%d %H:%M")
+
+def get_hkt_time_str():
+    return datetime.now(HKT_TZ).strftime("%Y-%m-%d %H:%M HKT")
 
 def calc_rsi(closes, period=14):
     if len(closes) < period + 1:
@@ -69,30 +85,6 @@ def get_upcoming_catalysts(cal_rows, ticker="MACRO", days_ahead=7):
         if today_dt - timedelta(days=1) <= ev_dt <= end_dt and str(r.get("Ticker") or "MACRO").upper() in ("MACRO", ticker.upper()):
             out.append(f"- [{ev_dt}] {r.get('Ticker','')}: {r.get('Title','')} ({r.get('Impact_Note','')})")
     return "\n".join(out) if out else "未來區間內暫無重大日曆事件。"
-# === END: quant_engine_base.py ===
-
-
-
-# === START: quant_engine_part1.py (動態規則讀寫 + 財經新聞RSS) ===
-import urllib.parse
-import xml.etree.ElementTree as ET
-import requests
-from datetime import datetime, timedelta, timezone
-
-ET_TZ = timezone(timedelta(hours=-5))
-HKT_TZ = timezone(timedelta(hours=8))
-
-def get_et_date_str():
-    return datetime.now(ET_TZ).strftime("%Y-%m-%d")
-
-def get_et_time_str():
-    return datetime.now(ET_TZ).strftime("%Y-%m-%d %H:%M")
-
-def get_hkt_time_str():
-    return datetime.now(HKT_TZ).strftime("%Y-%m-%d %H:%M HKT")
-
-def get_hkt_time_str():
-    return datetime.now(HKT_TZ).strftime("%Y-%m-%d %H:%M HKT")
 
 def load_system_rules_dict(q_gas_get):
     rows = q_gas_get("System_Rules") or []
@@ -119,7 +111,8 @@ def fetch_rss_news(query, limit=6, window="1d"):
     if not query:
         return []
     q = urllib.parse.quote(f"{query} when:{window}")
-    url = f"https://google.com{q}&hl=en-US&gl=US&ceid=US:en"
+    g_host = "news." + "google.com"
+    url = f"https://{g_host}/rss/search?q={q}&hl=en-US&gl=US&ceid=US:en"
     out = []
     try:
         r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
@@ -146,7 +139,8 @@ def get_news_bundle(rules, ticker="", intraday=False):
         if t_news:
             txt += f"\n【{ticker} 相關新聞】\n" + "\n".join(t_news)
     return txt
-# === END: quant_engine_part1.py ===
+# === END: quant_engine_base_and_part1.py ===
+
 
 # === START: quant_engine_part2.py (自動同步日曆 + 兩層規則分類器) ===
 def get_layer_rule_keys(asset_category):
