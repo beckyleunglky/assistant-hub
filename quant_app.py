@@ -873,7 +873,7 @@ async function clearStockProjectChat(ticker) {
 
 
 # === START: quant_app.py (第 6C 段 - 個股獨立觀察視圖與研究筆記基地橫向膠囊渲染 JS) ===
-QUANT_JS_MARKET += r'''
+QUANT_JS_CORE += r'''
 function _renderStockHubView(ticker) {
   const q = QUOTE_CACHE[ticker];
   const qHtml = (q && q.ok)
