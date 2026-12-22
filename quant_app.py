@@ -777,9 +777,136 @@ async function refreshWatchlistQuotes() {
 '''
 # === END: quant_app.py (第 5 段 - 前端核心 JS：PIN 驗證、自動雙主題與 10 張表儀表板載入) ===
 
+# === START: quant_app.py (第 6A 段 - 補齊大市/黃金/日曆/觀察股渲染與分頁獨立第二層看板) ===
+QUANT_JS_CORE += r'''
+let CUR_MKT_SUB = "index";
+
+function _cleanDateStr(s) {
+  return String(s || "").slice(0, 10);
+}
+
+function _renderLogBubble(r) {
+  const dir = r.Pre_Pred_Dir || "待推演";
+  const pct = r.Pre_Pred_Pct || "";
+  const act = r.Post_Actual_Pct ? (' · 實際: <b>' + r.Post_Actual_Pct + '</b>') : '';
+  const post = r.Post_Analysis ? ('<div style="margin-top:4px;padding-top:4px;border-top:1px dashed var(--border);font-size:12px;">📌 收市覆盤：' + r.Post_Analysis + '</div>') : '';
+  const lesson = r.Reflection_Lesson ? ('<div class="muted" style="margin-top:2px;color:var(--primary);">💡 提煉教訓：' + r.Reflection_Lesson + '</div>') : '';
+  return '<div class="list-item"><div style="flex:1;">'
+    + '<div style="font-weight:800;font-size:13px;">' + _cleanDateStr(r.Date) + ' <span class="badge">' + (r.Category || r.Ticker || "") + '</span> ' + dir + ' ' + pct + act + '</div>'
+    + '<div class="muted" style="margin-top:3px;line-height:1.45;">' + (r.Pre_Analysis || "") + '</div>'
+    + post + lesson + '</div></div>';
+}
+
+function renderMarketLogs() {
+  const logs = DASH_DATA.market_logs || [];
+  const idxLogs = logs.filter(r => String(r.Category || "").toUpperCase() !== "GOLD");
+  const goldLogs = logs.filter(r => String(r.Category || "").toUpperCase() === "GOLD");
+  const cnt = document.getElementById("mktLogCount");
+  if (cnt) cnt.textContent = idxLogs.length + " 筆";
+  const idxBox = document.getElementById("marketLogList");
+  if (idxBox) idxBox.innerHTML = idxLogs.length ? idxLogs.slice(0, 20).map(_renderLogBubble).join("") : '<div class="muted">暫無大市預測紀錄</div>';
+  const gBox = document.getElementById("goldLogList");
+  if (gBox) gBox.innerHTML = goldLogs.length ? goldLogs.slice(0, 20).map(_renderLogBubble).join("") : '<div class="muted">暫無黃金預測紀錄</div>';
+}
+
+function renderCatalysts() {
+  const list = DASH_DATA.catalysts || [];
+  const box = document.getElementById("catalystList");
+  if (!box) return;
+  if (!list.length) {
+    box.innerHTML = '<div class="muted">暫無重要日曆事件，可按上方「🌐 Online 同步日曆」自動抓取</div>';
+    return;
+  }
+  box.innerHTML = list.map(c =>
+    '<div class="list-item"><div style="flex:1;">'
+    + '<div style="font-weight:800;font-size:13.5px;">' + _cleanDateStr(c.Date) + ' <span class="badge">' + (c.Ticker || "MACRO") + '</span> ' + (c.Title || "") + '</div>'
+    + '<div class="muted" style="margin-top:2px;">' + (c.Event_Type || "") + (c.Impact_Note ? ' · ' + c.Impact_Note : '') + '</div>'
+    + '</div><button class="icon-btn" style="padding:3px 7px;font-size:11px;color:var(--danger);" onclick="deleteCatalyst(\'' + (c.row_id || "") + '\')">刪除</button></div>'
+  ).join("");
+}
+
+function renderWatchlist() {
+  const list = DASH_DATA.watchlist || [];
+  const box = document.getElementById("watchlistBox");
+  if (!box) return;
+  if (!list.length) {
+    box.innerHTML = '<div class="muted">觀察股清單為空，請在上方輸入代碼加入</div>';
+    return;
+  }
+  box.innerHTML = list.map(w => {
+    const tk = String(w.Ticker || "").toUpperCase();
+    const q = QUOTE_CACHE[tk];
+    const qLine = (q && q.ok)
+      ? ('$' + q.price + ' (' + (q.change_pct >= 0 ? '+' : '') + q.change_pct + '%) · RSI:' + (q.rsi14 ?? '-'))
+      : '點擊「刷新全部報價」取得即時數據';
+    return '<div class="list-item"><div style="flex:1;" onclick="switchTab(\'notes\', document.querySelectorAll(\'.nav-btn\')[3]); selectHubTab(\'STK:' + tk + '\');">'
+      + '<div style="font-weight:800;font-size:14.5px;cursor:pointer;">' + tk + ' <span class="badge">' + (w.Asset_Type || "STOCK") + '</span></div>'
+      + '<div class="muted" style="margin-top:2px;">' + qLine + '</div>'
+      + '</div><button class="icon-btn" style="padding:3px 7px;font-size:11px;color:var(--danger);" onclick="deleteWatchTicker(\'' + (w.row_id || "") + '\')">移除</button></div>';
+  }).join("");
+}
+
+async function syncOnlineCalendar() {
+  setSync("同步日曆中...");
+  const res = await fetch(BASE_PATH + "/api/calendar", {
+    method: "POST", headers: apiHeaders(), body: JSON.stringify({ sub_action: "sync_online" })
+  });
+  const out = await res.json();
+  await loadDash(true);
+  if (out.status_msg) alert(out.status_msg);
+}
+
+async function addCatalystEvent() {
+  const title = document.getElementById("calTitleInput").value.trim();
+  if (!title) return alert("請輸入事件標題");
+  setSync("新增日曆...");
+  await fetch(BASE_PATH + "/api/calendar", {
+    method: "POST", headers: apiHeaders(),
+    body: JSON.stringify({
+      sub_action: "add",
+      date: document.getElementById("calDateInput").value,
+      ticker: document.getElementById("calTickerInput").value.trim() || "MACRO",
+      event_type: document.getElementById("calTypeInput").value.trim() || "事件",
+      title, impact_note: document.getElementById("calImpactInput").value.trim()
+    })
+  });
+  ["calTitleInput", "calImpactInput"].forEach(id => { const el = document.getElementById(id); if (el) el.value = ""; });
+  await loadDash(true);
+}
+
+async function deleteCatalyst(rowId) {
+  if (!confirm("刪除此日曆事件？")) return;
+  await fetch(BASE_PATH + "/api/calendar", { method: "POST", headers: apiHeaders(), body: JSON.stringify({ sub_action: "delete", row_id: rowId }) });
+  await loadDash(true);
+}
+
+async function addWatchTicker() {
+  const inp = document.getElementById("newWatchTicker");
+  const tk = (inp ? inp.value : "").trim().toUpperCase();
+  if (!tk) return;
+  setSync("加入觀察股...");
+  await fetch(BASE_PATH + "/api/watchlist", { method: "POST", headers: apiHeaders(), body: JSON.stringify({ sub_action: "add", ticker: tk }) });
+  if (inp) inp.value = "";
+  await loadDash(true);
+}
+
+async function deleteWatchTicker(rowId) {
+  if (!confirm("從觀察股清單移除？")) return;
+  await fetch(BASE_PATH + "/api/watchlist", { method: "POST", headers: apiHeaders(), body: JSON.stringify({ sub_action: "delete", row_id: rowId }) });
+  await loadDash(true);
+}
+
+async function triggerManualPred(ticker, is30d) {
+  setSync("AI 推演中...");
+  const q = ticker ? ("?mode=pre&ticker=" + encodeURIComponent(ticker)) : "?mode=pre";
+  await fetch(BASE_PATH + "/api/cron" + q, { method: "POST", headers: apiHeaders() });
+  await loadDash(true);
+}
+'''
+# === END: quant_app.py (第 6A 段 - 補齊大市/黃金/日曆/觀察股渲染與分頁獨立第二層看板) ===
 
 
-# === START: quant_app.py (第 6B 段 - 獨立 System_Rules 四框編輯器與個股研究工作區 JS) ===
+# === START: quant_app.py (第 6B 段 - 分頁獨立第二層實戰鐵律看板與動態規則編輯器) ===
 QUANT_JS_CORE += r'''
 let ACTIVE_HUB_KEY = "BRAIN";
 
@@ -793,22 +920,49 @@ function toggleBannerBody() {
   if (el) el.style.display = (el.style.display === "none") ? "block" : "none";
 }
 
+function switchMktSub(sub, btn) {
+  CUR_MKT_SUB = sub;
+  document.querySelectorAll("#mktSubTabs .pill").forEach(p => p.classList.remove("active"));
+  if (btn) btn.classList.add("active");
+  ["index", "gold", "cal", "stock"].forEach(k => {
+    const el = document.getElementById("sub-" + k);
+    if (el) el.classList.toggle("hidden", k !== sub);
+  });
+  renderTwoLayerBanner();
+}
+
 function renderTwoLayerBanner() {
   const sr = DASH_DATA.system_rules || {};
+  const banner = document.getElementById("liveRulesBanner");
+  const calBar = document.getElementById("calSyncStatusBar");
+  if (calBar) calBar.textContent = "🕒 同步狀態：" + (sr.CAL_SYNC_STATUS || "等待開市前自動同步");
+  if (!banner) return;
+
+  if (CUR_MKT_SUB === "cal") {
+    banner.classList.add("hidden");
+    return;
+  }
+  banner.classList.remove("hidden");
+
   const ts = sr.RULES_LAST_UPDATED || "尚未更新";
   const b1 = document.getElementById("rulesLastUpdatedBadge");
   if (b1) b1.textContent = "🕒 Last Updated: " + ts;
+
   const l1 = document.getElementById("bannerL1Text");
-  const l2 = document.getElementById("bannerL2Text");
   if (l1) l1.textContent = sr.L1_GLOBAL_1D || "暫無第一層全域鐵律（請於研究筆記➔閉環規則設定）";
+
+  const l2 = document.getElementById("bannerL2Text");
   if (l2) {
-    l2.textContent =
-      "• [大市] " + (sr.L2_INDEX_1D || "暫無") + "\n" +
-      "• [黃金] " + (sr.L2_GOLD_1D || "暫無") + "\n" +
-      "• [個股] " + (sr.L2_STOCK_1D || "暫無");
+    const mapBySub = {
+      index: ["第二層：美股大市專屬 (SPY/QQQ)", sr.L2_INDEX_1D],
+      gold: ["第二層：黃金專屬 (GC=F)", sr.L2_GOLD_1D],
+      stock: ["第二層：個股專屬 (Watchlist)", sr.L2_STOCK_1D]
+    };
+    const [label, content] = mapBySub[CUR_MKT_SUB] || mapBySub.index;
+    const badgeEl = l2.previousElementSibling;
+    if (badgeEl) badgeEl.textContent = label;
+    l2.textContent = content || "暫無此分類專屬鐵律（收市覆盤後自動累積或手動設定）";
   }
-  const calBar = document.getElementById("calSyncStatusBar");
-  if (calBar) calBar.textContent = "🕒 同步狀態：" + (sr.CAL_SYNC_STATUS || "等待開市前自動同步");
 }
 
 function onSelectRuleKey() {
@@ -857,8 +1011,6 @@ function _renderBrainView() {
     + '<button class="btn" style="width:100%;background:var(--success);" onclick="saveQuantRules()">💾 儲存此項規則至 Google Sheet</button>';
 }
 
-
-
 async function clearStockProjectChat(ticker) {
   const proj = (DASH_DATA.projects || []).find(p => String(p.Ticker || "").toUpperCase() === ticker);
   if (!proj || !confirm("確定清空 " + ticker + " 的對話紀錄？")) return;
@@ -871,7 +1023,7 @@ async function clearStockProjectChat(ticker) {
   await loadDash(true);
 }
 '''
-# === END: quant_app.py (第 6B 段 - 獨立 System_Rules 四框編輯器與個股研究工作區 JS) ===
+# === END: quant_app.py (第 6B 段 - 分頁獨立第二層實戰鐵律看板與動態規則編輯器) ===
 
 
 
