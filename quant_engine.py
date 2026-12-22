@@ -1,3 +1,78 @@
+# === START: quant_engine_base.py (基礎引入、雙源報價、技術指標、手續費與日曆篩選) ===
+from shared_core import ask_ai, safe_json_extract
+
+def calc_rsi(closes, period=14):
+    if len(closes) < period + 1:
+        return None
+    gains = [max(closes[i] - closes[i - 1], 0.0) for i in range(1, len(closes))]
+    losses = [max(closes[i - 1] - closes[i], 0.0) for i in range(1, len(closes))]
+    ag, al = sum(gains[:period]) / period, sum(losses[:period]) / period
+    for i in range(period, len(gains)):
+        ag = (ag * (period - 1) + gains[i]) / period
+        al = (al * (period - 1) + losses[i]) / period
+    return 100.0 if al == 0 else round(100.0 - (100.0 / (1.0 + ag / al)), 2)
+
+def fetch_quote_and_technicals(ticker):
+    t = str(ticker or "").strip().upper()
+    if not t:
+        return {"ok": False, "ticker": t, "error": "Empty ticker"}
+    closes, cur_p, prev_p = [], None, None
+    try:
+        y_host = "query1.finance." + "yahoo.com"
+        res = requests.get(f"https://{y_host}/v8/finance/chart/{t}?range=1y&interval=1d", headers={"User-Agent": "Mozilla/5.0"}, timeout=12).json()
+        r0 = (res.get("chart", {}).get("result") or [{}])[0]
+        meta = r0.get("meta", {})
+        cur_p = meta.get("regularMarketPrice")
+        prev_p = meta.get("chartPreviousClose") or meta.get("previousClose")
+        raw_c = (r0.get("indicators", {}).get("quote") or [{}])[0].get("close", [])
+        closes = [float(c) for c in raw_c if c is not None]
+    except Exception:
+        pass
+    if cur_p is None and closes:
+        cur_p = closes[-1]
+    if prev_p is None:
+        prev_p = closes[-2] if len(closes) >= 2 else cur_p
+    if cur_p is None:
+        return {"ok": False, "ticker": t, "error": "無法取得報價"}
+    cur_p, prev_p = round(float(cur_p), 2), round(float(prev_p), 2)
+    chg = round(((cur_p - prev_p) / prev_p) * 100, 2) if prev_p else 0.0
+    ma20 = round(sum(closes[-20:]) / len(closes[-20:]), 2) if len(closes) >= 5 else cur_p
+    ma50 = round(sum(closes[-50:]) / len(closes[-50:]), 2) if len(closes) >= 10 else ma20
+    ma200 = round(sum(closes[-200:]) / len(closes[-200:]), 2) if len(closes) >= 30 else ma50
+    lo30, hi30 = (round(min(closes[-22:]), 2), round(max(closes[-22:]), 2)) if closes else (cur_p, cur_p)
+    return {
+        "ok": True, "ticker": t, "price": cur_p, "prev_close": prev_p, "change_pct": chg,
+        "ma20": ma20, "ma50": ma50, "ma200": ma200, "range_30d": f"${lo30}-${hi30}", "rsi14": calc_rsi(closes, 14)
+    }
+
+def calc_us_trade_fee(broker, asset_type, action, qty, price):
+    b = str(broker or "Futu").strip().lower()
+    atype, act = str(asset_type or "STOCK").upper(), str(action or "BUY").upper()
+    q, p = abs(float(qty or 0)), abs(float(price or 0))
+    if q <= 0 or "firstrade" in b or b == "ft":
+        return 0.0
+    if atype == "OPTION":
+        return round(max(0.99, 0.65 * q) + 0.30 * q + 0.03 * q + (0.002 * q if act in ("SELL", "STO", "STC") else 0.0), 2)
+    sec = round(q * p * 0.0000278, 2) if act == "SELL" else 0.0
+    taf = min(8.30, round(0.000166 * q, 2)) if act == "SELL" else 0.0
+    return round(max(0.99, 0.0049 * q) + max(1.00, 0.005 * q) + sec + taf, 2)
+
+def get_upcoming_catalysts(cal_rows, ticker="MACRO", days_ahead=7):
+    today_dt = datetime.now(ET_TZ).date()
+    end_dt = today_dt + timedelta(days=days_ahead)
+    out = []
+    for r in (cal_rows or []):
+        try:
+            ev_dt = datetime.strptime(str(r.get("Date") or "")[:10], "%Y-%m-%d").date()
+        except Exception:
+            continue
+        if today_dt - timedelta(days=1) <= ev_dt <= end_dt and str(r.get("Ticker") or "MACRO").upper() in ("MACRO", ticker.upper()):
+            out.append(f"- [{ev_dt}] {r.get('Ticker','')}: {r.get('Title','')} ({r.get('Impact_Note','')})")
+    return "\n".join(out) if out else "未來區間內暫無重大日曆事件。"
+# === END: quant_engine_base.py ===
+
+
+
 # === START: quant_engine_part1.py (動態規則讀寫 + 財經新聞RSS) ===
 import urllib.parse
 import xml.etree.ElementTree as ET
