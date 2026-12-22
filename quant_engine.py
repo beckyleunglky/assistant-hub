@@ -10,6 +10,12 @@ HKT_TZ = timezone(timedelta(hours=8))
 def get_et_date_str():
     return datetime.now(ET_TZ).strftime("%Y-%m-%d")
 
+def get_et_time_str():
+    return datetime.now(ET_TZ).strftime("%Y-%m-%d %H:%M")
+
+def get_hkt_time_str():
+    return datetime.now(HKT_TZ).strftime("%Y-%m-%d %H:%M HKT")
+
 def get_hkt_time_str():
     return datetime.now(HKT_TZ).strftime("%Y-%m-%d %H:%M HKT")
 
