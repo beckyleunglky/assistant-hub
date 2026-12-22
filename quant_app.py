@@ -15,15 +15,11 @@ from shared_core import (
     get_hk_date_str,
 )
 from quant_engine import (
-    load_system_rules,
-    save_system_rule,
-    sync_online_catalysts,
-    get_et_date_str,
-    get_et_time_str,
-    fetch_quote_and_technicals,
-    calc_us_trade_fee,
-    run_pre_market_cycle,
-    run_post_market_cycle,
+    get_et_date_str, get_et_time_str, get_hkt_time_str,
+    fetch_quote_and_technicals, calc_us_trade_fee,
+    load_system_rules_dict, save_system_rule_item,
+    sync_online_calendar_engine, run_pre_market_prediction,
+    run_post_market_reflection, run_quant_cron
 )
 
 quant_bp = Blueprint("quant", __name__)
@@ -164,11 +160,28 @@ def quant_manifest():
     }
     return Response(json.dumps(manifest, ensure_ascii=False), mimetype="application/manifest+json")
 
-@quant_bp.route("/api/auth", methods=["POST"])
-def quant_auth():
-    if _check_quant_pin(request):
-        return jsonify({"ok": True})
-    return jsonify({"ok": False, "error": "PIN 碼錯誤"}), 401
+
+@quant_bp.route("/api/rules", methods=["POST"])
+def api_quant_rules():
+    if not is_q_auth():
+        return jsonify({"status": "error", "message": "Unauthorized"}), 401
+    body = request.json or {}
+    updates = body.get("rules") if isinstance(body.get("rules"), dict) else {}
+    if not updates:
+        return jsonify({"status": "error", "message": "無有效更新欄位"})
+    for k, v in updates.items():
+        if str(k).strip():
+            save_system_rule_item(q_gas_get, q_gas_post, str(k).strip(), str(v).strip(), bump_ts=True)
+    rules, _ = load_system_rules_dict(q_gas_get)
+    return jsonify({"status": "success", "rules": rules})
+
+@quant_bp.route("/api/calendar/sync", methods=["POST"])
+def api_quant_cal_sync():
+    if not is_q_auth():
+        return jsonify({"status": "error", "message": "Unauthorized"}), 401
+    res = sync_online_calendar_engine(q_gas_get, q_gas_post, trigger_label="手動點擊同步")
+    return jsonify({"status": "success", "added": res.get("added", 0), "status_msg": res.get("status_msg", "")})
+
 
 @quant_bp.route("/api/dash", methods=["GET"])
 def quant_dash():
@@ -654,6 +667,25 @@ QUANT_HTML_BODY = r'''<body>
 
 <div class="container">
   <div id="page-market" class="page active">
+
+<div id="page-market" class="page active">
+  <div id="liveRulesBanner" class="card" style="border-left:4px solid var(--primary);margin-bottom:10px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;cursor:pointer;" onclick="toggleBannerBody()">
+      <strong style="font-size:13.5px;">📜 AI 最新實戰鐵律（兩層累積）</strong>
+      <span id="rulesLastUpdatedBadge" class="muted" style="color:var(--primary);font-weight:700;">🕒 Last Updated: 載入中...</span>
+    </div>
+    <div id="liveRulesBody" style="margin-top:8px;font-size:12px;line-height:1.55;">
+      <div style="margin-bottom:6px;">
+        <span class="badge">第一層：全域 Apply For All</span>
+        <div id="bannerL1Text" style="margin-top:3px;white-space:pre-line;">載入中...</div>
+      </div>
+      <div>
+        <span class="badge" style="background:rgba(16,185,129,0.15);color:var(--success);">第二層：分類專屬（大市 / 黃金 / 個股）</span>
+        <div id="bannerL2Text" style="margin-top:3px;white-space:pre-line;">載入中...</div>
+      </div>
+    </div>
+  </div>
+  
     <div class="pill-group" id="mktSubTabs">
       <button type="button" class="pill active" onclick="switchMktSub('index', this)">大市走勢</button>
       <button type="button" class="pill" onclick="switchMktSub('gold', this)">金價走勢</button>
@@ -692,6 +724,10 @@ QUANT_HTML_BODY = r'''<body>
     <div id="sub-cal" class="hidden">
       <div class="card">
         <div class="card-title">
+        <div id="calSyncStatusBar" class="muted" style="padding:7px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--border);margin-bottom:10px;">
+  🕒 同步狀態：讀取中...
+        </div>
+
           <span>📅 重要日曆（財報 / 議息 / CPI）</span>
           <button class="btn btn-sm" onclick="syncOnlineCalendar()">🌐 Online 同步日曆</button>
         </div>
@@ -879,6 +915,7 @@ async function loadDash(force = false) {
       system_rules: data.system_rules || {},
       notes: data.notes || []
     };
+    renderTwoLayerBanner();
     renderMarketLogs();
     renderCatalysts();
     renderWatchlist();
@@ -1136,74 +1173,76 @@ function selectHubTab(key) {
   renderUnifiedHub();
 }
 
+function toggleBannerBody() {
+  const el = document.getElementById("liveRulesBody");
+  if (el) el.style.display = (el.style.display === "none") ? "block" : "none";
+}
+
+function renderTwoLayerBanner() {
+  const sr = DASH_DATA.system_rules || {};
+  const ts = sr.RULES_LAST_UPDATED || "尚未更新";
+  const b1 = document.getElementById("rulesLastUpdatedBadge");
+  if (b1) b1.textContent = "🕒 Last Updated: " + ts;
+  const l1 = document.getElementById("bannerL1Text");
+  const l2 = document.getElementById("bannerL2Text");
+  if (l1) l1.textContent = sr.L1_GLOBAL_1D || "暫無第一層全域鐵律（請於研究筆記➔閉環規則設定）";
+  if (l2) {
+    l2.textContent =
+      "• [大市] " + (sr.L2_INDEX_1D || "暫無") + "\n" +
+      "• [黃金] " + (sr.L2_GOLD_1D || "暫無") + "\n" +
+      "• [個股] " + (sr.L2_STOCK_1D || "暫無");
+  }
+  const calBar = document.getElementById("calSyncStatusBar");
+  if (calBar) calBar.textContent = "🕒 同步狀態：" + (sr.CAL_SYNC_STATUS || "等待開市前自動同步");
+}
+
+function onSelectRuleKey() {
+  const sel = document.getElementById("ruleKeySelector");
+  const ta = document.getElementById("ruleValueTextarea");
+  if (sel && ta) ta.value = (DASH_DATA.system_rules || {})[sel.value] || "";
+}
+
 async function saveQuantRules() {
-  const payload = {
-    PRE_RULES: (document.getElementById("sr_PRE_RULES") || {}).value || "",
-    POST_RULES: (document.getElementById("sr_POST_RULES") || {}).value || "",
-    GLOBAL_LESSON_1D: (document.getElementById("sr_GLOBAL_LESSON_1D") || {}).value || "",
-    GLOBAL_LESSON_30D: (document.getElementById("sr_GLOBAL_LESSON_30D") || {}).value || ""
-  };
+  const sel = document.getElementById("ruleKeySelector");
+  const ta = document.getElementById("ruleValueTextarea");
+  if (!sel || !ta) return;
   setSync("儲存系統規則...");
   await fetch(BASE_PATH + "/api/rules", {
     method: "POST",
     headers: apiHeaders(),
-    body: JSON.stringify(payload)
+    body: JSON.stringify({ rules: { [sel.value]: ta.value } })
   });
   await loadDash(true);
 }
 
 function _renderBrainView() {
   const sr = DASH_DATA.system_rules || {};
-  return '<div style="padding:10px;border-radius:10px;background:var(--bg);border:1px solid var(--border);margin-bottom:10px;font-size:12.5px;line-height:1.6;">'
-    + '<div style="font-weight:800;margin-bottom:4px;">🔄 遞歸累積自我學習閉環（獨立儲存於 System_Rules 分頁）：</div>'
-    + '1️⃣ <b>開市前 (Pre)</b>：讀取【開市前準則】＋【未來 7/30 日重要日曆】＋【全域累積鐵律】，結合技術指標推演方向與幅度。<br>'
-    + '2️⃣ <b>收市後 (Post)</b>：結合【收市覆盤準則】與當日日曆事件，將新發現融合更新進【全域累積鐵律】（Apply For All）。'
-    + '</div>'
-    + '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">'
-    + '<span style="font-weight:800;font-size:13.5px;">⚙️ 可隨時調整的 AI 思考與累積鐵律</span>'
-    + '<button class="btn btn-sm" style="background:var(--success);" onclick="saveQuantRules()">💾 儲存全部規則</button>'
-    + '</div>'
-    + '<div style="margin-bottom:8px;"><div class="muted" style="font-weight:700;margin-bottom:3px;">📈 開市前思考準則 (PRE_RULES)</div>'
-    + '<textarea id="sr_PRE_RULES" style="min-height:76px;font-size:12.5px;line-height:1.5;">' + (sr.PRE_RULES || "") + '</textarea></div>'
-    + '<div style="margin-bottom:8px;"><div class="muted" style="font-weight:700;margin-bottom:3px;">🔔 收市後覆盤準則 (POST_RULES)</div>'
-    + '<textarea id="sr_POST_RULES" style="min-height:66px;font-size:12.5px;line-height:1.5;">' + (sr.POST_RULES || "") + '</textarea></div>'
-    + '<div style="margin-bottom:8px;"><div class="muted" style="font-weight:700;margin-bottom:3px;">💡 全域 1D 即日累積鐵律（Apply For All，AI 每日自動融合更新）</div>'
-    + '<textarea id="sr_GLOBAL_LESSON_1D" style="min-height:80px;font-size:12.5px;line-height:1.5;">' + (sr.GLOBAL_LESSON_1D || "") + '</textarea></div>'
-    + '<div><div class="muted" style="font-weight:700;margin-bottom:3px;">📅 全域 30D 波段累積鐵律（Apply For All，到期自動融合更新）</div>'
-    + '<textarea id="sr_GLOBAL_LESSON_30D" style="min-height:80px;font-size:12.5px;line-height:1.5;">' + (sr.GLOBAL_LESSON_30D || "") + '</textarea></div>';
+  const curKey = (document.getElementById("ruleKeySelector") || {}).value || "L1_GLOBAL_1D";
+  const opts = [
+    ["L1_GLOBAL_1D", "第一層：全域鐵律 - 1D 即日 (Apply For All)"],
+    ["L1_GLOBAL_30D", "第一層：全域鐵律 - 30D 波段 (Apply For All)"],
+    ["L2_INDEX_1D", "第二層：美股大市專屬 - 1D (SPY/QQQ)"],
+    ["L2_INDEX_30D", "第二層：美股大市專屬 - 30D (SPY/QQQ)"],
+    ["L2_GOLD_1D", "第二層：黃金專屬 - 1D (GC=F)"],
+    ["L2_GOLD_30D", "第二層：黃金專屬 - 30D (GC=F)"],
+    ["L2_STOCK_1D", "第二層：個股專屬 - 1D (Watchlist)"],
+    ["L2_STOCK_30D", "第二層：個股專屬 - 30D (Watchlist)"],
+    ["NEWS_KEYWORDS", "參數：每日環球新聞抓取關鍵字 (逗號分隔)"],
+    ["UPDATE_THRESHOLD", "參數：收市覆盤修改鐵律誤差門檻 (%)"],
+    ["MAX_RULES_PER_LAYER", "參數：每層累積鐵律最大保留條數"],
+    ["PRE_RULES", "指令：開市前推演執行指示 (PRE_RULES)"],
+    ["POST_RULES", "指令：收市三維覆盤執行指示 (POST_RULES)"]
+  ].map(([k, label]) => '<option value="' + k + '"' + (k === curKey ? ' selected' : '') + '>' + label + '</option>').join("");
+
+  return '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">'
+    + '<span style="font-weight:800;font-size:13.5px;">🧠 兩層動態規則庫（App 隨時改）</span>'
+    + '<span class="muted">🕒 ' + (sr.RULES_LAST_UPDATED || "尚未更新") + '</span></div>'
+    + '<select id="ruleKeySelector" onchange="onSelectRuleKey()" style="margin-bottom:8px;">' + opts + '</select>'
+    + '<textarea id="ruleValueTextarea" style="min-height:110px;font-size:12.5px;line-height:1.55;margin-bottom:8px;">' + (sr[curKey] || "") + '</textarea>'
+    + '<button class="btn" style="width:100%;background:var(--success);" onclick="saveQuantRules()">💾 儲存此項規則至 Google Sheet</button>';
 }
 
-async function ensureAndChatStock(ticker, muteSummary = false) {
-  let proj = (DASH_DATA.projects || []).find(p => String(p.Ticker || "").toUpperCase() === ticker);
-  if (!proj) {
-    setSync("初始化工作區...");
-    const cRes = await fetch(BASE_PATH + "/api/project", {
-      method: "POST",
-      headers: apiHeaders(),
-      body: JSON.stringify({ sub_action: "create", ticker, title: ticker + " 專屬研究" })
-    });
-    const cOut = await cRes.json();
-    proj = { Project_ID: cOut.project_id, Ticker: ticker, Persona: "" };
-  }
-  const inp = document.getElementById("stkChatInput");
-  const msg = muteSummary ? ("請總結目前對 " + ticker + " 的 3 個最核心結論") : (inp ? inp.value.trim() : "");
-  if (!msg) return alert("請輸入問題");
-  if (inp && !muteSummary) inp.value = "";
-  setSync("AI 分析中...");
-  await fetch(BASE_PATH + "/api/project", {
-    method: "POST",
-    headers: apiHeaders(),
-    body: JSON.stringify({
-      sub_action: "chat",
-      project_id: proj.Project_ID,
-      ticker,
-      persona: proj.Persona || "",
-      message: msg,
-      mute_summary: muteSummary
-    })
-  });
-  await loadDash(true);
-}
+
 
 async function clearStockProjectChat(ticker) {
   const proj = (DASH_DATA.projects || []).find(p => String(p.Ticker || "").toUpperCase() === ticker);
