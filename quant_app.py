@@ -1,5 +1,6 @@
 # === START: quant_app.py (第 1 段 - 藍圖、PIN 驗證、暖焦糖金 PNG 圖示、SW 與並行讀取 10 張表儀表板) ===
 import os
+import time
 import json
 import zlib
 import struct
@@ -13,6 +14,7 @@ from shared_core import (
     ask_ai,
     safe_json_extract,
     get_hk_date_str,
+    NOTES_JS_LOGIC,
 )
 from quant_engine import (
     get_et_date_str, get_et_time_str, get_hkt_time_str,
@@ -160,28 +162,21 @@ def quant_manifest():
     }
     return Response(json.dumps(manifest, ensure_ascii=False), mimetype="application/manifest+json")
 
+@quant_bp.route("/api/auth", methods=["POST"])
+def quant_auth():
+    if _check_quant_pin(request):
+        return jsonify({"ok": True})
+    return jsonify({"ok": False, "error": "PIN 碼錯誤"}), 401
 
-@quant_bp.route("/api/rules", methods=["POST"])
-def api_quant_rules():
-    if not is_q_auth():
-        return jsonify({"status": "error", "message": "Unauthorized"}), 401
-    body = request.json or {}
-    updates = body.get("rules") if isinstance(body.get("rules"), dict) else {}
-    if not updates:
-        return jsonify({"status": "error", "message": "無有效更新欄位"})
-    for k, v in updates.items():
-        if str(k).strip():
-            save_system_rule_item(q_gas_get, q_gas_post, str(k).strip(), str(v).strip(), bump_ts=True)
-    rules, _ = load_system_rules_dict(q_gas_get)
-    return jsonify({"status": "success", "rules": rules})
-
-@quant_bp.route("/api/calendar/sync", methods=["POST"])
-def api_quant_cal_sync():
-    if not is_q_auth():
-        return jsonify({"status": "error", "message": "Unauthorized"}), 401
-    res = sync_online_calendar_engine(q_gas_get, q_gas_post, trigger_label="手動點擊同步")
-    return jsonify({"status": "success", "added": res.get("added", 0), "status_msg": res.get("status_msg", "")})
-
+@quant_bp.route("/api/quotes", methods=["POST"])
+def quant_quotes():
+    if not _check_quant_pin(request):
+        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+    body = request.get_json(silent=True) or {}
+    tks = [str(t).strip().upper() for t in (body.get("tickers") or []) if str(t).strip()]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        res_map = dict(zip(tks, pool.map(fetch_quote_and_technicals, tks)))
+    return jsonify({"ok": True, "quotes": res_map})
 
 @quant_bp.route("/api/dash", methods=["GET"])
 def quant_dash():
@@ -199,17 +194,7 @@ def quant_dash():
             futures = {s: pool.submit(q_gas_get, s) for s in target_sheets}
             sheets = {s: f.result() for s, f in futures.items()}
 
-        rules_map = {
-            "PRE_RULES": "", "POST_RULES": "",
-            "GLOBAL_LESSON_1D": "", "GLOBAL_LESSON_30D": ""
-        }
-        from quant_engine import DEFAULT_RULES_MAP
-        rules_map.update(DEFAULT_RULES_MAP)
-        for r in sheets["System_Rules"]:
-            k = str(r.get("Rule_Key") or "").strip()
-            v = str(r.get("Rule_Value") or "").strip()
-            if k in rules_map and v:
-                rules_map[k] = v
+        rules_map, _ = load_system_rules_dict(q_gas_get)
 
         return jsonify({
             "ok": True,
@@ -227,7 +212,6 @@ def quant_dash():
     except Exception as e:
         return jsonify({"ok": False, "error": str(e), "trace": traceback.format_exc()[-400:]}), 500
 # === END: quant_app.py (第 1 段 - 藍圖、PIN 驗證、暖焦糖金 PNG 圖示、SW 與並行讀取 10 張表儀表板) ===
-
 
 
 
@@ -316,7 +300,27 @@ def sync_online_catalysts(q_gas_get, q_gas_post):
 # === END: quant_engine.py (第 2A 段 - 獨立 System_Rules 讀寫與自動 Online 抓取日曆助手) ===
 
 
-# === START: quant_app.py (第 2B 段 - 交易、Online 同步日曆、System_Rules 儲存、Notes 與 Cron API) ===
+# === START: quant_app.py (第 2B 段 - 觀察股、交易、Online 同步日曆、兩層 System_Rules、Notes 與 Cron API) ===
+@quant_bp.route("/api/watchlist", methods=["POST"])
+def quant_watchlist():
+    if not _check_quant_pin(request):
+        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+    body = request.get_json(silent=True) or {}
+    sub = str(body.get("sub_action") or "add").strip()
+    if sub == "delete":
+        row_id = str(body.get("row_id") or "")
+        if ":" in row_id:
+            q_gas_post({"sheet": "Watchlist", "action": "delete", "row": int(row_id.split(":", 1)[1])})
+        return jsonify({"ok": True})
+    tk = str(body.get("ticker") or "").strip().upper()
+    if not tk:
+        return jsonify({"ok": False, "error": "請輸入標的代碼"}), 400
+    q_gas_post({"sheet": "Watchlist", "action": "append", "data": {
+        "Ticker": tk, "Asset_Type": str(body.get("asset_type") or "STOCK").upper(),
+        "Added_Date": str(body.get("client_date") or get_et_date_str())
+    }})
+    return jsonify({"ok": True})
+
 @quant_bp.route("/api/trade", methods=["POST"])
 def quant_trade():
     if not _check_quant_pin(request):
@@ -370,7 +374,7 @@ def quant_calendar():
     body = request.get_json(silent=True) or {}
     sub = str(body.get("sub_action") or "add").strip()
     if sub == "sync_online":
-        return jsonify(sync_online_catalysts(q_gas_get, q_gas_post))
+        return jsonify(sync_online_calendar_engine(q_gas_get, q_gas_post, trigger_label="手動點擊同步"))
     if sub == "delete":
         row_id = str(body.get("row_id") or "")
         if ":" not in row_id:
@@ -398,9 +402,10 @@ def quant_rules():
     if not _check_quant_pin(request):
         return jsonify({"ok": False, "error": "Unauthorized"}), 401
     body = request.get_json(silent=True) or {}
-    for k in ("PRE_RULES", "POST_RULES", "GLOBAL_LESSON_1D", "GLOBAL_LESSON_30D"):
-        if k in body:
-            save_system_rule(q_gas_get, q_gas_post, k, str(body[k] or "").strip())
+    updates = body.get("rules") if isinstance(body.get("rules"), dict) else {}
+    for k, v in updates.items():
+        if str(k).strip():
+            save_system_rule_item(q_gas_get, q_gas_post, str(k).strip(), str(v).strip(), bump_ts=True)
     return jsonify({"ok": True})
 
 @quant_bp.route("/api/notes", methods=["POST"])
@@ -457,12 +462,12 @@ def quant_cron():
     if not pin_ok and expected_secret and provided != expected_secret:
         return jsonify({"ok": False, "error": "Invalid CRON_SECRET"}), 401
     mode = str(request.args.get("mode") or "pre").strip().lower()
-    force_30d = request.args.get("force_30d") == "1"
     only_tk = str(request.args.get("ticker") or "").strip().upper()
-    if mode == "post":
-        return jsonify(run_post_market_cycle(q_gas_get, q_gas_post))
-    return jsonify(run_pre_market_cycle(q_gas_get, q_gas_post, force_30d=force_30d, only_ticker=only_tk))
-# === END: quant_app.py (第 2B 段 - 交易、Online 同步日曆、System_Rules 儲存、Notes 與 Cron API) ===
+    if only_tk:
+        fn = run_pre_market_prediction if mode == "pre" else run_post_market_reflection
+        return jsonify(fn(q_gas_get, q_gas_post, only_tk, asset_category="STOCK"))
+    return jsonify(run_quant_cron(q_gas_get, q_gas_post, mode=mode))
+# === END: quant_app.py (第 2B 段 - 觀察股、交易、Online 同步日曆、兩層 System_Rules、Notes 與 Cron API) ===
 
 
 
@@ -644,7 +649,7 @@ textarea { resize: vertical; min-height: 76px; }
 # === END: quant_app.py (第 3 段 - HTML 頭部、暖焦糖棕 × 深午夜藍黑雙主題 CSS) ===
 
 
-# === START: quant_app.py (第 4 段 - 市場觀察 4 次分頁與 Online 同步重要日曆按鈕 HTML) ===
+# === START: quant_app.py (第 4 段 - 市場觀察置頂實戰鐵律看板、4 次分頁與日曆同步狀態列 HTML) ===
 QUANT_HTML_BODY = r'''<body>
 
 <div id="pinMask" class="modal-mask">
@@ -667,25 +672,23 @@ QUANT_HTML_BODY = r'''<body>
 
 <div class="container">
   <div id="page-market" class="page active">
+    <div id="liveRulesBanner" class="card" style="border-left:4px solid var(--primary);margin-bottom:10px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;cursor:pointer;" onclick="toggleBannerBody()">
+        <strong style="font-size:13.5px;">📜 AI 最新實戰鐵律（兩層累積）</strong>
+        <span id="rulesLastUpdatedBadge" class="muted" style="color:var(--primary);font-weight:700;">🕒 Last Updated: 載入中...</span>
+      </div>
+      <div id="liveRulesBody" style="margin-top:8px;font-size:12px;line-height:1.55;">
+        <div style="margin-bottom:6px;">
+          <span class="badge">第一層：全域 Apply For All</span>
+          <div id="bannerL1Text" style="margin-top:3px;white-space:pre-line;">載入中...</div>
+        </div>
+        <div>
+          <span class="badge" style="background:rgba(16,185,129,0.15);color:var(--success);">第二層：分類專屬（大市 / 黃金 / 個股）</span>
+          <div id="bannerL2Text" style="margin-top:3px;white-space:pre-line;">載入中...</div>
+        </div>
+      </div>
+    </div>
 
-<div id="page-market" class="page active">
-  <div id="liveRulesBanner" class="card" style="border-left:4px solid var(--primary);margin-bottom:10px;">
-    <div style="display:flex;justify-content:space-between;align-items:center;cursor:pointer;" onclick="toggleBannerBody()">
-      <strong style="font-size:13.5px;">📜 AI 最新實戰鐵律（兩層累積）</strong>
-      <span id="rulesLastUpdatedBadge" class="muted" style="color:var(--primary);font-weight:700;">🕒 Last Updated: 載入中...</span>
-    </div>
-    <div id="liveRulesBody" style="margin-top:8px;font-size:12px;line-height:1.55;">
-      <div style="margin-bottom:6px;">
-        <span class="badge">第一層：全域 Apply For All</span>
-        <div id="bannerL1Text" style="margin-top:3px;white-space:pre-line;">載入中...</div>
-      </div>
-      <div>
-        <span class="badge" style="background:rgba(16,185,129,0.15);color:var(--success);">第二層：分類專屬（大市 / 黃金 / 個股）</span>
-        <div id="bannerL2Text" style="margin-top:3px;white-space:pre-line;">載入中...</div>
-      </div>
-    </div>
-  </div>
-  
     <div class="pill-group" id="mktSubTabs">
       <button type="button" class="pill active" onclick="switchMktSub('index', this)">大市走勢</button>
       <button type="button" class="pill" onclick="switchMktSub('gold', this)">金價走勢</button>
@@ -724,12 +727,11 @@ QUANT_HTML_BODY = r'''<body>
     <div id="sub-cal" class="hidden">
       <div class="card">
         <div class="card-title">
-        <div id="calSyncStatusBar" class="muted" style="padding:7px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--border);margin-bottom:10px;">
-  🕒 同步狀態：讀取中...
-        </div>
-
           <span>📅 重要日曆（財報 / 議息 / CPI）</span>
           <button class="btn btn-sm" onclick="syncOnlineCalendar()">🌐 Online 同步日曆</button>
+        </div>
+        <div id="calSyncStatusBar" class="muted" style="padding:7px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--border);margin-bottom:10px;">
+          🕒 同步狀態：讀取中...
         </div>
         <div class="row">
           <input type="date" id="calDateInput" style="max-width:155px;">
@@ -806,7 +808,7 @@ QUANT_HTML_BODY = r'''<body>
   <button class="nav-btn" onclick="switchTab('notes', this)"><span class="ico">📂</span>研究筆記</button>
 </nav>
 '''
-# === END: quant_app.py (第 4 段 - 市場觀察 4 次分頁與 Online 同步重要日曆按鈕 HTML) ===
+# === END: quant_app.py (第 4 段 - 市場觀察置頂實戰鐵律看板、4 次分頁與日曆同步狀態列 HTML) ===
 
 
 # === START: quant_app.py (第 5 段 - 前端核心 JS：PIN 驗證、自動雙主題與 10 張表儀表板載入) ===
