@@ -9,12 +9,15 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from flask import Blueprint, request, jsonify, redirect, Response
+import shared_core
 from shared_core import (
     quant_gas,
     ask_ai,
     safe_json_extract,
     get_hk_date_str,
 )
+NOTES_JS_LOGIC = getattr(shared_core, "NOTES_JS_LOGIC", "")
+
 
 from quant_engine import (
     get_et_date_str, get_et_time_str, get_hkt_time_str,
