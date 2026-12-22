@@ -612,11 +612,12 @@ QUANT_HTML_BODY = r'''<body>
 '''
 # === END: quant_app.py (第 4 段 - 市場觀察置頂實戰鐵律看板、4 次分頁與日曆同步狀態列 HTML) ===
 
-
-# === START: quant_app.py (第 5 段 - 前端核心 JS：PIN 驗證、自動雙主題與 10 張表儀表板載入) ===
+# === START: quant_app.py (第 5 段 - 前端核心載入與報價邏輯) ===
 QUANT_JS_CORE = r'''<script>
 const BASE_PATH = "/quant";
 let APP_PIN = localStorage.getItem("quant_pin") || "";
+let CUR_MKT_SUB = "index";
+let ACTIVE_HUB_KEY = "BRAIN";
 let DASH_DATA = {
   watchlist: [], projects: [], chats: [], market_logs: [], stock_logs: [],
   real_trades: [], paper_trades: [], catalysts: [], system_rules: {}, notes: []
@@ -659,12 +660,14 @@ function switchTab(tab, btn) {
 }
 
 function switchMktSub(sub, btn) {
+  CUR_MKT_SUB = sub;
   document.querySelectorAll("#mktSubTabs .pill").forEach(p => p.classList.remove("active"));
   if (btn) btn.classList.add("active");
   ["index", "gold", "cal", "stock"].forEach(k => {
     const el = document.getElementById("sub-" + k);
     if (el) el.classList.toggle("hidden", k !== sub);
   });
+  if (typeof renderTwoLayerBanner === "function") renderTwoLayerBanner();
 }
 
 async function submitPin() {
@@ -673,9 +676,7 @@ async function submitPin() {
   errEl.textContent = "";
   try {
     const res = await fetch(BASE_PATH + "/api/auth", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ pin: input })
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pin: input })
     });
     const data = await res.json();
     if (data.ok) {
@@ -686,11 +687,14 @@ async function submitPin() {
     } else {
       errEl.textContent = data.error || "PIN 碼錯誤";
     }
-  } catch (e) {
-    errEl.textContent = "連線失敗，請重試";
-  }
+  } catch (e) { errEl.textContent = "連線失敗，請重試"; }
 }
+'''
+# === END: quant_app.py (第 5 段 - 前端核心載入與報價邏輯) ===
 
+
+# === START: quant_app.py (第 5B 段 - loadDash 資料載入與報價刷新) ===
+QUANT_JS_CORE += r'''
 async function loadDash(force = false) {
   setSync("同步中...");
   try {
@@ -708,16 +712,10 @@ async function loadDash(force = false) {
       return;
     }
     DASH_DATA = {
-      watchlist: data.watchlist || [],
-      projects: data.projects || [],
-      chats: data.chats || [],
-      market_logs: data.market_logs || [],
-      stock_logs: data.stock_logs || [],
-      real_trades: data.real_trades || [],
-      paper_trades: data.paper_trades || [],
-      catalysts: data.catalysts || [],
-      system_rules: data.system_rules || {},
-      notes: data.notes || []
+      watchlist: data.watchlist || [], projects: data.projects || [], chats: data.chats || [],
+      market_logs: data.market_logs || [], stock_logs: data.stock_logs || [],
+      real_trades: data.real_trades || [], paper_trades: data.paper_trades || [],
+      catalysts: data.catalysts || [], system_rules: data.system_rules || {}, notes: data.notes || []
     };
     renderTwoLayerBanner();
     renderMarketLogs();
@@ -728,6 +726,7 @@ async function loadDash(force = false) {
     renderUnifiedHub();
     setSync("已同步");
   } catch (e) {
+    console.error("loadDash error:", e);
     setSync("離線", false);
   }
 }
@@ -745,9 +744,7 @@ async function refreshMarketQuotes(tickers) {
   setSync("抓取報價...");
   try {
     const res = await fetch(BASE_PATH + "/api/quotes", {
-      method: "POST",
-      headers: apiHeaders(),
-      body: JSON.stringify({ tickers })
+      method: "POST", headers: apiHeaders(), body: JSON.stringify({ tickers })
     });
     const out = await res.json();
     if (out.ok && out.quotes) {
@@ -757,16 +754,12 @@ async function refreshMarketQuotes(tickers) {
         idxEl.innerHTML = ["SPY", "QQQ"].filter(t => QUOTE_CACHE[t]).map(t => _quoteCardHtml(QUOTE_CACHE[t])).join("");
       }
       const gEl = document.getElementById("goldQuoteBox");
-      if (gEl && QUOTE_CACHE["GC=F"]) {
-        gEl.innerHTML = _quoteCardHtml(QUOTE_CACHE["GC=F"]);
-      }
+      if (gEl && QUOTE_CACHE["GC=F"]) gEl.innerHTML = _quoteCardHtml(QUOTE_CACHE["GC=F"]);
       renderWatchlist();
       renderUnifiedHub();
       setSync("報價已更新");
     }
-  } catch (e) {
-    setSync("報價失敗", false);
-  }
+  } catch (e) { setSync("報價失敗", false); }
 }
 
 async function refreshWatchlistQuotes() {
@@ -775,12 +768,10 @@ async function refreshWatchlistQuotes() {
   await refreshMarketQuotes(tks);
 }
 '''
-# === END: quant_app.py (第 5 段 - 前端核心 JS：PIN 驗證、自動雙主題與 10 張表儀表板載入) ===
+# === END: quant_app.py (第 5B 段 - loadDash 資料載入與報價刷新) ===
 
-# === START: quant_app.py (第 6A 段 - 補齊大市/黃金/日曆/觀察股渲染與分頁獨立第二層看板) ===
+# === START: quant_app.py (第 6A-1 段 - 大市/黃金與日曆渲染) ===
 QUANT_JS_CORE += r'''
-let CUR_MKT_SUB = "index";
-
 function _cleanDateStr(s) {
   return String(s || "").slice(0, 10);
 }
@@ -824,7 +815,11 @@ function renderCatalysts() {
     + '</div><button class="icon-btn" style="padding:3px 7px;font-size:11px;color:var(--danger);" onclick="deleteCatalyst(\'' + (c.row_id || "") + '\')">刪除</button></div>'
   ).join("");
 }
+'''
+# === END: quant_app.py (第 6A-1 段 - 大市/黃金與日曆渲染) ===
 
+# === START: quant_app.py (第 6A-2 段 - 觀察股渲染與按鈕操作) ===
+QUANT_JS_CORE += r'''
 function renderWatchlist() {
   const list = DASH_DATA.watchlist || [];
   const box = document.getElementById("watchlistBox");
@@ -863,8 +858,7 @@ async function addCatalystEvent() {
   await fetch(BASE_PATH + "/api/calendar", {
     method: "POST", headers: apiHeaders(),
     body: JSON.stringify({
-      sub_action: "add",
-      date: document.getElementById("calDateInput").value,
+      sub_action: "add", date: document.getElementById("calDateInput").value,
       ticker: document.getElementById("calTickerInput").value.trim() || "MACRO",
       event_type: document.getElementById("calTypeInput").value.trim() || "事件",
       title, impact_note: document.getElementById("calImpactInput").value.trim()
@@ -903,13 +897,11 @@ async function triggerManualPred(ticker, is30d) {
   await loadDash(true);
 }
 '''
-# === END: quant_app.py (第 6A 段 - 補齊大市/黃金/日曆/觀察股渲染與分頁獨立第二層看板) ===
+# === END: quant_app.py (第 6A-2 段 - 觀察股渲染與按鈕操作) ===
 
 
-# === START: quant_app.py (第 6B 段 - 分頁獨立第二層實戰鐵律看板與動態規則編輯器) ===
+# === START: quant_app.py (第 6B 段 - 分頁獨立第二層看板與動態規則編輯器) ===
 QUANT_JS_CORE += r'''
-let ACTIVE_HUB_KEY = "BRAIN";
-
 function selectHubTab(key) {
   ACTIVE_HUB_KEY = key;
   renderUnifiedHub();
@@ -918,17 +910,6 @@ function selectHubTab(key) {
 function toggleBannerBody() {
   const el = document.getElementById("liveRulesBody");
   if (el) el.style.display = (el.style.display === "none") ? "block" : "none";
-}
-
-function switchMktSub(sub, btn) {
-  CUR_MKT_SUB = sub;
-  document.querySelectorAll("#mktSubTabs .pill").forEach(p => p.classList.remove("active"));
-  if (btn) btn.classList.add("active");
-  ["index", "gold", "cal", "stock"].forEach(k => {
-    const el = document.getElementById("sub-" + k);
-    if (el) el.classList.toggle("hidden", k !== sub);
-  });
-  renderTwoLayerBanner();
 }
 
 function renderTwoLayerBanner() {
@@ -1010,20 +991,8 @@ function _renderBrainView() {
     + '<textarea id="ruleValueTextarea" style="min-height:110px;font-size:12.5px;line-height:1.55;margin-bottom:8px;">' + (sr[curKey] || "") + '</textarea>'
     + '<button class="btn" style="width:100%;background:var(--success);" onclick="saveQuantRules()">💾 儲存此項規則至 Google Sheet</button>';
 }
-
-async function clearStockProjectChat(ticker) {
-  const proj = (DASH_DATA.projects || []).find(p => String(p.Ticker || "").toUpperCase() === ticker);
-  if (!proj || !confirm("確定清空 " + ticker + " 的對話紀錄？")) return;
-  setSync("清空中...");
-  await fetch(BASE_PATH + "/api/project", {
-    method: "POST",
-    headers: apiHeaders(),
-    body: JSON.stringify({ sub_action: "clear_chat", project_id: proj.Project_ID })
-  });
-  await loadDash(true);
-}
 '''
-# === END: quant_app.py (第 6B 段 - 分頁獨立第二層實戰鐵律看板與動態規則編輯器) ===
+# === END: quant_app.py (第 6B 段 - 分頁獨立第二層看板與動態規則編輯器) ===
 
 
 
