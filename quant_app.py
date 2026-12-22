@@ -1088,8 +1088,7 @@ document.addEventListener("DOMContentLoaded", () => {
 });
 </script>
 </body>
-</html>
-'''
+</html>'''
 
 _QUANT_NOTES_JS = NOTES_JS_LOGIC.replace('document.getElementById("noteActiveBody")', 'document.getElementById("unifiedHubBody")')
 
@@ -1099,7 +1098,6 @@ def quant_app_page():
         QUANT_HTML_HEAD
         + QUANT_HTML_BODY
         + QUANT_JS_CORE
-        + QUANT_JS_MARKET
         + _QUANT_NOTES_JS
         + QUANT_JS_TRADES
     )
