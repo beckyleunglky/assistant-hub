@@ -14,8 +14,8 @@ from shared_core import (
     ask_ai,
     safe_json_extract,
     get_hk_date_str,
-    NOTES_JS_LOGIC,
 )
+
 from quant_engine import (
     get_et_date_str, get_et_time_str, get_hkt_time_str,
     fetch_quote_and_technicals, calc_us_trade_fee,
