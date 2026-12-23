@@ -55,7 +55,7 @@ def parse_notes_sheet(values, sheet_name="notes"):
 def _find_note_row(gas_client, sheet_name, row_id, note_id):
     values = gas_client.read_sheet(sheet_name, use_cache=False)
     if not values or len(values) < 2:
-        return None, None
+        return None, None, values
     target_idx = None
     if row_id and ":" in str(row_id):
         try:
@@ -63,14 +63,18 @@ def _find_note_row(gas_client, sheet_name, row_id, note_id):
         except Exception:
             target_idx = None
     if target_idx and 2 <= target_idx <= len(values):
-        return target_idx, list(values[target_idx - 1])
+        return target_idx, list(values[target_idx - 1]), values
     clean_nid = str(note_id or "").strip()
     for idx, row in enumerate(values[1:], start=2):
         if row:
             r0 = str(row[0]).strip()
             if r0 and (r0 == clean_nid or clean_nid.endswith(f"_{r0}")):
-                return idx, list(row)
-    return None, None
+                return idx, list(row), values
+    return None, None, values
+
+def _clear_sheet_cache(gas_client, sheet_name):
+    if hasattr(gas_client, "cache") and isinstance(gas_client.cache, dict):
+        gas_client.cache.pop(sheet_name, None)
 
 def handle_notes_action(gas_client, sheet_name, body):
     sub = str(body.get("sub_action") or "").strip()
@@ -82,11 +86,16 @@ def handle_notes_action(gas_client, sheet_name, body):
         nid = f"note_{int(time.time() * 1000)}"
         row = [nid, title, "", "", ""]
         res = gas_client.post_json({"sheet": sheet_name, "action": "append", "rows": [row]})
+        _clear_sheet_cache(gas_client, sheet_name)
         return {"ok": True, "id": nid, "res": res}
 
-    row_index, cur = _find_note_row(gas_client, sheet_name, body.get("row_id"), body.get("id"))
+    row_index, cur, all_values = _find_note_row(gas_client, sheet_name, body.get("row_id"), body.get("id"))
     if not row_index or cur is None:
         return {"ok": False, "error": "找不到該主題筆記"}
+
+    while len(cur) < 5:
+        cur.append("")
+    topic_title = str(cur[1]).strip()
 
     if sub == "delete_topic":
         res = gas_client.post_json({
@@ -94,14 +103,60 @@ def handle_notes_action(gas_client, sheet_name, body):
             "action": "delete",
             "row_index": row_index
         })
+        _clear_sheet_cache(gas_client, sheet_name)
         if isinstance(res, dict) and res.get("ok") is False:
             return {"ok": False, "error": res.get("error", "刪除主題失敗")}
         return {"ok": True, "res": res}
 
-    while len(cur) < 5:
-        cur.append("")
+    if sub == "delete_line":
+        line_idx = int(body.get("line_index", -1))
+        target_text = str(body.get("line_text") or "").strip()
+        lines = _split_lines(cur[4])
 
-    if sub == "rename_topic":
+        # 1. 優先在主列比對內容或索引
+        if target_text and target_text in lines:
+            lines.remove(target_text)
+            cur[4] = "\n".join(lines)
+        elif 0 <= line_idx < len(lines) and not target_text:
+            lines.pop(line_idx)
+            cur[4] = "\n".join(lines)
+        else:
+            # 2. 若因同名主題合併而不在主列，跨列搜尋所有同標題的列並刪除
+            found_other = False
+            if all_values and topic_title:
+                for idx, r in enumerate(all_values[1:], start=2):
+                    if idx == row_index or not isinstance(r, list):
+                        continue
+                    r_title = str(r[1]).strip() if len(r) > 1 else ""
+                    if r_title == topic_title:
+                        r_copy = list(r)
+                        while len(r_copy) < 5:
+                            r_copy.append("")
+                        r_lines = _split_lines(r_copy[4])
+                        if target_text and target_text in r_lines:
+                            r_lines.remove(target_text)
+                            r_copy[4] = "\n".join(r_lines)
+                            res = gas_client.post_json({
+                                "sheet": sheet_name,
+                                "action": "update",
+                                "row_index": idx,
+                                "row": r_copy[:5]
+                            })
+                            _clear_sheet_cache(gas_client, sheet_name)
+                            return {"ok": True, "res": res}
+            # 3. 最後保底：若內容有空白差異，改用模糊比對或直接按索引刪除
+            norm_target = "".join(target_text.split())
+            matched_i = next((i for i, l in enumerate(lines) if "".join(l.split()) == norm_target), -1)
+            if matched_i >= 0:
+                lines.pop(matched_i)
+                cur[4] = "\n".join(lines)
+            elif 0 <= line_idx < len(lines):
+                lines.pop(line_idx)
+                cur[4] = "\n".join(lines)
+            else:
+                return {"ok": False, "error": "找不到要刪除的筆記紀錄"}
+
+    elif sub == "rename_topic":
         new_title = str(body.get("title") or "").strip()
         if not new_title:
             return {"ok": False, "error": "主題名稱不能為空"}
@@ -129,19 +184,6 @@ def handle_notes_action(gas_client, sheet_name, body):
             cur[4] = "\n".join(lines)
         else:
             return {"ok": False, "error": "找不到該條筆記"}
-    elif sub == "delete_line":
-        line_idx = int(body.get("line_index", -1))
-        target_text = str(body.get("line_text") or "").strip()
-        lines = _split_lines(cur[4])
-        if 0 <= line_idx < len(lines) and (not target_text or lines[line_idx] == target_text):
-            lines.pop(line_idx)
-        elif target_text in lines:
-            lines.remove(target_text)
-        elif 0 <= line_idx < len(lines):
-            lines.pop(line_idx)
-        else:
-            return {"ok": False, "error": "找不到要刪除的筆記紀錄"}
-        cur[4] = "\n".join(lines)
     else:
         return {"ok": False, "error": "未知操作"}
 
@@ -151,10 +193,12 @@ def handle_notes_action(gas_client, sheet_name, body):
         "row_index": row_index,
         "row": cur[:5]
     })
+    _clear_sheet_cache(gas_client, sheet_name)
     if isinstance(res, dict) and res.get("ok") is False:
         return {"ok": False, "error": res.get("error", "GAS 更新失敗")}
     return {"ok": True, "res": res}
 # === END: notes_module.py (第 1 段 - 共用主題筆記後端讀取、同名去重、改名、編輯與刪除引擎) ===
+
 
 
 
