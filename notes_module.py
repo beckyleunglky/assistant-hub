@@ -1,11 +1,11 @@
-# === START: notes_module.py (第 1 段 - 共用主題筆記後端讀取、同名去重、改名、編輯與寫入引擎) ===
+# === START: notes_module.py (第 1 段 - 共用主題筆記後端讀取、同名去重、改名、編輯與刪除引擎) ===
 import time
 from shared_core import get_hk_date_str
 
 def _split_lines(raw_text):
     if not raw_text:
         return []
-    return [line.strip() for line in str(raw_text).split("\n") if line.strip()]
+    return [line.strip() for line in str(raw_text).splitlines() if line.strip()]
 
 def parse_notes_sheet(values, sheet_name="notes"):
     notes = []
@@ -42,6 +42,7 @@ def parse_notes_sheet(values, sheet_name="notes"):
         obj = {
             "row_id": f"{sheet_name}:{idx}",
             "id": f"row_{idx}_{nid}" if nid else f"note_{idx}",
+            "raw_id": nid,
             "title": clean_title,
             "pinned": pinned,
             "gemini_url": gem_url,
@@ -63,9 +64,12 @@ def _find_note_row(gas_client, sheet_name, row_id, note_id):
             target_idx = None
     if target_idx and 2 <= target_idx <= len(values):
         return target_idx, list(values[target_idx - 1])
+    clean_nid = str(note_id or "").strip()
     for idx, row in enumerate(values[1:], start=2):
-        if row and str(row[0]).strip() == str(note_id).strip():
-            return idx, list(row)
+        if row:
+            r0 = str(row[0]).strip()
+            if r0 and (r0 == clean_nid or clean_nid.endswith(f"_{r0}")):
+                return idx, list(row)
     return None, None
 
 def handle_notes_action(gas_client, sheet_name, body):
@@ -84,6 +88,16 @@ def handle_notes_action(gas_client, sheet_name, body):
     if not row_index or cur is None:
         return {"ok": False, "error": "找不到該主題筆記"}
 
+    if sub == "delete_topic":
+        res = gas_client.post_json({
+            "sheet": sheet_name,
+            "action": "delete",
+            "row_index": row_index
+        })
+        if isinstance(res, dict) and res.get("ok") is False:
+            return {"ok": False, "error": res.get("error", "刪除主題失敗")}
+        return {"ok": True, "res": res}
+
     while len(cur) < 5:
         cur.append("")
 
@@ -96,7 +110,7 @@ def handle_notes_action(gas_client, sheet_name, body):
         cur[2] = str(body.get("pinned") or "").strip()
         cur[3] = str(body.get("gemini_url") or "").strip()
     elif sub == "add_line":
-        text = str(body.get("text") or "").strip()
+        text = str(body.get("text") or "").strip().replace("\n", " ")
         if not text:
             return {"ok": False, "error": "筆記內容不能為空"}
         date_prefix = str(body.get("client_date") or get_hk_date_str()).strip()
@@ -106,19 +120,28 @@ def handle_notes_action(gas_client, sheet_name, body):
         cur[4] = "\n".join(lines)
     elif sub == "edit_line":
         line_idx = int(body.get("line_index", -1))
-        new_line = str(body.get("new_line") or "").strip()
+        new_line = str(body.get("new_line") or "").strip().replace("\n", " ")
         if not new_line:
             return {"ok": False, "error": "筆記內容不能為空"}
         lines = _split_lines(cur[4])
         if 0 <= line_idx < len(lines):
             lines[line_idx] = new_line
             cur[4] = "\n".join(lines)
+        else:
+            return {"ok": False, "error": "找不到該條筆記"}
     elif sub == "delete_line":
         line_idx = int(body.get("line_index", -1))
+        target_text = str(body.get("line_text") or "").strip()
         lines = _split_lines(cur[4])
-        if 0 <= line_idx < len(lines):
+        if 0 <= line_idx < len(lines) and (not target_text or lines[line_idx] == target_text):
             lines.pop(line_idx)
-            cur[4] = "\n".join(lines)
+        elif target_text in lines:
+            lines.remove(target_text)
+        elif 0 <= line_idx < len(lines):
+            lines.pop(line_idx)
+        else:
+            return {"ok": False, "error": "找不到要刪除的筆記紀錄"}
+        cur[4] = "\n".join(lines)
     else:
         return {"ok": False, "error": "未知操作"}
 
@@ -128,8 +151,11 @@ def handle_notes_action(gas_client, sheet_name, body):
         "row_index": row_index,
         "row": cur[:5]
     })
+    if isinstance(res, dict) and res.get("ok") is False:
+        return {"ok": False, "error": res.get("error", "GAS 更新失敗")}
     return {"ok": True, "res": res}
-# === END: notes_module.py (第 1 段 - 共用主題筆記後端讀取、同名去重、改名、編輯與寫入引擎) ===
+# === END: notes_module.py (第 1 段 - 共用主題筆記後端讀取、同名去重、改名、編輯與刪除引擎) ===
+
 
 
 # === START: notes_module.py (第 2 段 - 共用主題筆記分頁膠囊版 HTML 與編輯彈窗) ===
@@ -159,7 +185,7 @@ NOTES_HTML_CARD = r'''<div id="editNoteLineMask" class="modal-mask hidden">
 # === END: notes_module.py (第 2 段 - 共用主題筆記分頁膠囊版 HTML 與編輯彈窗) ===
 
 
-# === START: notes_module.py (第 3 段 - 主題改名、複製與筆記增刪改前端 JS) ===
+# === START: notes_module.py (第 3 段 - 主題改名、刪除主題、複製與筆記增刪改前端 JS) ===
 NOTES_JS_LOGIC = r'''
 let ACTIVE_NOTE_ID = "";
 
@@ -207,12 +233,38 @@ async function renameCurrentTopic() {
   n.title = nextTitle.trim();
   renderNotes();
   setSync("更新主題名...");
-  await fetch(BASE_PATH + "/api/notes", {
+  const res = await fetch(BASE_PATH + "/api/notes", {
     method: "POST",
     headers: apiHeaders(),
     body: JSON.stringify({ sub_action: "rename_topic", row_id: n.row_id, id: n.id, title: nextTitle.trim() })
   });
+  const out = await res.json();
+  if (!out.ok) return alert("改名失敗：" + (out.error || "未知錯誤"));
   setSync("已同步");
+}
+
+async function deleteCurrentTopic() {
+  const n = (DASH_DATA.notes || []).find(x => x.id === ACTIVE_NOTE_ID);
+  if (!n) return;
+  if (!confirm("確定要永久刪除整個「" + (n.title || "未命名") + "」主題及其所有筆記嗎？")) return;
+  setSync("刪除主題...");
+  try {
+    const res = await fetch(BASE_PATH + "/api/notes", {
+      method: "POST",
+      headers: apiHeaders(),
+      body: JSON.stringify({ sub_action: "delete_topic", row_id: n.row_id, id: n.id })
+    });
+    const out = await res.json();
+    if (!out.ok) {
+      setSync("刪除失敗", false);
+      return alert("刪除主題失敗：" + (out.error || "未知錯誤"));
+    }
+    ACTIVE_NOTE_ID = "";
+    await loadDash(true);
+  } catch (e) {
+    setSync("連線失敗", false);
+    alert("連線失敗，請重試");
+  }
 }
 
 function copyPinnedOnly() {
@@ -277,7 +329,8 @@ async function addNoteLine() {
   await loadDash(true);
 }
 '''
-# === END: notes_module.py (第 3 段 - 主題改名、複製與筆記增刪改前端 JS) ===
+# === END: notes_module.py (第 3 段 - 主題改名、刪除主題、複製與筆記增刪改前端 JS) ===
+
 
 
 # === START: notes_module.py (第 4 段 - 編輯彈窗、左右分欄日期拍齊與頁面渲染 JS) ===
@@ -307,27 +360,51 @@ async function saveEditedNoteLine() {
   closeEditNoteLineModal();
   renderNotes();
   setSync("更新筆記...");
-  await fetch(BASE_PATH + "/api/notes", {
+  const res = await fetch(BASE_PATH + "/api/notes", {
     method: "POST",
     headers: apiHeaders(),
     body: JSON.stringify({ sub_action: "edit_line", row_id: n.row_id, id: n.id, line_index: lineIdx, new_line: newLine })
   });
+  const out = await res.json();
+  if (!out.ok) return alert("修改失敗：" + (out.error || "未知錯誤"));
   setSync("已同步");
 }
 
 async function deleteNoteLine(lineIdx) {
   if (!confirm("確定刪除此條筆記？")) return;
   const n = (DASH_DATA.notes || []).find(x => x.id === ACTIVE_NOTE_ID);
-  if (!n) return;
+  if (!n || !n.lines) return;
+  const targetText = n.lines[lineIdx] || "";
+  const backup = [...n.lines];
   n.lines.splice(lineIdx, 1);
   renderNotes();
   setSync("刪除筆記...");
-  await fetch(BASE_PATH + "/api/notes", {
-    method: "POST",
-    headers: apiHeaders(),
-    body: JSON.stringify({ sub_action: "delete_line", row_id: n.row_id, id: n.id, line_index: lineIdx })
-  });
-  setSync("已同步");
+  try {
+    const res = await fetch(BASE_PATH + "/api/notes", {
+      method: "POST",
+      headers: apiHeaders(),
+      body: JSON.stringify({
+        sub_action: "delete_line",
+        row_id: n.row_id,
+        id: n.id,
+        line_index: lineIdx,
+        line_text: targetText
+      })
+    });
+    const out = await res.json();
+    if (!out.ok) {
+      n.lines = backup;
+      renderNotes();
+      setSync("刪除失敗", false);
+      return alert("刪除筆記失敗：" + (out.error || "未知錯誤"));
+    }
+    setSync("已同步");
+  } catch (e) {
+    n.lines = backup;
+    renderNotes();
+    setSync("連線失敗", false);
+    alert("連線失敗，請重試");
+  }
 }
 
 function renderNotes() {
@@ -373,9 +450,10 @@ function renderNotes() {
     : '<div class="muted" style="padding:6px 0;">尚無條列筆記</div>';
 
   bodyEl.innerHTML =
-    '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid var(--border);">'
+    '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid var(--border);">'
     + '<div style="display:flex;align-items:center;gap:6px;"><span style="font-size:16px;font-weight:800;">' + (cur.title || "") + '</span>'
-    + '<button type="button" class="icon-btn" style="padding:2px 7px;font-size:11px;" onclick="renameCurrentTopic()">✏️ 改名</button></div>'
+    + '<button type="button" class="icon-btn" style="padding:2px 7px;font-size:11px;" onclick="renameCurrentTopic()">✏️ 改名</button>'
+    + '<button type="button" class="icon-btn" style="padding:2px 7px;font-size:11px;color:var(--danger);" onclick="deleteCurrentTopic()">🗑️ 刪主題</button></div>'
     + '<div style="display:flex;gap:6px;">' + gemBtn
     + '<button type="button" class="btn btn-sm" onclick="copyFullTopicForAI()">📋 複製全部 (AI)</button></div>'
     + '</div>'
@@ -405,3 +483,4 @@ function renderNotes() {
 }
 '''
 # === END: notes_module.py (第 4 段 - 編輯彈窗、左右分欄日期拍齊與頁面渲染 JS) ===
+
