@@ -1,4 +1,4 @@
-# === START: todo_module.py (第 1 段 - 共用 To-Do 極速單格更新、編輯、刪除與讀取引擎) ===
+# === START: todo_module.py (第 1 段 - 共用 To-Do 極速整列更新、編輯、刪除與讀取引擎) ===
 from shared_core import get_hk_iso_str
 
 def parse_todo_sheet(values, sheet_name):
@@ -106,14 +106,18 @@ def handle_todo_action(gas_client, default_sheet, body):
         row_index = int(idx_str)
         done_flag = bool(body.get("done"))
         new_status = "done" if done_flag else "todo"
-        status_col = int(body.get("status_col") or 3)
 
+        due_val = str(body.get("due") or "").strip()
+        text_val = str(body.get("text") or "").strip()
+        tag_val = str(body.get("tag") or "一般").strip() or "一般"
+        created_val = str(body.get("created") or get_hk_iso_str()[:16]).strip()
+
+        row = [due_val, text_val, new_status, created_val, tag_val]
         res = gas_client.post_json({
             "sheet": sheet_name,
-            "action": "update_cell",
+            "action": "update",
             "row_index": row_index,
-            "col_index": status_col,
-            "value": new_status
+            "row": row
         })
         if isinstance(res, dict) and res.get("ok") is False:
             return {"ok": False, "error": res.get("error", "GAS 更新失敗")}
@@ -164,7 +168,8 @@ def handle_todo_action(gas_client, default_sheet, body):
         "rows": [row]
     })
     return {"ok": True, "res": res}
-# === END: todo_module.py (第 1 段 - 共用 To-Do 極速單格更新、編輯、刪除與讀取引擎) ===
+# === END: todo_module.py (第 1 段 - 共用 To-Do 極速整列更新、編輯、刪除與讀取引擎) ===
+
 
 
 # === START: todo_module.py (第 2 段 - 共用 To-Do 編輯彈窗與卡片 HTML) ===
@@ -308,7 +313,16 @@ async function toggleTodo(rowId, done, statusCol) {
     const res = await fetch(BASE_PATH + "/api/todo", {
       method: "POST",
       headers: apiHeaders(),
-      body: JSON.stringify({ sub_action: "toggle", row_id: rowId, done: !done, status_col: statusCol || 3 })
+      body: JSON.stringify({
+        sub_action: "toggle",
+        row_id: rowId,
+        done: !done,
+        status_col: statusCol || 3,
+        text: target ? (target.text || "") : "",
+        due: target ? formatLocalDue(target.due) : "",
+        tag: target ? (target.tag || "一般") : "一般",
+        created: target ? (target.created || nowLocalStr()) : nowLocalStr()
+      })
     });
     const out = await res.json();
     if (!out.ok) {
@@ -323,6 +337,7 @@ async function toggleTodo(rowId, done, statusCol) {
     alert("連線失敗，請重試");
   }
 }
+
 
 function openEditTodoModal(rowId) {
   const t = (DASH_DATA.todos || []).find(x => x.row_id === rowId);
