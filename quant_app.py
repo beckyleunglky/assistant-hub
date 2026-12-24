@@ -1,4 +1,4 @@
-# === START: quant_app.py (第 1 段 - Blueprint 初始化、GAS 連線與 Dashboard 數據聚合 API) ===
+# === START: quant_app.py (第 1 段 - Blueprint 初始化、GAS 二維陣列解析與 Dashboard 數據聚合 API) ===
 import os
 import json
 import requests
@@ -32,16 +32,42 @@ def _check_quant_pin(req):
         p = str(body.get("pin") or "")
     return str(p).strip() == QUANT_PIN
 
+def _values_to_dicts(values):
+    if not values or not isinstance(values, list) or len(values) < 2:
+        return []
+    headers = [str(h).strip() for h in values[0]]
+    out = []
+    for idx, row in enumerate(values[1:], start=2):
+        if not isinstance(row, list):
+            continue
+        item = {"_row": idx}
+        has_val = False
+        for ci, h in enumerate(headers):
+            val = row[ci] if ci < len(row) else ""
+            item[h] = val
+            if str(val).strip() != "":
+                has_val = True
+        if has_val:
+            out.append(item)
+    return out
+
 def q_gas_get(sheet_name):
     if not QUANT_GAS_URL:
         return []
     try:
         r = requests.get(f"{QUANT_GAS_URL}?sheet={sheet_name}", timeout=15)
         j = r.json()
+        if isinstance(j, dict) and isinstance(j.get("values"), list):
+            return _values_to_dicts(j["values"])
         if isinstance(j, list):
+            if j and isinstance(j[0], list):
+                return _values_to_dicts(j)
             return j
         if isinstance(j, dict):
-            return j.get("data") or j.get("rows") or []
+            raw = j.get("data") or j.get("rows") or []
+            if raw and isinstance(raw[0], list):
+                return _values_to_dicts(raw)
+            return raw
     except Exception:
         pass
     return []
@@ -49,9 +75,45 @@ def q_gas_get(sheet_name):
 def q_gas_post(payload):
     if not QUANT_GAS_URL:
         return {"status": "error", "message": "Missing QUANT_GAS_URL"}
+    sheet_name = payload.get("sheet", "")
+    action = payload.get("action", "append")
+    data = payload.get("data")
+
     try:
-        r = requests.post(QUANT_GAS_URL, json=payload, timeout=20)
-        return r.json()
+        # 讀取標題列以支援陣列型 GAS doPost (rows / row / row_index)
+        r_head = requests.get(f"{QUANT_GAS_URL}?sheet={sheet_name}", timeout=12).json()
+        vals = r_head.get("values") if isinstance(r_head, dict) else (r_head if isinstance(r_head, list) else [])
+        headers = [str(h).strip() for h in vals[0]] if (vals and isinstance(vals[0], list)) else []
+
+        gas_body = {"sheet": sheet_name, "action": action}
+        if action == "delete":
+            gas_body["row_index"] = int(payload.get("row") or payload.get("row_index") or 0)
+        elif action == "update":
+            row_idx = int(payload.get("row") or payload.get("row_index") or 0)
+            gas_body["row_index"] = row_idx
+            if isinstance(data, dict) and headers and 2 <= row_idx <= len(vals):
+                cur_row = list(vals[row_idx - 1])
+                while len(cur_row) < len(headers):
+                    cur_row.append("")
+                for k, v in data.items():
+                    if k in headers:
+                        cur_row[headers.index(k)] = v
+                gas_body["row"] = cur_row
+                gas_body["data"] = data
+        elif action == "append":
+            items = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+            if items and headers:
+                rows_2d = []
+                for it in items:
+                    rows_2d.append([it.get(h, "") for h in headers])
+                gas_body["rows"] = rows_2d
+                gas_body["data"] = data
+
+        r = requests.post(QUANT_GAS_URL, json=gas_body, timeout=20)
+        res = r.json()
+        if isinstance(res, dict) and res.get("ok") and "status" not in res:
+            res["status"] = "success"
+        return res
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -137,7 +199,9 @@ def quant_dash():
         "records": records,
         "calendar": calendar
     })
-# === END: quant_app.py (第 1 段 - Blueprint 初始化、GAS 連線與 Dashboard 數據聚合 API) ===
+# === END: quant_app.py (第 1 段 - Blueprint 初始化、GAS 二維陣列解析與 Dashboard 數據聚合 API) ===
+
+
 
 # === START: quant_app.py (第 2 段 - 規則 CRUD、升級、Macro設定、Watchlist增刪與推演覆盤 API) ===
 @quant_bp.route("/api/rules", methods=["POST"])
@@ -297,7 +361,7 @@ textarea { resize: vertical; }
 '''
 # === END: quant_app.py (第 3 段 - 淺色 / 深色雙色主題高對比 CSS 樣式) ===
 
-# === START: quant_app.py (第 4 段 - 主 HTML 骨架：Watchlist 動態標的雙子頁、Macro 獨立頁與重要日曆) ===
+# === START: quant_app.py (第 4 段 - 主 HTML 骨架：富途風格自選股雙子頁、Macro 獨立頁與重要日曆) ===
 QUANT_HTML_BODY = r'''<body>
 <div id="pinMask" class="modal-mask">
   <div class="modal-box" style="text-align:center;">
@@ -322,12 +386,12 @@ QUANT_HTML_BODY = r'''<body>
     <div class="row">
       <select id="editRuleLayer" onchange="onRuleLayerChange()">
         <option value="L1">第一層：Macro 開市前必須分析條件 (ALL)</option>
-        <option value="L2">第二層：個股/標的專屬規則 (L2)</option>
+        <option value="L2">第二層：自選股專屬規則 (L2)</option>
         <option value="L3">第三層：收市覆盤累積規律 (L3 待驗證)</option>
       </select>
     </div>
     <div class="row" id="editRuleTargetRow">
-      <input type="text" id="editRuleTarget" placeholder="標的代號（如 SPY / GC=F / NVDA）">
+      <input type="text" id="editRuleTarget" placeholder="股票代號（如 SPY / GC=F / NVDA）">
     </div>
     <div class="row">
       <textarea id="editRuleContent" rows="4" placeholder="輸入具體分析條件或交易規律..."></textarea>
@@ -339,15 +403,15 @@ QUANT_HTML_BODY = r'''<body>
   </div>
 </div>
 
-<!-- Watchlist 管理彈窗 -->
+<!-- 自選股管理彈窗 -->
 <div id="watchMask" class="modal-mask hidden">
   <div class="modal-box">
     <div class="card-hd">
-      <span class="title">📌 管理 Watchlist 觀察標的</span>
+      <span class="title">⭐ 管理自選股清單</span>
       <button class="btn btn-sub btn-sm" onclick="toggleWatchModal(false)">✕</button>
     </div>
     <div class="row">
-      <input type="text" id="newWatchTicker" placeholder="代號（如 TSLA / QQQ）">
+      <input type="text" id="newWatchTicker" placeholder="輸入股票代號（如 TSLA / QQQ）">
       <select id="newWatchType" style="max-width:110px;">
         <option value="STOCK">STOCK</option>
         <option value="index">index</option>
@@ -371,14 +435,14 @@ QUANT_HTML_BODY = r'''<body>
 </div>
 
 <div class="container">
-  <!-- 主分頁 1：Watchlist 觀察標的（每個標的內設 2 頁：規則庫 + 推演覆盤） -->
+  <!-- 主分頁 1：自選股（每隻股票內設 2 頁：相關規則 + 推演覆盤） -->
   <div id="page-watch" class="page active">
     <div style="display:flex;align-items:center;gap:6px;margin-bottom:8px;">
       <div class="pill-bar" id="watchTickerBar" style="flex:1;margin-bottom:0;"></div>
-      <button class="btn btn-sub btn-sm" style="white-space:nowrap;" onclick="toggleWatchModal(true)">+ 標的</button>
+      <button class="btn btn-sub btn-sm" style="white-space:nowrap;" onclick="toggleWatchModal(true)">+ 自選股</button>
     </div>
 
-    <!-- 當前標的頂部操作列 -->
+    <!-- 當前股票頂部操作列 -->
     <div class="card" style="padding:10px 12px;">
       <div class="card-hd" style="margin-bottom:8px;">
         <div>
@@ -450,7 +514,7 @@ QUANT_HTML_BODY = r'''<body>
         </div>
         <button class="btn btn-gold btn-sm" onclick="openRuleModal(null, 'L1', 'ALL')">+ 新增條件</button>
       </div>
-      <div class="muted" style="margin-bottom:10px;">Watchlist 上所有標的在執行開市前推演時，均會強制先執行以下條件（可直接點擊修改）：</div>
+      <div class="muted" style="margin-bottom:10px;">自選清單上所有股票在執行開市前推演時，均會強制先執行以下條件（可直接點擊修改）：</div>
       <div id="macroL1List"></div>
     </div>
 
@@ -484,7 +548,7 @@ QUANT_HTML_BODY = r'''<body>
     </div>
   </div>
 
-  <!-- 主分頁 3：重要日曆（未來 30 日繁體中文宏觀 + Watchlist 財報） -->
+  <!-- 主分頁 3：重要日曆（未來 30 日繁體中文宏觀 + 自選股財報） -->
   <div id="page-cal" class="page">
     <div class="card">
       <div class="card-hd">
@@ -500,12 +564,14 @@ QUANT_HTML_BODY = r'''<body>
 </div>
 
 <nav class="nav-bar">
-  <button class="nav-btn active" id="nav-watch" onclick="switchTab('watch')"><span>📊</span>觀察標的</button>
+  <button class="nav-btn active" id="nav-watch" onclick="switchTab('watch')"><span>⭐</span>自選</button>
   <button class="nav-btn" id="nav-macro" onclick="switchTab('macro')"><span>🌐</span>Macro</button>
   <button class="nav-btn" id="nav-cal" onclick="switchTab('cal')"><span>📅</span>重要日曆</button>
 </nav>
 '''
-# === END: quant_app.py (第 4 段 - 主 HTML 骨架：Watchlist 動態標的雙子頁、Macro 獨立頁與重要日曆) ===
+# === END: quant_app.py (第 4 段 - 主 HTML 骨架：富途風格自選股雙子頁、Macro 獨立頁與重要日曆) ===
+
+
 
 
 # === START: quant_app.py (第 5 段 - 前端 JS 核心狀態、雙色切換、Watchlist動態標的與雙子頁渲染) ===
