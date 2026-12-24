@@ -631,8 +631,15 @@ function switchTab(tab, btn) {
   document.querySelectorAll(".nav-btn").forEach(b => b.classList.remove("active"));
   const target = document.getElementById("page-" + tab);
   if (target) target.classList.add("active");
-  if (btn) btn.classList.add("active");
+  if (btn) {
+    btn.classList.add("active");
+  } else {
+    const autoBtn = document.querySelector('.nav-btn[onclick*="\'' + tab + '\'"]');
+    if (autoBtn) autoBtn.classList.add("active");
+  }
+  localStorage.setItem("ops_last_tab", tab);
 }
+
 ''' + TAG_JS_LOGIC + r'''
 async function submitPin() {
   const input = document.getElementById("pinInput").value.trim();
@@ -823,9 +830,11 @@ function renderRecords() {
 
 document.addEventListener("DOMContentLoaded", () => {
   initTheme();
-  if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("/ops/sw.js").catch(() => {});
-  }
+const savedOpsTab = localStorage.getItem("ops_last_tab");
+if (savedOpsTab && document.getElementById("page-" + savedOpsTab)) {
+  switchTab(savedOpsTab);
+}
+
   if (APP_PIN) {
     document.getElementById("pinMask").classList.add("hidden");
     loadDash(false);
