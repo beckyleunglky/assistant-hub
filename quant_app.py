@@ -1,9 +1,8 @@
-# === START: quant_app.py (第 1 段 - Blueprint 初始化、GAS 批次/單表雙模解析與 Dashboard API) ===
+# === START: quant_app.py (第 1 段 - Blueprint 初始化、GAS 金鑰驗證讀寫與 Dashboard 數據聚合 API) ===
 import os
 import json
 import requests
 from flask import Blueprint, request, jsonify, Response
-from shared_core import GasClient
 from quant_engine import (
     fmt_pct_str,
     load_quant_config,
@@ -23,7 +22,7 @@ quant_bp = Blueprint("quant_bp", __name__)
 
 QUANT_PIN = os.environ.get("QUANT_PIN", os.environ.get("PIN", "2336")).strip()
 QUANT_GAS_URL = os.environ.get("QUANT_GAS_URL", "").strip()
-quant_gas = GasClient(QUANT_GAS_URL)
+QUANT_GAS_SECRET = os.environ.get("QUANT_GAS_SECRET", os.environ.get("GAS_API_SECRET", "2110")).strip()
 
 def _check_quant_pin(req):
     if not QUANT_PIN:
@@ -34,51 +33,18 @@ def _check_quant_pin(req):
         p = str(body.get("pin") or "")
     return str(p).strip() == QUANT_PIN
 
-def _values_to_dicts(values):
-    if not values or not isinstance(values, list) or len(values) < 2:
-        return []
-    headers = [str(h).strip() for h in values[0]]
-    out = []
-    for idx, row in enumerate(values[1:], start=2):
-        if not isinstance(row, list):
-            continue
-        item = {"_row": idx, "_cols": row}
-        has_val = False
-        for ci, h in enumerate(headers):
-            val = row[ci] if ci < len(row) else ""
-            if h:
-                item[h] = val
-            if str(val).strip() != "":
-                has_val = True
-        if has_val:
-            out.append(item)
-    return out
-
 def q_gas_get(sheet_name):
     if not QUANT_GAS_URL:
         return []
-    # 1. 優先使用 shared_core.GasClient (與 Ops / Genie 完全相同的讀取協定)
     try:
-        vals = quant_gas.read_sheet(sheet_name, use_cache=False)
-        if vals and isinstance(vals, list) and len(vals) >= 2:
-            return _values_to_dicts(vals)
-    except Exception:
-        pass
-    # 2. 後備直連讀取
-    try:
-        r = requests.get(f"{QUANT_GAS_URL}?sheet={sheet_name}", timeout=15)
+        r = requests.get(
+            QUANT_GAS_URL,
+            params={"key": QUANT_GAS_SECRET, "sheet": sheet_name},
+            timeout=15
+        )
         j = r.json()
-        if isinstance(j, dict):
-            if isinstance(j.get("values"), list):
-                return _values_to_dicts(j["values"])
-            if isinstance(j.get("sheets"), dict) and isinstance(j["sheets"].get(sheet_name), list):
-                return _values_to_dicts(j["sheets"][sheet_name])
-            raw = j.get("data") or j.get("rows") or []
-            if raw and isinstance(raw[0], list):
-                return _values_to_dicts(raw)
-            return raw
-        if isinstance(j, list):
-            return _values_to_dicts(j) if (j and isinstance(j[0], list)) else j
+        if isinstance(j, dict) and j.get("status") == "success":
+            return j.get("rows") or []
     except Exception:
         pass
     return []
@@ -86,40 +52,11 @@ def q_gas_get(sheet_name):
 def q_gas_post(payload):
     if not QUANT_GAS_URL:
         return {"status": "error", "message": "Missing QUANT_GAS_URL"}
-    sheet_name = payload.get("sheet", "")
-    action = payload.get("action", "append")
-    data = payload.get("data")
-
     try:
-        vals = quant_gas.read_sheet(sheet_name, use_cache=False) or []
-        headers = [str(h).strip() for h in vals[0]] if (vals and isinstance(vals[0], list)) else []
-
-        gas_body = {"sheet": sheet_name, "action": action}
-        if action == "delete":
-            gas_body["row_index"] = int(payload.get("row") or payload.get("row_index") or 0)
-        elif action == "update":
-            row_idx = int(payload.get("row") or payload.get("row_index") or 0)
-            gas_body["row_index"] = row_idx
-            if isinstance(data, dict) and headers and 2 <= row_idx <= len(vals):
-                cur_row = list(vals[row_idx - 1])
-                while len(cur_row) < len(headers):
-                    cur_row.append("")
-                for k, v in data.items():
-                    if k in headers:
-                        cur_row[headers.index(k)] = v
-                gas_body["row"] = cur_row
-                gas_body["data"] = data
-        elif action == "append":
-            items = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
-            if items and headers:
-                rows_2d = [[it.get(h, "") for h in headers] for it in items]
-                gas_body["rows"] = rows_2d
-                gas_body["data"] = data
-
-        res = quant_gas.post_json(gas_body)
-        if isinstance(res, dict) and res.get("ok") and "status" not in res:
-            res["status"] = "success"
-        return res
+        body = dict(payload)
+        body["key"] = QUANT_GAS_SECRET
+        r = requests.post(QUANT_GAS_URL, json=body, timeout=20)
+        return r.json()
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -144,15 +81,14 @@ def quant_dash():
     watchlist = []
     tickers = []
     for w in watch_rows:
-        cols = w.get("_cols") or []
-        tk = str(w.get("Ticker") or (cols[0] if len(cols) > 0 else "")).strip().upper()
+        tk = str(w.get("Ticker") or "").strip().upper()
         if tk and tk != "TICKER":
             tickers.append(tk)
             watchlist.append({
                 "row": w.get("_row"),
                 "ticker": tk,
-                "asset_type": str(w.get("Asset_Type") or (cols[1] if len(cols) > 1 else "STOCK")).strip(),
-                "added_date": str(w.get("Added_Date") or (cols[2] if len(cols) > 2 else "")).strip()
+                "asset_type": str(w.get("Asset_Type") or "STOCK").strip(),
+                "added_date": str(w.get("Added_Date") or "").strip()
             })
 
     rules = ensure_default_rules(q_gas_get, q_gas_post, tickers)
@@ -161,9 +97,8 @@ def quant_dash():
     cal_rows = q_gas_get("Catalyst_Calendar") or []
 
     def _norm_log(r):
-        cols = r.get("_cols") or []
-        dt = str(r.get("Date") or (cols[0] if len(cols) > 0 else "")).strip()[:10]
-        tk = str(r.get("Ticker") or r.get("Category") or (cols[1] if len(cols) > 1 else "")).strip().upper()
+        dt = str(r.get("Date") or "").strip()[:10]
+        tk = str(r.get("Ticker") or r.get("Category") or "").strip().upper()
         if tk == "MARKET":
             tk = "SPY"
         elif tk == "GOLD":
@@ -172,34 +107,33 @@ def quant_dash():
             "row": r.get("_row"),
             "date": dt,
             "ticker": tk,
-            "pre_dir": str(r.get("Pre_Pred_Dir") or (cols[2] if len(cols) > 2 else "")),
-            "pre_pct": fmt_pct_str(r.get("Pre_Pred_Pct") or (cols[3] if len(cols) > 3 else "")),
-            "pre_analysis": str(r.get("Pre_Analysis") or (cols[4] if len(cols) > 4 else "")),
-            "post_pct": fmt_pct_str(r.get("Post_Actual_Pct") or (cols[5] if len(cols) > 5 else "")),
-            "post_analysis": str(r.get("Post_Analysis") or (cols[6] if len(cols) > 6 else "")),
-            "lesson": str(r.get("Reflection_Lesson") or (cols[7] if len(cols) > 7 else "")),
-            "updated_at": str(r.get("Updated_At") or (cols[8] if len(cols) > 8 else "")),
-            "status": str(r.get("Status") or (cols[9] if len(cols) > 9 else ""))
+            "pre_dir": str(r.get("Pre_Pred_Dir") or ""),
+            "pre_pct": fmt_pct_str(r.get("Pre_Pred_Pct")),
+            "pre_analysis": str(r.get("Pre_Analysis") or ""),
+            "post_pct": fmt_pct_str(r.get("Post_Actual_Pct")),
+            "post_analysis": str(r.get("Post_Analysis") or ""),
+            "lesson": str(r.get("Reflection_Lesson") or ""),
+            "updated_at": str(r.get("Updated_At") or ""),
+            "status": str(r.get("Status") or "")
         }
 
-    records = [_norm_log(r) for r in reversed(stk_logs[-80:]) if r.get("Date") or (r.get("_cols") and r["_cols"][0])]
+    records = [_norm_log(r) for r in reversed(stk_logs[-80:]) if r.get("Date")]
     for r in reversed(mkt_logs[-40:]):
-        if r.get("Date") or (r.get("_cols") and r["_cols"][0]):
+        if r.get("Date"):
             records.append(_norm_log(r))
     records.sort(key=lambda x: x["date"], reverse=True)
 
     calendar = []
     for c in cal_rows:
-        cols = c.get("_cols") or []
-        dt = str(c.get("Date") or (cols[0] if len(cols) > 0 else "")).strip()[:10]
-        title = str(c.get("Title") or (cols[3] if len(cols) > 3 else "")).strip()
+        dt = str(c.get("Date") or "").strip()[:10]
+        title = str(c.get("Title") or "").strip()
         if dt and title and dt != "Date":
             calendar.append({
                 "date": dt,
-                "ticker": str(c.get("Ticker") or (cols[1] if len(cols) > 1 else "MACRO")).upper(),
-                "event_type": str(c.get("Event_Type") or (cols[2] if len(cols) > 2 else "重要事件")),
+                "ticker": str(c.get("Ticker") or "MACRO").upper(),
+                "event_type": str(c.get("Event_Type") or "重要事件"),
                 "title": title,
-                "impact_note": str(c.get("Impact_Note") or (cols[4] if len(cols) > 4 else ""))
+                "impact_note": str(c.get("Impact_Note") or "")
             })
     calendar.sort(key=lambda x: x["date"])
 
@@ -211,7 +145,7 @@ def quant_dash():
         "records": records,
         "calendar": calendar
     })
-# === END: quant_app.py (第 1 段 - Blueprint 初始化、GAS 批次/單表雙模解析與 Dashboard API) ===
+# === END: quant_app.py (第 1 段 - Blueprint 初始化、GAS 金鑰驗證讀寫與 Dashboard 數據聚合 API) ===
 
 
 
