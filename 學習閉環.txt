@@ -1,81 +1,106 @@
-# 📊 Quant — 環球新聞與兩層自進化量化投資系統
+# 📈 Quant 量化推演中控系統（重構核心版 v2.0）
 
-結合 **雙源即時報價（Yahoo / Finnhub）**、**Google News 環球財經新聞 RSS**、**未來 30 日宏觀與財報日曆自動同步**，以及 **三維時間軸收市覆盤（開市前新聞預期 vs 盤中突發新聞 vs 收市實際表現）** 的全動態量化輔助 PWA 應用程式。
+基於 **Flask + Google Apps Script (GAS) + Google Sheets + AI 推演引擎** 的個人量化分析與覆盤系統。
 
-## 1. 核心架構與檔案分段索引
+---
 
-* **`app.py`**：主 Flask 入口，掛載 `/quant` 藍圖並提供健康檢查 `/health`。
-* **`shared_core.py`**：共用 AI 降級呼叫引擎（Gemini / Groq / OpenRouter 自動切換）、JSON 安全解析器與 GAS 連線封裝。
-* **`quant_engine.py`（4 段式核心引擎，零硬編碼條件）**：
-  * **Base & Part 1**：雙源即時報價與技術指標（RSI14 / MA20 / MA50 / MA200）、美股及期權手續費計算、動態讀取/寫入 Google Sheet `System_Rules`、免費 Google News 財經 RSS 抓取（`24h` 盤前與 `8h` 盤中視窗）。
-  * **Part 2**：兩層規則分類器（`L1_GLOBAL` 全域 ＋ `L2_INDEX` / `L2_GOLD` / `L2_STOCK` 分類專屬）與全自動 Online 同步日曆（未來 30 日 FOMC/CPI/PCE/NFP 宏觀事件 + Watchlist 財報日 + 同步狀態寫入 `CAL_SYNC_STATUS`）。
-  * **Part 3**：開市前推演引擎（結合技術指標、日曆催化、環球與個股新聞、兩層實戰鐵律輸出 1D/30D 預測）。
-  * **Part 4**：收市三維覆盤引擎與統一排程入口 `run_quant_cron`（開市前排程自動順便同步日曆；收市後比對盤前預期、盤中 8 小時新聞與收市表現，自動判定 `[新聞催化]` 或 `[技術面]` 並累積更新鐵律與 `RULES_LAST_UPDATED`）。
-* **`quant_app.py`（10 段式前端與 API 路由）**：
-  * **第 1 段**：Blueprint、PIN 碼驗證、PWA 圖示/Manifest 與 10 張 Google Sheet 並行讀取 (`/api/dash`)。
-  * **第 2 段**：觀察股、實倉/模擬倉流水、日曆手動/Online 同步、兩層動態規則儲存 (`/api/rules`)、研究筆記與 Cron 觸發路由 (`/api/cron`)。
-  * **第 3 段**：雙主題視覺 CSS（暖焦糖金預設主題 + 夜間深色主題）。
-  * **第 4 段**：市場觀察頁置頂「📜 AI 最新實戰鐵律看板（附 Last Updated）」、4 個次分頁（大市 / 金價 / 重要日曆狀態列 / 觀察股）與底部導航。
-  * **第 5 段**：前端核心設定、主題切換、PIN 解鎖與次分頁切換 (`switchMktSub`)。
-  * **第 5B 段**：儀表板資料非同步載入 (`loadDash`) 與即時報價刷新 (`refreshMarketQuotes`)。
-  * **第 6A-1 段**：大市與黃金預測氣泡渲染 (`renderMarketLogs`) 與日曆列表渲染 (`renderCatalysts`)。
-  * **第 6A-2 段**：觀察股清單渲染 (`renderWatchlist`) 與日曆/觀察股/手動推演按鈕操作。
-  * **第 6B 段**：分頁獨立第二層實戰鐵律看板 (`renderTwoLayerBanner`，切換大市/黃金/個股時自動切換對應第二層，日曆頁自動隱藏) 與兩層動態規則庫編輯器 (`_renderBrainView`)。
-  * **第 6C 段**：HTML 尾段與共用筆記引擎掛載。
+## 🏗️ 1. 系統核心架構與檔案結構
 
-## 2. Google Sheet 分頁結構（GAS 自動建表）
+| 檔案名稱 | 角色與職責 | 分段結構 |
+| :--- | :--- | :--- |
+| **`quant_engine.py`** | 核心運算與 AI 推演引擎（Yahoo 報價與技術指標、`0.00%` 百分比標準化、三層規則 CRUD 與升級、30日中文日曆同步、開市前推演、收市 8 小時新聞三維覆盤） | 第 1 ~ 4 段 |
+| **`quant_app.py`** | Flask 藍圖路由與前端 SPA 介面（GAS `key` 驗證連線、富途牛牛風格「⭐ 自選」雙子分頁、獨立「🌐 Macro」頁、「📅 重要日曆」、淺/深雙色主題切換） | 第 1 ~ 6 段 |
+| **`shared_core.py`** | 跨系統共用核心（`ask_ai`、`safe_json_extract`、`GasClient` 等基礎工具） | 共用模組 |
+| **Google Apps Script** | 試算表讀寫後端（透過 `API_SECRET` 驗證 `doGet` 與 `doPost`） | GAS 1/3 ~ 3/3 |
 
-系統連接 Google Apps Script (`Code.gs`) 後自動建立並維護以下分頁：
-* **`System_Rules`**：`Rule_Key | Rule_Value | Updated_At`（存放兩層鐵律 `L1_GLOBAL_*` / `L2_*`、新聞關鍵字 `NEWS_KEYWORDS`、誤差門檻 `UPDATE_THRESHOLD`、條數上限 `MAX_RULES_PER_LAYER`、日曆同步狀態 `CAL_SYNC_STATUS` 與規則最後更新時間 `RULES_LAST_UPDATED`）。
-* **`Catalyst_Calendar`**：`Date | Ticker | Event_Type | Title | Impact_Note`（未來 30 日宏觀數據與個股財報日）。
-* **`Market_Logs` / `Stock_Logs`**：記錄每日開市前預測、盤前新聞摘要、收市實際波幅與三維覆盤歸因結論。
-* **`Watchlist` / `Real_Trades` / `Paper_Trades` / `Stock_Projects` / `Stock_Chats` / `notes`**：觀察清單、實倉/模擬倉流水及研究筆記。
+---
 
-## 3. 自動化排程設定（`cron-job.org`）
+## 🗄️ 2. Google Sheets 資料表結構（必備分頁）
 
-* **開市前推演＋自動同步日曆（建議美股開市前 30–60 分鐘執行）**：
-  * URL：`https://<你的網域>/quant/api/cron?mode=pre&secret=<CRON_SECRET>`
-  * 執行內容：自動同步未來 30 日宏觀與財報日曆 ➔ 抓取過去 24 小時環球與標的財經新聞 ➔ 結合兩層鐵律生成 1D/30D 推演。
-* **收市後三維覆盤＋累積進化（建議美股收市後 30 分鐘執行）**：
-  * URL：`https://<你的網域>/quant/api/cron?mode=post&secret=<CRON_SECRET>`
-  * 執行內容：抓取盤中過去 8 小時突發新聞 ➔ 比對開市前預期與收市表現 ➔ 判定 `[新聞催化]` 或 `[技術面]` ➔ 更新兩層累積鐵律與 `RULES_LAST_UPDATED`。
+| 分頁名稱 | 欄位表頭（第 1 列） | 用途說明 |
+| :--- | :--- | :--- |
+| **`Watchlist`** | `Ticker` \| `Asset_Type` \| `Added_Date` | 系統核心自選股清單（動態驅動前端頁籤與每日自動排程） |
+| **`Quant_Rules`** | `RuleID` \| `Layer (L1/L2/L3)` \| `Target (ALL/US/GOLD/個股代號)` \| `Content` \| `VerifyCount` \| `Status (active/archived)` \| `UpdatedAt` | 統一儲存三層規則庫（L1 Macro、L2 個股專屬、L3 覆盤實驗室） |
+| **`Quant_Config`** | `Key` \| `Value` \| `Description` \| `UpdatedAt` | 儲存可調參數（新聞回溯時數、升級門檻、搜尋關鍵字、AI 額外指令） |
+| **`Stock_Logs`** | `Date` \| `Ticker` \| `Pre_Pred_Dir` \| `Pre_Pred_Pct` \| `Pre_Analysis` \| `Post_Actual_Pct` \| `Post_Analysis` \| `Reflection_Lesson` \| `Updated_At` \| `Status` | 記錄各標的每日開市前基準價、1D/30D 預測、收市覆盤與結論 |
+| **`Market_Logs`** | `Date` \| `Category` \| `Pre_Pred_Dir` \| `Pre_Pred_Pct` \| `Pre_Analysis` \| `Post_Actual_Pct` \| `Post_Analysis` \| `Reflection_Lesson` \| `Updated_At` \| `Status` | 向下相容舊版大市/黃金歷史紀錄（自動正規化對應至 `SPY` / `GC=F`） |
+| **`Catalyst_Calendar`** | `Date` \| `Ticker` \| `Event_Type` \| `Title` \| `Impact_Note` | 繁體中文未來 30 日宏觀經濟日曆與自選股財報日 |
+
+---
+
+## 🧠 3. 三層規則閉環與 UI 呈現設計
+
+### 第一層（`L1` · `🌐 Macro` 獨立分頁）
+* **定位**：Applied for All（所有自選股開市前推演必讀底線）。
+* **預設條目**：
+  * `1.1` 抓取上一次收市後的環球財經新聞進行分析
+  * `1.2` 分析未來 30 日大市重要日程
+* **可編輯參數**：盤中突發新聞抓取時數（預設 `8` 小時）、L3 建議升級驗證次數門檻（預設 `3` 次）、環球新聞搜尋關鍵字、額外全域分析提示。
+
+### 第二層（`L2` · 各股 `📜 相關規則` 子分頁上半部）
+* **定位**：Tailor-Made（針對單一自選股的專屬分析條件與已驗證正式規則）。
+* **預設條目**：
+  * `2.1` 抓取上一次收市後的 `[股票號]` 新聞進行分析
+  * `2.2` 分析 `[股票號]` 未來 30 日宏觀與財報日曆
+  * `2.3 ...` 由第三層驗證後透過「⬆️ 推上 L2」升級晉升的規則。
+
+### 第三層（`L3` · 各股 `📜 相關規則` 子分頁下半部）
+* **定位**：每日覆盤實驗室（待驗證規律孵化池）。
+* **運作機制**：
+  1. 收市覆盤抓取過去 `8` 小時盤中突發新聞，比對開市前預期與實際收市表現，判定主導原因為 **`[新聞催化]`** 或 **`[技術面]`**。
+  2. 若出現非一次性突發新聞的可複用價格規律，自動提煉並寫入 `L3`（初始驗證 `1 次`）；若既有 `L3` 規律再次應驗，自動 `VerifyCount + 1`。
+  3. 每條 `L3` 規律提供 **`⬆️ 推上 L2`**（升級為正式規則）與 **`🗑️ Drop`**（淘汰刪除）雙按鈕。
+
+### 三段式統一氣泡（`📈 開市推演與收市覆盤` 子分頁）
+* 支援切換 **`⚡ 即日 (1D)`** 與 **`📆 30D 趨勢`**（30D 隨每日推演自然累積）。
+* 每筆紀錄呈現為單一完整氣泡卡片，內部分為三段：
+  * **1️⃣ 開市前推演**：日期、`[基準 $價格]`、`預測 升/跌 0.00%` 與分析依據。
+  * **2️⃣ 收市覆盤（過去 8H 新聞比對）**：實際收市 `0.00%`、`[📰 新聞催化]` / `[📐 技術面]` 標籤與差異原因。
+  * **3️⃣ 覆盤結果**：核心結論（同步納入第三層規律統計）。
+
+---
+
+## ⚙️ 4. 環境變數設定（Render）
+
+| 變數名稱 | 說明 | 預設 / 範例值 |
+| :--- | :--- | :--- |
+| `QUANT_PIN` | 前端解鎖 PIN 碼 | `2336` |
+| `QUANT_GAS_URL` | Google Apps Script Web App 部署網址 | `https://google.com` |
+| `QUANT_GAS_SECRET` | 與 GAS `API_SECRET` 一致的通訊金鑰 | `2110` |
+| `CRON_SECRET` | 自動排程觸發密鑰（選填，預設同 `QUANT_PIN`） | `2336` |
+
+---
+
+## 🔌 5. 主要 API 端點一覽
+
+* `GET /quant/app`：載入 Quant 網頁主介面
+* `GET /quant/api/dash`：聚合讀取 `Quant_Config`、`Watchlist`、`Quant_Rules`、`Stock_Logs`、`Market_Logs`、`Catalyst_Calendar`
+* `POST /quant/api/rules`：三層規則新增/修改 (`save`)、升級 (`promote`)、刪除 (`delete`)
+* `POST /quant/api/config`：更新 `Quant_Config` 參數
+* `POST /quant/api/watchlist`：新增/移除自選股並自動建立預設 `L2` 規則
+* `POST /quant/api/run`：手動觸發單一標的開市前推演 (`pre`)、收市覆盤 (`post`) 或同步中文日曆 (`sync_cal`)
+* `GET|POST /quant/api/cron/<pre|post>?key=...`：供外部排程器定時批量執行全部自選股推演與覆盤
+
+---
+
+## 📌 6. 後續待擴充模組（待核心穩定後接入）
+* **持倉與交易損益模組**（`Real_Trades` / `Paper_Trades` + 富途美股期權手續費計算器）
+* **AI 個股深度研究室**（`Stock_Projects` / `Stock_Chats` 獨立對話）
 
 
-  
-一、 每日全自動閉環運作流程
-
-1. 開市前階段（mode=pre，每日開市前自動觸發）
-	• 自動同步日曆：檢查並抓入未來 30 日美國宏觀數據（FOMC、CPI、PCE、NFP）及觀察股財報日，並將抓取時間與狀態更新至日曆頂部狀態列（CAL_SYNC_STATUS）。
-	• 多維度情報輸入：同步讀取過去 24 小時環球財經新聞＋標的相關新聞（按你在 App 設定的 NEWS_KEYWORDS）、即時技術指標（RSI14、MA20/50/200）及未來日曆。
-	• 雙層鐵律約束推演：強制 AI 同時遵守 第一層（全域鐵律） 與 第二層（資產專屬鐵律），輸出 1D 即日與 30D 波段預測，並連同「開市前新聞摘要」寫入 Market_Logs / Stock_Logs。
-2. 收市後階段（mode=post，每日收市後自動觸發）
-	• 抓取盤中突發新聞：額外抓取過去 8 小時（美股整個交易時段）發生的新聞頭條。
-	• 三維時間軸交叉比對：將 ① 開市前新聞預期、② 盤中 8 小時突發新聞 與 ③ 收市實際漲跌幅 放埋一齊做因果歸因。
-
-二、 收市三維覆盤歸因邏輯（避免誤殺技術指標）
-
-
-收市覆盤比對情況	AI 歸因判定	鐵律進化動作
-睇錯方向／誤差超標，但盤中出現重大突發新聞（如官員放鷹、地緣突發）	[新聞催化] 主導	不懲罰技術指標；提煉「突發新聞出現時該資產的反應規律」，寫入第一層或對應第二層。
-睇錯方向／誤差超標，且盤中無重大新聞	[技術面] 主導	檢討技術指標盲點（如強勢股超買續升、無量假突破），修正對應第二層專屬規律。
-預測方向與波幅準確	[預測準確]	不改寫條文，僅在該條鐵律後方自動累加驗證次數（驗證: X次），強化有效規律。
-
-二、 收市三維覆盤歸因邏輯（避免誤殺技術指標）Export to Sheets
-
-三、 兩層累積鐵律架構（分頁獨立顯示 ＋ 防覆寫保護）
-
-• 第一層：全域鐵律（L1_GLOBAL_1D / 30D — Apply For All）
-	• 作用：所有市場共用（環球宏觀新聞解讀、數據公佈日避險原則、利率與資金流向大原則），置頂顯示於各個市場觀察分頁。
-• 第二層：分類專屬鐵律（隨頁面自動切換，日曆頁自動隱藏）
-	• 美股大市（L2_INDEX_1D / 30D）：針對 SPY、QQQ 的動能與均線支撐規律。
-	• 黃金專屬（L2_GOLD_1D / 30D）：針對 GC=F 的美元指數、實質利率與避險溢價回吐規律。
-	• 觀察個股（L2_STOCK_1D / 30D）：針對 Watchlist 個股的財報前 IV 波幅與相對強弱規律。
-• 可見可累積機制：每條規律以 [Rxx] [新聞催化/技術面] 內容 (Updated: YYYY-MM-DD | 驗證: X次) 條目式累積保留；滿上限（預設 8 條）時自動合併相似舊規律，每次更新同步刷新看板右上角的 Last Updated 時間戳記。
-
-四、 全動態控制（零寫死喺 Code）
-
-所有控制開關全部存於 Google Sheet System_Rules，隨時打開 App 「📂 研究筆記 ➔ 🧠 閉環規則」 即可修改並即時生效：
-• NEWS_KEYWORDS：自訂每日抓取的環球財經新聞關鍵字。
-• UPDATE_THRESHOLD：設定誤差超過幾多 %（預設 1.5%）先准 AI 修改鐵律。
-• MAX_RULES_PER_LAYER：設定每層最多保留幾多條累積鐵律（預設 8 條）。
-• PRE_RULES / POST_RULES：隨時微調開市前推演與收市覆盤的 AI 思考指令。
+  [階段 1：開市前推演 Pre-Market]
+       │  讀取 L1 (Macro) + L2 (該股正式規則) + L3 (待驗證規律)
+       │  鎖定出 Record 當刻基準價 ($Price) + 未來30日中文日曆 + 隔夜新聞
+       ▼
+  [階段 2：收市三維覆盤 Post-Market]
+       │  抓取過去 8 小時（美股交易時段）盤中突發新聞頭條
+       │  對比「開市前預期 (0.00%)」vs「實際收市表現 (0.00%)」
+       ▼
+  [階段 3：雙軌誤差歸因與驗證統計]
+       ├── 判定 [📰 新聞催化]（突發黑天鵝/消息驅動）➔ 僅記錄於當日覆盤，不生成新規則（防雜訊污染）
+       └── 判定 [📐 技術面]（結構/價格慣性偏差）  ➔ 提煉精簡規律寫入第三層 L3（初始驗證 1 次）
+       │  同時核對既有 L3 規律是否應驗 ➔ 應驗則 VerifyCount + 1
+       ▼
+  [階段 4：人工治理與規則晉升 Human-in-the-Loop]
+       ├── 驗證達標（如 ≥ 3 次）➔ 點擊「⬆️ 推上 L2」晉升為該股長期正式規則
+       └── 失效或過時規律       ➔ 點擊「🗑️ Drop」直接淘汰移除
