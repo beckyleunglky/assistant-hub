@@ -1,8 +1,9 @@
-# === START: quant_app.py (第 1 段 - Blueprint 初始化、GAS 二維陣列解析與 Dashboard 數據聚合 API) ===
+# === START: quant_app.py (第 1 段 - Blueprint 初始化、GAS 批次/單表雙模解析與 Dashboard API) ===
 import os
 import json
 import requests
 from flask import Blueprint, request, jsonify, Response
+from shared_core import GasClient
 from quant_engine import (
     fmt_pct_str,
     load_quant_config,
@@ -22,6 +23,7 @@ quant_bp = Blueprint("quant_bp", __name__)
 
 QUANT_PIN = os.environ.get("QUANT_PIN", os.environ.get("PIN", "2336")).strip()
 QUANT_GAS_URL = os.environ.get("QUANT_GAS_URL", "").strip()
+quant_gas = GasClient(QUANT_GAS_URL)
 
 def _check_quant_pin(req):
     if not QUANT_PIN:
@@ -40,11 +42,12 @@ def _values_to_dicts(values):
     for idx, row in enumerate(values[1:], start=2):
         if not isinstance(row, list):
             continue
-        item = {"_row": idx}
+        item = {"_row": idx, "_cols": row}
         has_val = False
         for ci, h in enumerate(headers):
             val = row[ci] if ci < len(row) else ""
-            item[h] = val
+            if h:
+                item[h] = val
             if str(val).strip() != "":
                 has_val = True
         if has_val:
@@ -54,20 +57,28 @@ def _values_to_dicts(values):
 def q_gas_get(sheet_name):
     if not QUANT_GAS_URL:
         return []
+    # 1. 優先使用 shared_core.GasClient (與 Ops / Genie 完全相同的讀取協定)
+    try:
+        vals = quant_gas.read_sheet(sheet_name, use_cache=False)
+        if vals and isinstance(vals, list) and len(vals) >= 2:
+            return _values_to_dicts(vals)
+    except Exception:
+        pass
+    # 2. 後備直連讀取
     try:
         r = requests.get(f"{QUANT_GAS_URL}?sheet={sheet_name}", timeout=15)
         j = r.json()
-        if isinstance(j, dict) and isinstance(j.get("values"), list):
-            return _values_to_dicts(j["values"])
-        if isinstance(j, list):
-            if j and isinstance(j[0], list):
-                return _values_to_dicts(j)
-            return j
         if isinstance(j, dict):
+            if isinstance(j.get("values"), list):
+                return _values_to_dicts(j["values"])
+            if isinstance(j.get("sheets"), dict) and isinstance(j["sheets"].get(sheet_name), list):
+                return _values_to_dicts(j["sheets"][sheet_name])
             raw = j.get("data") or j.get("rows") or []
             if raw and isinstance(raw[0], list):
                 return _values_to_dicts(raw)
             return raw
+        if isinstance(j, list):
+            return _values_to_dicts(j) if (j and isinstance(j[0], list)) else j
     except Exception:
         pass
     return []
@@ -80,9 +91,7 @@ def q_gas_post(payload):
     data = payload.get("data")
 
     try:
-        # 讀取標題列以支援陣列型 GAS doPost (rows / row / row_index)
-        r_head = requests.get(f"{QUANT_GAS_URL}?sheet={sheet_name}", timeout=12).json()
-        vals = r_head.get("values") if isinstance(r_head, dict) else (r_head if isinstance(r_head, list) else [])
+        vals = quant_gas.read_sheet(sheet_name, use_cache=False) or []
         headers = [str(h).strip() for h in vals[0]] if (vals and isinstance(vals[0], list)) else []
 
         gas_body = {"sheet": sheet_name, "action": action}
@@ -103,14 +112,11 @@ def q_gas_post(payload):
         elif action == "append":
             items = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
             if items and headers:
-                rows_2d = []
-                for it in items:
-                    rows_2d.append([it.get(h, "") for h in headers])
+                rows_2d = [[it.get(h, "") for h in headers] for it in items]
                 gas_body["rows"] = rows_2d
                 gas_body["data"] = data
 
-        r = requests.post(QUANT_GAS_URL, json=gas_body, timeout=20)
-        res = r.json()
+        res = quant_gas.post_json(gas_body)
         if isinstance(res, dict) and res.get("ok") and "status" not in res:
             res["status"] = "success"
         return res
@@ -138,14 +144,15 @@ def quant_dash():
     watchlist = []
     tickers = []
     for w in watch_rows:
-        tk = str(w.get("Ticker") or "").strip().upper()
-        if tk:
+        cols = w.get("_cols") or []
+        tk = str(w.get("Ticker") or (cols[0] if len(cols) > 0 else "")).strip().upper()
+        if tk and tk != "TICKER":
             tickers.append(tk)
             watchlist.append({
                 "row": w.get("_row"),
                 "ticker": tk,
-                "asset_type": str(w.get("Asset_Type") or "STOCK").strip(),
-                "added_date": str(w.get("Added_Date") or "").strip()
+                "asset_type": str(w.get("Asset_Type") or (cols[1] if len(cols) > 1 else "STOCK")).strip(),
+                "added_date": str(w.get("Added_Date") or (cols[2] if len(cols) > 2 else "")).strip()
             })
 
     rules = ensure_default_rules(q_gas_get, q_gas_post, tickers)
@@ -153,41 +160,46 @@ def quant_dash():
     mkt_logs = q_gas_get("Market_Logs") or []
     cal_rows = q_gas_get("Catalyst_Calendar") or []
 
-    def _norm_log(r, tk_override=""):
-        tk = tk_override or str(r.get("Ticker") or r.get("Category") or "").strip().upper()
+    def _norm_log(r):
+        cols = r.get("_cols") or []
+        dt = str(r.get("Date") or (cols[0] if len(cols) > 0 else "")).strip()[:10]
+        tk = str(r.get("Ticker") or r.get("Category") or (cols[1] if len(cols) > 1 else "")).strip().upper()
         if tk == "MARKET":
             tk = "SPY"
         elif tk == "GOLD":
             tk = "GC=F"
         return {
             "row": r.get("_row"),
-            "date": str(r.get("Date") or "")[:10],
+            "date": dt,
             "ticker": tk,
-            "pre_dir": str(r.get("Pre_Pred_Dir") or ""),
-            "pre_pct": fmt_pct_str(r.get("Pre_Pred_Pct")),
-            "pre_analysis": str(r.get("Pre_Analysis") or ""),
-            "post_pct": fmt_pct_str(r.get("Post_Actual_Pct")),
-            "post_analysis": str(r.get("Post_Analysis") or ""),
-            "lesson": str(r.get("Reflection_Lesson") or ""),
-            "updated_at": str(r.get("Updated_At") or ""),
-            "status": str(r.get("Status") or "")
+            "pre_dir": str(r.get("Pre_Pred_Dir") or (cols[2] if len(cols) > 2 else "")),
+            "pre_pct": fmt_pct_str(r.get("Pre_Pred_Pct") or (cols[3] if len(cols) > 3 else "")),
+            "pre_analysis": str(r.get("Pre_Analysis") or (cols[4] if len(cols) > 4 else "")),
+            "post_pct": fmt_pct_str(r.get("Post_Actual_Pct") or (cols[5] if len(cols) > 5 else "")),
+            "post_analysis": str(r.get("Post_Analysis") or (cols[6] if len(cols) > 6 else "")),
+            "lesson": str(r.get("Reflection_Lesson") or (cols[7] if len(cols) > 7 else "")),
+            "updated_at": str(r.get("Updated_At") or (cols[8] if len(cols) > 8 else "")),
+            "status": str(r.get("Status") or (cols[9] if len(cols) > 9 else ""))
         }
 
-    records = [_norm_log(r) for r in reversed(stk_logs[-80:]) if r.get("Date")]
+    records = [_norm_log(r) for r in reversed(stk_logs[-80:]) if r.get("Date") or (r.get("_cols") and r["_cols"][0])]
     for r in reversed(mkt_logs[-40:]):
-        if r.get("Date"):
+        if r.get("Date") or (r.get("_cols") and r["_cols"][0]):
             records.append(_norm_log(r))
     records.sort(key=lambda x: x["date"], reverse=True)
 
     calendar = []
     for c in cal_rows:
-        if c.get("Date") and c.get("Title"):
+        cols = c.get("_cols") or []
+        dt = str(c.get("Date") or (cols[0] if len(cols) > 0 else "")).strip()[:10]
+        title = str(c.get("Title") or (cols[3] if len(cols) > 3 else "")).strip()
+        if dt and title and dt != "Date":
             calendar.append({
-                "date": str(c.get("Date"))[:10],
-                "ticker": str(c.get("Ticker") or "MACRO").upper(),
-                "event_type": str(c.get("Event_Type") or "重要事件"),
-                "title": str(c.get("Title") or ""),
-                "impact_note": str(c.get("Impact_Note") or "")
+                "date": dt,
+                "ticker": str(c.get("Ticker") or (cols[1] if len(cols) > 1 else "MACRO")).upper(),
+                "event_type": str(c.get("Event_Type") or (cols[2] if len(cols) > 2 else "重要事件")),
+                "title": title,
+                "impact_note": str(c.get("Impact_Note") or (cols[4] if len(cols) > 4 else ""))
             })
     calendar.sort(key=lambda x: x["date"])
 
@@ -199,7 +211,8 @@ def quant_dash():
         "records": records,
         "calendar": calendar
     })
-# === END: quant_app.py (第 1 段 - Blueprint 初始化、GAS 二維陣列解析與 Dashboard 數據聚合 API) ===
+# === END: quant_app.py (第 1 段 - Blueprint 初始化、GAS 批次/單表雙模解析與 Dashboard API) ===
+
 
 
 
@@ -574,7 +587,7 @@ QUANT_HTML_BODY = r'''<body>
 
 
 
-# === START: quant_app.py (第 5 段 - 前端 JS 核心狀態、雙色切換、Watchlist動態標的與雙子頁渲染) ===
+# === START: quant_app.py (第 5 段 - 前端 JS 核心狀態、自選股切換與三段式統一氣泡卡片渲染) ===
 QUANT_JS_PART1 = r'''<script>
 const BASE_PATH = "/quant";
 let APP_PIN = localStorage.getItem("quant_pin") || "";
@@ -706,7 +719,7 @@ function renderWatchSection() {
   const watch = DASH_DATA.watchlist || [];
   const bar = document.getElementById("watchTickerBar");
   if (!watch.length) {
-    bar.innerHTML = '<span class="muted">尚無觀察標的，請按右側「+ 標的」</span>';
+    bar.innerHTML = '<span class="muted">尚無自選股，請按右側「+ 自選股」</span>';
     return;
   }
   if (!watch.some(w => w.ticker === ACTIVE_TICKER)) {
@@ -722,7 +735,7 @@ function renderWatchSection() {
   document.getElementById("activeTickerHeader").textContent = curObj.ticker;
   document.getElementById("activeTickerType").textContent = curObj.asset_type || "STOCK";
   document.getElementById("activeTickerAdded").textContent = curObj.added_date ? ("加入日期：" + curObj.added_date) : "";
-  document.getElementById("l2CardTitle").textContent = curObj.ticker + " 第二層專屬規則";
+  document.getElementById("l2CardTitle").textContent = curObj.ticker + " 專屬規則";
 
   renderStockRules(curObj.ticker);
   renderStockLogs();
@@ -763,9 +776,9 @@ function renderStockLogs() {
     const part30d = (parts[1] || "").trim();
 
     if (ACTIVE_HORIZON === "30D") {
-      return '<div class="log-item">'
-        + '<div style="display:flex;align-items:center;gap:6px;margin-bottom:5px;">'
-        + '<span style="font-weight:800;font-size:13.5px;">' + r.date + '</span>' + refBadge + '</div>'
+      return '<div class="rule-box" style="margin-bottom:10px;">'
+        + '<div style="display:flex;align-items:center;gap:6px;margin-bottom:6px;">'
+        + '<span style="font-weight:800;font-size:13.5px;">📅 ' + r.date + '</span>' + refBadge + '</div>'
         + '<div style="font-size:13px;line-height:1.55;">' + (part30d || part1d || "當日未記錄 30D 展望") + '</div>'
         + '</div>';
     }
@@ -777,41 +790,56 @@ function renderStockLogs() {
       : (isTechDriver ? '<span class="badge">📐 技術面</span>' : '');
     const cleanPost = (r.post_analysis || "").replace(/\[(新聞催化|技術面)\]\s*/g, "");
 
-    return '<div class="log-item">'
-      + '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:5px;">'
-      + '<span style="font-weight:800;font-size:13.5px;">' + r.date + '</span>'
+    // 三段式統一 Bubble：1. 開市前推演 -> 2. 收市覆盤 -> 3. 覆盤結果（同步進入第三層統計）
+    return '<div class="rule-box" style="margin-bottom:12px;padding:11px 12px;">'
+      + '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid var(--border);">'
+      + '<span style="font-weight:800;font-size:14px;">📅 ' + r.date + '</span>'
       + refBadge
       + pctBadgeHtml("預測 " + r.pre_dir, r.pre_pct)
       + (r.post_pct ? pctBadgeHtml("實際", r.post_pct) : '<span class="muted">待收市覆盤</span>')
       + driverBadge
       + '</div>'
-      + '<div style="font-size:13px;line-height:1.5;margin-bottom:4px;">' + part1d + '</div>'
-      + (cleanPost ? '<div style="font-size:12.5px;background:var(--bg);padding:7px 9px;border-radius:8px;margin-top:4px;"><b>🌃 收市覆盤：</b>' + cleanPost + '</div>' : '')
-      + (r.lesson ? '<div style="font-size:12px;color:var(--gold);margin-top:4px;">💡 結論：' + r.lesson + '</div>' : '')
+      // Part 1: 開市前推演
+      + '<div style="margin-bottom:8px;">'
+      + '<div style="font-size:11.5px;font-weight:800;color:var(--primary);margin-bottom:2px;">1️⃣ 開市前推演</div>'
+      + '<div style="font-size:13px;line-height:1.55;">' + (part1d || "無開市前推演紀錄") + '</div>'
+      + '</div>'
+      // Part 2: 收市覆盤
+      + '<div style="margin-bottom:8px;padding-top:6px;border-top:1px dashed var(--border);">'
+      + '<div style="font-size:11.5px;font-weight:800;color:var(--muted);margin-bottom:2px;">2️⃣ 收市覆盤（過去8H新聞比對）</div>'
+      + '<div style="font-size:13px;line-height:1.55;">' + (cleanPost || '<span class="muted">尚未執行收市覆盤</span>') + '</div>'
+      + '</div>'
+      // Part 3: 覆盤後的結果（同步於第三層統計）
+      + '<div style="padding-top:6px;border-top:1px dashed var(--border);">'
+      + '<div style="font-size:11.5px;font-weight:800;color:var(--up);margin-bottom:2px;">3️⃣ 覆盤結果（已納入第三層規律統計）</div>'
+      + '<div style="font-size:13px;font-weight:600;line-height:1.5;color:var(--gold);">' + (r.lesson || '<span class="muted">待收市後提煉結論</span>') + '</div>'
+      + '</div>'
       + '</div>';
   }).join("");
 }
 '''
-# === END: quant_app.py (第 5 段 - 前端 JS 核心狀態、雙色切換、Watchlist動態標的與雙子頁渲染) ===
+# === END: quant_app.py (第 5 段 - 前端 JS 核心狀態、自選股切換與三段式統一氣泡卡片渲染) ===
 
 
-# === START: quant_app.py (第 6 段 - Macro頁、日曆渲染、規則編號編輯與L3一鍵升級JS) ===
+# === START: quant_app.py (第 6 段 - Macro頁、日曆渲染、規則編輯與 L3 推上L2/Drop 雙按鈕 JS) ===
 QUANT_JS_PART2 = r'''
 function _ruleBoxHtml(r, numPrefix, isL3, threshold) {
   const ready = isL3 && r.verify_count >= threshold;
   const vTag = isL3
     ? ' <span class="badge ' + (ready ? 'badge-gold' : 'badge-up') + '">(' + r.verify_count + '次)</span>'
     : '';
-  const promoteBtn = isL3
-    ? '<button class="btn ' + (ready ? 'btn-gold' : 'btn-sub') + ' btn-sm" onclick="promoteRule(\'' + r.id + '\')">⬆️ 升級至 L2</button>'
-    : '';
+  const actionBtns = isL3
+    ? '<button class="btn ' + (ready ? 'btn-gold' : 'btn-sub') + ' btn-sm" onclick="promoteRule(\'' + r.id + '\')">⬆️ 推上 L2</button>'
+      + '<button class="btn btn-sub btn-sm" onclick="openRuleModal(\'' + r.id + '\')">✏️</button>'
+      + '<button class="btn btn-danger btn-sm" onclick="deleteRule(\'' + r.id + '\', true)">🗑️ Drop</button>'
+    : '<button class="btn btn-sub btn-sm" onclick="openRuleModal(\'' + r.id + '\')">✏️</button>'
+      + '<button class="btn btn-danger btn-sm" onclick="deleteRule(\'' + r.id + '\', false)">🗑️</button>';
+
   return '<div class="rule-box">'
     + '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:6px;">'
     + '<div style="font-size:13.5px;line-height:1.5;flex:1;"><b>' + numPrefix + '</b> ' + r.content + vTag + '</div>'
-    + '<div style="display:flex;gap:4px;flex-shrink:0;">' + promoteBtn
-    + '<button class="btn btn-sub btn-sm" onclick="openRuleModal(\'' + r.id + '\')">✏️</button>'
-    + '<button class="btn btn-danger btn-sm" onclick="deleteRule(\'' + r.id + '\')">🗑️</button>'
-    + '</div></div></div>';
+    + '<div style="display:flex;gap:4px;flex-shrink:0;">' + actionBtns + '</div>'
+    + '</div></div>';
 }
 
 function renderMacroPage() {
@@ -891,8 +919,8 @@ async function saveRuleModal() {
 }
 
 async function promoteRule(ruleId) {
-  if (!confirm("確定將此規律升級推進「第二層 (L2) 專屬規則」？")) return;
-  setSync("升級規則至 L2...");
+  if (!confirm("確定將此規律推上「第二層 (L2) 專屬規則」？")) return;
+  setSync("推上第二層 L2...");
   const res = await fetch(BASE_PATH + "/api/rules", {
     method: "POST",
     headers: apiHeaders(),
@@ -903,9 +931,10 @@ async function promoteRule(ruleId) {
   await loadDash();
 }
 
-async function deleteRule(ruleId) {
-  if (!confirm("確定刪除此規則？")) return;
-  setSync("刪除規則...");
+async function deleteRule(ruleId, isDrop = false) {
+  const msg = isDrop ? "確定 Drop（淘汰並移除）此條待驗證規律？" : "確定刪除此規則？";
+  if (!confirm(msg)) return;
+  setSync(isDrop ? "Drop 規律..." : "刪除規則...");
   await fetch(BASE_PATH + "/api/rules", {
     method: "POST",
     headers: apiHeaders(),
@@ -955,7 +984,7 @@ async function addWatchlist() {
   const asset_type = document.getElementById("newWatchType").value;
   if (!ticker) return alert("請輸入代號");
   document.getElementById("newWatchTicker").value = "";
-  setSync("新增標的...");
+  setSync("新增自選股...");
   await fetch(BASE_PATH + "/api/watchlist", {
     method: "POST",
     headers: apiHeaders(),
@@ -967,8 +996,8 @@ async function addWatchlist() {
 }
 
 async function deleteWatchlist(rowIdx) {
-  if (!confirm("確定移除此標的？")) return;
-  setSync("移除標的...");
+  if (!confirm("確定移除此自選股？")) return;
+  setSync("移除自選股...");
   await fetch(BASE_PATH + "/api/watchlist", {
     method: "POST",
     headers: apiHeaders(),
@@ -1018,6 +1047,6 @@ window.addEventListener("DOMContentLoaded", () => {
 
 def render_quant_html():
     return f"""<!DOCTYPE html><html lang="zh-HK"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"><title>Quant 量化系統</title><style>{QUANT_CSS}</style></head>{QUANT_HTML_BODY}{QUANT_JS_PART1}{QUANT_JS_PART2}"""
-# === END: quant_app.py (第 6 段 - Macro頁、日曆渲染、規則編號編輯與L3一鍵升級JS) ===
+# === END: quant_app.py (第 6 段 - Macro頁、日曆渲染、規則編號編輯與 L3 推上L2/Drop 雙按鈕 JS) ===
 
 
