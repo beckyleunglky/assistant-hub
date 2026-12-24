@@ -4,12 +4,6 @@ import json
 import zlib
 import struct
 import traceback
-from tag_module import (
-    parse_tags_sheet,
-    handle_tag_action,
-    TAG_MODAL_HTML,
-    TAG_JS_LOGIC,
-)
 from concurrent.futures import ThreadPoolExecutor
 from flask import Blueprint, request, jsonify, redirect, Response
 from shared_core import (
@@ -47,6 +41,13 @@ from inventory_module import (
     build_inventory_prompt_block,
     calc_next_inventory_rows,
     INVENTORY_JS_HELPER,
+)
+
+from tag_module import (
+    parse_tags_sheet,
+    handle_tag_action,
+    TAG_MODAL_HTML,
+    TAG_JS_LOGIC,
 )
 
 ops_bp = Blueprint("ops", __name__)
