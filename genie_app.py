@@ -37,6 +37,12 @@ from inventory_module import (
     calc_next_inventory_rows,
     INVENTORY_JS_HELPER,
 )
+from tag_module import (
+    parse_tags_sheet,
+    handle_tag_action,
+    TAG_MODAL_HTML,
+    TAG_JS_LOGIC,
+)
 
 genie_bp = Blueprint("genie", __name__)
 
@@ -283,16 +289,7 @@ def genie_dash():
     inv_summary = get_latest_inventory_summary(sheets.get("Inventory", []), sub_col_name="牌子")
     todos, todo_lists = parse_todo_sheet(sheets.get("to-do", []), "to-do")
     notes = parse_notes_sheet(sheets.get("notes", []), "notes")
-
-    tags = []
-    for tg in _rows_to_dicts(sheets.get("tags", []), "tags"):
-        if tg.get("Tag名稱"):
-            tags.append({
-                "id": tg.get("TagID") or "",
-                "name": tg.get("Tag名稱") or "",
-                "template": tg.get("預設欄位模板") or "",
-                "category": tg.get("分類") or ""
-            })
+    tags = parse_tags_sheet(sheets.get("tags", []))
 
     return jsonify({
         "ok": True,
@@ -469,50 +466,14 @@ def genie_record():
 # === END: genie_app.py (第 2A 段 - 接上雙向金額計算、單據圖片識別與庫存最新結餘查詢引擎) ===
 
 
-
-
-
 # === START: genie_app.py (第 2B 段 - Tags 增刪改、To-Do 與 Notes 共用呼叫 API) ===
 @genie_bp.route("/api/tags", methods=["POST"])
 def genie_tags():
     if not _check_genie_pin(request):
         return jsonify({"ok": False, "error": "Unauthorized"}), 401
 
-    body = request.get_json(silent=True) or {}
-    sub = str(body.get("sub_action") or "add").strip()
-    values = genie_gas.read_sheet("tags", use_cache=False)
-
-    if sub == "delete":
-        tag_id = str(body.get("id") or "").strip()
-        for idx, row in enumerate(values[1:], start=2):
-            if row and str(row[0]).strip() == tag_id:
-                res = genie_gas.post_json({"sheet": "tags", "action": "delete", "row_index": idx})
-                return jsonify({"ok": True, "res": res})
-        return jsonify({"ok": False, "error": "Tag not found"}), 404
-
-    name = str(body.get("name") or "").strip()
-    template = str(body.get("template") or "").strip()
-    category = str(body.get("category") or "").strip()
-
-    if sub == "update":
-        tag_id = str(body.get("id") or "").strip()
-        for idx, row in enumerate(values[1:], start=2):
-            if row and str(row[0]).strip() == tag_id:
-                created = row[3] if len(row) > 3 else get_hk_iso_str()[:16]
-                res = genie_gas.post_json({
-                    "sheet": "tags",
-                    "action": "update",
-                    "row_index": idx,
-                    "row": [tag_id, name, template, created, category]
-                })
-                return jsonify({"ok": True, "res": res})
-        return jsonify({"ok": False, "error": "Tag not found"}), 404
-
-    import time
-    new_id = f"tag_{int(time.time() * 1000)}"
-    row = [new_id, name, template, get_hk_iso_str()[:16], category]
-    res = genie_gas.post_json({"sheet": "tags", "action": "append", "rows": [row]})
-    return jsonify({"ok": True, "res": res})
+    out = handle_tag_action(genie_gas, "tags", request.get_json(silent=True) or {})
+    return jsonify(out), (200 if out.get("ok") else 400)
 
 @genie_bp.route("/api/todo", methods=["POST"])
 def genie_todo():
@@ -536,6 +497,8 @@ def genie_notes():
         return jsonify(out), 400
     return jsonify(out)
 # === END: genie_app.py (第 2B 段 - Tags 增刪改、To-Do 與 Notes 共用呼叫 API) ===
+
+
 
 
 # === START: genie_app.py (第 3 段 - HTML 頭部、金色星星 Favicon 與純粹 Genie 標題) ===
@@ -595,9 +558,8 @@ textarea { resize: vertical; min-height: 76px; }
 # === END: genie_app.py (第 3 段 - HTML 頭部、金色星星 Favicon 與純粹 Genie 標題) ===
 
 
-
 # === START: genie_app.py (第 4 段 - PIN 驗證彈窗、Tag 管理彈窗與金色星星頂部導航列) ===
-GENIE_HTML_TOP = r'''<body>
+GENIE_HTML_TOP = TAG_MODAL_HTML + r'''<body>
 
 <div id="pinMask" class="modal-mask">
   <div class="modal-box">
@@ -606,24 +568,6 @@ GENIE_HTML_TOP = r'''<body>
     <input type="password" id="pinInput" inputmode="numeric" placeholder="輸入 PIN 碼" style="margin-bottom:10px;text-align:center;font-size:18px;letter-spacing:4px;" onkeydown="if(event.key==='Enter')submitPin()">
     <button class="btn" style="width:100%;" onclick="submitPin()">解鎖進入</button>
     <div id="pinErr" class="muted" style="color:var(--danger);margin-top:8px;text-align:center;"></div>
-  </div>
-</div>
-
-<div id="tagMask" class="modal-mask hidden">
-  <div class="modal-box" style="max-width:460px;">
-    <div style="font-size:16px;font-weight:800;margin-bottom:8px;">🏷️ 常用字眼 Tag 管理</div>
-    <div class="row">
-      <input type="text" id="newTagName" placeholder="按鈕名稱（如：早餐）">
-      <input type="text" id="newTagCat" placeholder="分類（如：食 / 行）" style="max-width:135px;">
-    </div>
-    <div class="row">
-      <input type="text" id="newTagTpl" placeholder="填入模板（如：早餐 乳酪：g ）">
-      <button class="btn btn-sm" style="width:auto;" onclick="addNewTag()">新增</button>
-    </div>
-    <div id="tagManageList" style="max-height:220px;overflow-y:auto;margin-top:8px;border-top:1px solid var(--border);padding-top:6px;"></div>
-    <div class="row" style="margin-top:10px;margin-bottom:0;justify-content:flex-end;">
-      <button class="btn btn-sub btn-sm" onclick="toggleTagModal(false)">關閉</button>
-    </div>
   </div>
 </div>
 
@@ -636,7 +580,6 @@ GENIE_HTML_TOP = r'''<body>
 </div>
 '''
 # === END: genie_app.py (第 4 段 - PIN 驗證彈窗、Tag 管理彈窗與金色星星頂部導航列) ===
-
 
 
 
@@ -717,14 +660,12 @@ GENIE_HTML_TABS = r'''  <div id="page-todo" class="page">
 '''
 # === END: genie_app.py (第 6 段 - 共用 To-Do 與 Notes 分頁及底部 3 分頁導航列 HTML) ===
 
-
 # === START: genie_app.py (第 7 段 - 前端 JS 核心狀態、PIN 驗證、Tag 快捷與儀表板載入) ===
 GENIE_JS_CORE = r'''<script>
 const BASE_PATH = "/genie";
 let APP_PIN = localStorage.getItem("genie_pin") || "";
 let DASH_DATA = { records: [], inventory_summary: [], todos: [], todo_lists: [], notes: [], tags: [] };
 let CURRENT_FILTER = "all";
-let ACTIVE_TAG_CAT = "";
 
 function apiHeaders() {
   return { "Content-Type": "application/json", "X-App-Pin": APP_PIN };
@@ -757,118 +698,7 @@ function switchTab(tab, btn) {
   if (target) target.classList.add("active");
   if (btn) btn.classList.add("active");
 }
-
-function toggleTagModal(show) {
-  const m = document.getElementById("tagMask");
-  if (!m) return;
-  if (show) {
-    renderTagManageList();
-    m.classList.remove("hidden");
-  } else {
-    m.classList.add("hidden");
-  }
-}
-
-function toggleTagCategory(cat) {
-  const chipEl = document.getElementById("tagChipList");
-  if (!chipEl) return;
-  if (ACTIVE_TAG_CAT === cat) {
-    ACTIVE_TAG_CAT = "";
-    chipEl.classList.add("hidden");
-    renderTags();
-    return;
-  }
-  ACTIVE_TAG_CAT = cat;
-  renderTags();
-  const tags = DASH_DATA.tags || [];
-  const matched = tags.map((t, i) => ({ ...t, _idx: i }))
-    .filter(t => (t.category || "未分類") === cat);
-  chipEl.innerHTML = matched.map(t =>
-    '<button type="button" class="pill" style="padding:4px 10px;" onclick="applyTagTemplate(' + t._idx + ')">' + t.name + '</button>'
-  ).join("");
-  chipEl.classList.remove("hidden");
-}
-
-function applyTagTemplate(idx) {
-  const tg = (DASH_DATA.tags || [])[idx];
-  if (!tg) return;
-  const box = document.getElementById("smartInput");
-  const tpl = tg.template || tg.name || "";
-  const cur = box.value;
-  const prefix = cur && !cur.endsWith("\n") ? cur + "\n" : cur;
-  box.value = prefix + tpl;
-  box.focus();
-  const c1 = tpl.indexOf("：");
-  const c2 = tpl.indexOf(":");
-  let pos = -1;
-  if (c1 !== -1 && c2 !== -1) pos = Math.min(c1, c2);
-  else if (c1 !== -1) pos = c1;
-  else if (c2 !== -1) pos = c2;
-  if (pos !== -1) {
-    const targetPos = prefix.length + pos + 1;
-    box.setSelectionRange(targetPos, targetPos);
-  }
-  ACTIVE_TAG_CAT = "";
-  const chipEl = document.getElementById("tagChipList");
-  if (chipEl) chipEl.classList.add("hidden");
-  renderTags();
-}
-
-function renderTags() {
-  const catEl = document.getElementById("tagCatList");
-  if (!catEl) return;
-  const tags = DASH_DATA.tags || [];
-  if (!tags.length) {
-    catEl.innerHTML = '<span class="muted">暫無常用字眼，按右上「+ 管理 Tag」新增</span>';
-    return;
-  }
-  const cats = [...new Set(tags.map(t => t.category || "未分類"))];
-  catEl.innerHTML = cats.map(c => {
-    const isAct = ACTIVE_TAG_CAT === c ? " active" : "";
-    return '<button type="button" class="pill' + isAct + '" style="padding:4px 12px;" onclick="toggleTagCategory(\'' + c.replace(/'/g, "\\'") + '\')">' + c + '</button>';
-  }).join("");
-}
-
-function renderTagManageList() {
-  const listEl = document.getElementById("tagManageList");
-  if (!listEl) return;
-  const tags = DASH_DATA.tags || [];
-  if (!tags.length) {
-    listEl.innerHTML = '<div class="muted">暫無 Tag 模板</div>';
-    return;
-  }
-  listEl.innerHTML = tags.map(t => '<div class="list-item"><div style="flex:1;"><div style="font-weight:700;font-size:13px;">' + t.name + ' <span class="badge">' + (t.category || "未分類") + '</span></div><div class="muted" style="margin-top:2px;">' + (t.template || "") + '</div></div><button class="btn btn-danger btn-sm" onclick="deleteTag(\'' + t.id + '\')">刪除</button></div>').join("");
-}
-
-async function addNewTag() {
-  const name = document.getElementById("newTagName").value.trim();
-  const template = document.getElementById("newTagTpl").value.trim();
-  const category = document.getElementById("newTagCat").value.trim();
-  if (!name) return alert("請輸入按鈕名稱");
-  setSync("新增 Tag...");
-  await fetch(BASE_PATH + "/api/tags", {
-    method: "POST",
-    headers: apiHeaders(),
-    body: JSON.stringify({ sub_action: "add", name, template: template || name, category })
-  });
-  document.getElementById("newTagName").value = "";
-  document.getElementById("newTagTpl").value = "";
-  document.getElementById("newTagCat").value = "";
-  await loadDash(true);
-  renderTagManageList();
-}
-
-async function deleteTag(tagId) {
-  setSync("刪除 Tag...");
-  await fetch(BASE_PATH + "/api/tags", {
-    method: "POST",
-    headers: apiHeaders(),
-    body: JSON.stringify({ sub_action: "delete", id: tagId })
-  });
-  await loadDash(true);
-  renderTagManageList();
-}
-
+''' + TAG_JS_LOGIC + r'''
 async function submitPin() {
   const input = document.getElementById("pinInput").value.trim();
   const errEl = document.getElementById("pinErr");
