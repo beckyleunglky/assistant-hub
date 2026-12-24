@@ -65,7 +65,7 @@ def handle_tag_action(gas_client, sheet_name, body):
 # === END: tag_module.py (第 1 段 - 共用 Tag 後端讀取、新增、編輯與刪除引擎) ===
 
 # === START: tag_module.py (第 2 段 - 共用 Tag 管理彈窗 HTML) ===
-TAG_MODAL_HTML = """
+TAG_MODAL_HTML = r'''
 <div id="tagMask" class="modal-mask hidden">
   <div class="modal-box" style="max-width:460px;">
     <div style="font-size:16px;font-weight:800;margin-bottom:8px;">🏷️ 常用字眼 Tag 管理</div>
@@ -85,60 +85,12 @@ TAG_MODAL_HTML = """
     </div>
   </div>
 </div>
-"""
+'''
 # === END: tag_module.py (第 2 段 - 共用 Tag 管理彈窗 HTML) ===
 
-# === START: tag_module.py (第 3 段 - 共用 Tag 前端渲染、篩選、套用與增刪改 JS) ===
-TAG_JS_LOGIC = r"""
-let ACTIVE_TAG_CAT = "ALL";
-
-function renderTagChips() {
-  const catEl = document.getElementById("tagCatBar");
-  const listEl = document.getElementById("tagChipList");
-  if (!listEl) return;
-  const tags = DASH_DATA.tags || [];
-  const cats = ["ALL"];
-  tags.forEach(t => {
-    const c = (t.category || "").trim();
-    if (c && !cats.includes(c)) cats.push(c);
-  });
-  if (!cats.includes(ACTIVE_TAG_CAT)) ACTIVE_TAG_CAT = "ALL";
-
-  if (catEl) {
-    catEl.innerHTML = cats.map(c => {
-      const label = c === "ALL" ? "全部" : c;
-      const act = ACTIVE_TAG_CAT === c ? " active" : "";
-      return '<button type="button" class="pill' + act + '" onclick="selectTagCat(\'' + c.replace(/'/g, "\\'") + '\')">' + label + '</button>';
-    }).join("");
-  }
-
-  const filtered = ACTIVE_TAG_CAT === "ALL"
-    ? tags
-    : tags.filter(t => (t.category || "").trim() === ACTIVE_TAG_CAT);
-
-  if (!filtered.length) {
-    listEl.innerHTML = '<span class="muted">此分類暫無 Tag</span>';
-    return;
-  }
-
-  listEl.innerHTML = filtered.map(t => {
-    const safeTpl = (t.template || t.name || "").replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/\n/g, "\\n");
-    return '<button type="button" class="tag-chip" onclick="applyTag(\'' + safeTpl + '\')">' + t.name + '</button>';
-  }).join("");
-}
-
-function selectTagCat(c) {
-  ACTIVE_TAG_CAT = c;
-  renderTagChips();
-}
-
-function applyTag(tpl) {
-  const inp = document.getElementById("recordInput") || document.getElementById("txt");
-  if (!inp) return;
-  const cur = inp.value;
-  inp.value = cur ? (cur + (cur.endsWith(" ") || cur.endsWith("\n") ? "" : " ") + tpl) : tpl;
-  inp.focus();
-}
+# === START: tag_module.py (第 3 段 - 共用 Tag 前端分類展開、光標定位與增刪改 JS) ===
+TAG_JS_LOGIC = r'''
+let ACTIVE_TAG_CAT = "";
 
 function toggleTagModal(show) {
   const m = document.getElementById("tagMask");
@@ -150,6 +102,67 @@ function toggleTagModal(show) {
   } else {
     m.classList.add("hidden");
   }
+}
+
+function toggleTagCategory(cat) {
+  const chipEl = document.getElementById("tagChipList");
+  if (!chipEl) return;
+  if (ACTIVE_TAG_CAT === cat) {
+    ACTIVE_TAG_CAT = "";
+    chipEl.classList.add("hidden");
+    renderTags();
+    return;
+  }
+  ACTIVE_TAG_CAT = cat;
+  renderTags();
+  const tags = DASH_DATA.tags || [];
+  const matched = tags.map((t, i) => ({ ...t, _idx: i }))
+    .filter(t => (t.category || "未分類") === cat);
+  chipEl.innerHTML = matched.map(t =>
+    '<button type="button" class="pill" style="padding:4px 10px;" onclick="applyTagTemplate(' + t._idx + ')">' + t.name + '</button>'
+  ).join("");
+  chipEl.classList.remove("hidden");
+}
+
+function applyTagTemplate(idx) {
+  const tg = (DASH_DATA.tags || [])[idx];
+  if (!tg) return;
+  const box = document.getElementById("smartInput");
+  if (!box) return;
+  const tpl = tg.template || tg.name || "";
+  const cur = box.value;
+  const prefix = cur && !cur.endsWith("\n") ? cur + "\n" : cur;
+  box.value = prefix + tpl;
+  box.focus();
+  const c1 = tpl.indexOf("：");
+  const c2 = tpl.indexOf(":");
+  let pos = -1;
+  if (c1 !== -1 && c2 !== -1) pos = Math.min(c1, c2);
+  else if (c1 !== -1) pos = c1;
+  else if (c2 !== -1) pos = c2;
+  if (pos !== -1) {
+    const targetPos = prefix.length + pos + 1;
+    box.setSelectionRange(targetPos, targetPos);
+  }
+  ACTIVE_TAG_CAT = "";
+  const chipEl = document.getElementById("tagChipList");
+  if (chipEl) chipEl.classList.add("hidden");
+  renderTags();
+}
+
+function renderTags() {
+  const catEl = document.getElementById("tagCatList");
+  if (!catEl) return;
+  const tags = DASH_DATA.tags || [];
+  if (!tags.length) {
+    catEl.innerHTML = '<span class="muted">暫無常用字眼，按右上「+ 管理 Tag」新增</span>';
+    return;
+  }
+  const cats = [...new Set(tags.map(t => t.category || "未分類"))];
+  catEl.innerHTML = cats.map(c => {
+    const isAct = ACTIVE_TAG_CAT === c ? " active" : "";
+    return '<button type="button" class="pill' + isAct + '" style="padding:4px 12px;" onclick="toggleTagCategory(\'' + c.replace(/'/g, "\\'") + '\')">' + c + '</button>';
+  }).join("");
 }
 
 function startEditTag(tagId) {
@@ -236,5 +249,5 @@ async function deleteTag(tagId) {
   await loadDash(true);
   renderTagManageList();
 }
-"""
-# === END: tag_module.py (第 3 段 - 共用 Tag 前端渲染、篩選、套用與增刪改 JS) ===
+'''
+# === END: tag_module.py (第 3 段 - 共用 Tag 前端分類展開、光標定位與增刪改 JS) ===
