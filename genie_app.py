@@ -696,8 +696,15 @@ function switchTab(tab, btn) {
   document.querySelectorAll(".nav-btn").forEach(b => b.classList.remove("active"));
   const target = document.getElementById("page-" + tab);
   if (target) target.classList.add("active");
-  if (btn) btn.classList.add("active");
+  if (btn) {
+    btn.classList.add("active");
+  } else {
+    const autoBtn = document.querySelector('.nav-btn[onclick*="\'' + tab + '\'"]');
+    if (autoBtn) autoBtn.classList.add("active");
+  }
+  localStorage.setItem("genie_last_tab", tab);
 }
+
 ''' + TAG_JS_LOGIC + r'''
 async function submitPin() {
   const input = document.getElementById("pinInput").value.trim();
@@ -928,10 +935,12 @@ function renderRecords() {
 # === START: genie_app.py (第 9 段 - 前端初始化、SW 註冊與 /app 頁面組裝路由) ===
 GENIE_JS_INIT = r'''
 document.addEventListener("DOMContentLoaded", () => {
-  initTheme();
-  if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("/genie/sw.js").catch(() => {});
-  }
+initTheme();
+const savedGenieTab = localStorage.getItem("genie_last_tab");
+if (savedGenieTab && document.getElementById("page-" + savedGenieTab)) {
+  switchTab(savedGenieTab);
+}
+
   const todayInput = document.getElementById("recDate");
   if (todayInput) todayInput.value = new Date().toISOString().slice(0, 10);
   if (APP_PIN) {
