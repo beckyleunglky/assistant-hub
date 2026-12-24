@@ -4,6 +4,12 @@ import json
 import zlib
 import struct
 import traceback
+from tag_module import (
+    parse_tags_sheet,
+    handle_tag_action,
+    TAG_MODAL_HTML,
+    TAG_JS_LOGIC,
+)
 from concurrent.futures import ThreadPoolExecutor
 from flask import Blueprint, request, jsonify, redirect, Response
 from shared_core import (
@@ -243,15 +249,9 @@ def ops_dash():
         todos, todo_lists = parse_todo_sheet(sheets.get("to-do", []), "to-do")
         notes = parse_notes_sheet(sheets.get("notes", []), "notes")
 
-        tags = []
-        for tg in _rows_to_dicts(sheets.get("Tags", []), "Tags"):
-            if tg.get("Tag名稱"):
-                tags.append({
-                    "id": tg.get("TagID") or "",
-                    "name": tg.get("Tag名稱") or "",
-                    "template": tg.get("預設欄位模板") or "",
-                    "category": tg.get("分類") or ""
-                })
+        tags = parse_tags_sheet(sheets.get("Tags", []))
+
+
 
         return jsonify({
             "ok": True,
@@ -415,43 +415,9 @@ def ops_record():
 def ops_tags():
     if not _check_ops_pin(request):
         return jsonify({"ok": False, "error": "Unauthorized"}), 401
+    out = handle_tag_action(ops_gas, "Tags", request.get_json(silent=True) or {})
+    return jsonify(out), (200 if out.get("ok") else 400)
 
-    body = request.get_json(silent=True) or {}
-    sub = str(body.get("sub_action") or "add").strip()
-    values = ops_gas.read_sheet("Tags", use_cache=False)
-
-    if sub == "delete":
-        tag_id = str(body.get("id") or "").strip()
-        for idx, row in enumerate(values[1:], start=2):
-            if row and str(row[0]).strip() == tag_id:
-                res = ops_gas.post_json({"sheet": "Tags", "action": "delete", "row_index": idx})
-                return jsonify({"ok": True, "res": res})
-        return jsonify({"ok": False, "error": "Tag not found"}), 404
-
-    name = str(body.get("name") or "").strip()
-    template = str(body.get("template") or "").strip()
-    category = str(body.get("category") or "").strip()
-
-    if sub == "update":
-        tag_id = str(body.get("id") or "").strip()
-        for idx, row in enumerate(values[1:], start=2):
-            if row and str(row[0]).strip() == tag_id:
-                created = row[3] if len(row) > 3 else get_hk_iso_str()[:16]
-                res = ops_gas.post_json({
-                    "sheet": "Tags",
-                    "action": "update",
-                    "row_index": idx,
-                    "row": [tag_id, name, template, created, category]
-                })
-                return jsonify({"ok": True, "res": res})
-        return jsonify({"ok": False, "error": "Tag not found"}), 404
-
-    import time
-    new_id = f"tag_{int(time.time() * 1000)}"
-    created_at = str(body.get("client_time") or get_hk_iso_str()[:16]).strip()
-    row = [new_id, name, template, created_at, category]
-    res = ops_gas.post_json({"sheet": "Tags", "action": "append", "rows": [row]})
-    return jsonify({"ok": True, "res": res})
 
 
 @ops_bp.route("/api/todo", methods=["POST"])
@@ -534,8 +500,9 @@ textarea { resize: vertical; min-height: 76px; }
 # === END: ops_app.py (第 3 段 - HTML 頭部、綠色 Favicon 與雙主題 CSS 4 分頁版) ===
 
 
+
 # === START: ops_app.py (第 4 段 - 綠色頂部列、純圖示 📷 拍照 + 🖼️ 選圖與 4 分頁 HTML) ===
-OPS_HTML_BODY = EDIT_MODAL_HTML + r'''<body>
+OPS_HTML_BODY = EDIT_MODAL_HTML + TAG_MODAL_HTML + r'''<body>
 
 <div id="pinMask" class="modal-mask">
   <div class="modal-box">
@@ -546,27 +513,6 @@ OPS_HTML_BODY = EDIT_MODAL_HTML + r'''<body>
     <div id="pinErr" class="muted" style="color:var(--danger);margin-top:8px;text-align:center;"></div>
   </div>
 </div>
-
-<div id="tagMask" class="modal-mask hidden">
-  <div class="modal-box" style="max-width:460px;">
-    <div style="font-size:16px;font-weight:800;margin-bottom:8px;">🏷️ 常用字眼 Tag 管理</div>
-    <input type="hidden" id="editTagId" value="">
-    <div class="row">
-      <input type="text" id="newTagName" placeholder="按鈕名稱（如：水吧發熱線）">
-      <input type="text" id="newTagCat" placeholder="分類（如：維修 / 日程）" style="max-width:140px;">
-    </div>
-    <div class="row">
-      <input type="text" id="newTagTpl" placeholder="填入模板（如：水吧 發熱線 師傅：）">
-      <button type="button" id="tagSubmitBtn" class="btn btn-sm" style="width:auto;white-space:nowrap;" onclick="addNewTag()">新增</button>
-      <button type="button" id="tagCancelEditBtn" class="btn btn-sub btn-sm hidden" style="width:auto;white-space:nowrap;" onclick="cancelEditTag()">取消</button>
-    </div>
-    <div id="tagManageList" style="max-height:220px;overflow-y:auto;margin-top:8px;border-top:1px solid var(--border);padding-top:6px;"></div>
-    <div class="row" style="margin-top:10px;margin-bottom:0;justify-content:flex-end;">
-      <button class="btn btn-sub btn-sm" onclick="toggleTagModal(false)">關閉</button>
-    </div>
-  </div>
-</div>
-
 
 <div class="topbar">
   <div class="brand">🏢 Ops <span class="badge" id="syncBadge">就緒</span></div>
@@ -648,15 +594,12 @@ OPS_HTML_BODY = EDIT_MODAL_HTML + r'''<body>
 '''
 # === END: ops_app.py (第 4 段 - 綠色頂部列、純圖示 📷 拍照 + 🖼️ 選圖與 4 分頁 HTML) ===
 
-
-
 # === START: ops_app.py (第 5 段 - 前端 JS 核心狀態、PIN 驗證、Tag 快捷與儀表板載入含 Notes) ===
 OPS_JS_CORE = r'''<script>
 const BASE_PATH = "/ops";
 let APP_PIN = localStorage.getItem("ops_pin") || "";
 let DASH_DATA = { records: [], inventory_summary: [], todos: [], todo_lists: [], notes: [], events: [], tags: [] };
 let CURRENT_FILTER = "all";
-let ACTIVE_TAG_CAT = "";
 
 function apiHeaders() {
   return { "Content-Type": "application/json", "X-App-Pin": APP_PIN };
@@ -689,99 +632,7 @@ function switchTab(tab, btn) {
   if (target) target.classList.add("active");
   if (btn) btn.classList.add("active");
 }
-
-function toggleTagModal(show) {
-  const m = document.getElementById("tagMask");
-  if (!m) return;
-  if (show) {
-    cancelEditTag();
-    renderTagManageList();
-    m.classList.remove("hidden");
-  } else {
-    m.classList.add("hidden");
-  }
-}
-
-function startEditTag(tagId) {
-  const tg = (DASH_DATA.tags || []).find(x => x.id === tagId);
-  if (!tg) return;
-  document.getElementById("editTagId").value = tg.id || "";
-  document.getElementById("newTagName").value = tg.name || "";
-  document.getElementById("newTagCat").value = tg.category || "";
-  document.getElementById("newTagTpl").value = tg.template || "";
-  const btn = document.getElementById("tagSubmitBtn");
-  if (btn) btn.textContent = "儲存";
-  const cBtn = document.getElementById("tagCancelEditBtn");
-  if (cBtn) cBtn.classList.remove("hidden");
-  document.getElementById("newTagName").focus();
-}
-
-function cancelEditTag() {
-  const idEl = document.getElementById("editTagId");
-  if (idEl) idEl.value = "";
-  const nEl = document.getElementById("newTagName");
-  if (nEl) nEl.value = "";
-  const cEl = document.getElementById("newTagCat");
-  if (cEl) cEl.value = "";
-  const tEl = document.getElementById("newTagTpl");
-  if (tEl) tEl.value = "";
-  const btn = document.getElementById("tagSubmitBtn");
-  if (btn) btn.textContent = "新增";
-  const cBtn = document.getElementById("tagCancelEditBtn");
-  if (cBtn) cBtn.classList.add("hidden");
-}
-
-function renderTagManageList() {
-  const listEl = document.getElementById("tagManageList");
-  if (!listEl) return;
-  const tags = DASH_DATA.tags || [];
-  if (!tags.length) {
-    listEl.innerHTML = '<div class="muted">暫無 Tag 模板</div>';
-    return;
-  }
-  listEl.innerHTML = tags.map(t => {
-    const safeId = (t.id || "").replace(/'/g, "\\'");
-    return '<div class="list-item"><div style="flex:1;min-width:0;"><div style="font-weight:700;font-size:13px;">' + t.name + ' <span class="badge">' + (t.category || "未分類") + '</span></div><div class="muted" style="margin-top:2px;word-break:break-all;">' + (t.template || "") + '</div></div><div style="display:flex;gap:4px;flex-shrink:0;"><button type="button" class="btn btn-sub btn-sm" onclick="startEditTag(\'' + safeId + '\')">編輯</button><button type="button" class="btn btn-danger btn-sm" onclick="deleteTag(\'' + safeId + '\')">刪除</button></div></div>';
-  }).join("");
-}
-
-async function addNewTag() {
-  const editId = document.getElementById("editTagId").value.trim();
-  const name = document.getElementById("newTagName").value.trim();
-  const template = document.getElementById("newTagTpl").value.trim();
-  const category = document.getElementById("newTagCat").value.trim();
-  if (!name) return alert("請輸入按鈕名稱");
-  setSync(editId ? "更新 Tag..." : "新增 Tag...");
-  const payload = editId
-    ? { sub_action: "update", id: editId, name, template: template || name, category }
-    : { sub_action: "add", name, template: template || name, category };
-  const res = await fetch(BASE_PATH + "/api/tags", {
-    method: "POST",
-    headers: apiHeaders(),
-    body: JSON.stringify(payload)
-  });
-  const out = await res.json();
-  if (!out.ok) {
-    setSync("操作失敗", false);
-    return alert(out.error || "儲存失敗");
-  }
-  cancelEditTag();
-  await loadDash(true);
-  renderTagManageList();
-}
-
-
-async function deleteTag(tagId) {
-  setSync("刪除 Tag...");
-  await fetch(BASE_PATH + "/api/tags", {
-    method: "POST",
-    headers: apiHeaders(),
-    body: JSON.stringify({ sub_action: "delete", id: tagId })
-  });
-  await loadDash(true);
-  renderTagManageList();
-}
-
+''' + TAG_JS_LOGIC + r'''
 async function submitPin() {
   const input = document.getElementById("pinInput").value.trim();
   const errEl = document.getElementById("pinErr");
@@ -843,7 +694,6 @@ async function loadDash(force = false) {
 }
 '''
 # === END: ops_app.py (第 5 段 - 前端 JS 核心狀態、PIN 驗證、Tag 快捷與儀表板載入含 Notes) ===
-
 
 
 
