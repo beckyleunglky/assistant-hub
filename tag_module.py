@@ -91,6 +91,7 @@ TAG_MODAL_HTML = r'''
 # === START: tag_module.py (第 3 段 - 共用 Tag 前端分類展開、光標定位與增刪改 JS) ===
 TAG_JS_LOGIC = r'''
 let ACTIVE_TAG_CAT = "";
+let ACTIVE_CAL_TAG_CAT = "";
 
 function toggleTagModal(show) {
   const m = document.getElementById("tagMask");
@@ -101,6 +102,25 @@ function toggleTagModal(show) {
     m.classList.remove("hidden");
   } else {
     m.classList.add("hidden");
+  }
+}
+
+function _fillTargetInput(box, tpl) {
+  if (!box) return;
+  const isTextarea = box.tagName === "TEXTAREA";
+  const cur = box.value;
+  const prefix = (isTextarea && cur && !cur.endsWith("\n")) ? cur + "\n" : cur;
+  box.value = prefix + tpl;
+  box.focus();
+  const c1 = tpl.indexOf("：");
+  const c2 = tpl.indexOf(":");
+  let pos = -1;
+  if (c1 !== -1 && c2 !== -1) pos = Math.min(c1, c2);
+  else if (c1 !== -1) pos = c1;
+  else if (c2 !== -1) pos = c2;
+  if (pos !== -1 && box.setSelectionRange) {
+    const targetPos = prefix.length + pos + 1;
+    box.setSelectionRange(targetPos, targetPos);
   }
 }
 
@@ -127,42 +147,71 @@ function toggleTagCategory(cat) {
 function applyTagTemplate(idx) {
   const tg = (DASH_DATA.tags || [])[idx];
   if (!tg) return;
-  const box = document.getElementById("smartInput");
-  if (!box) return;
-  const tpl = tg.template || tg.name || "";
-  const cur = box.value;
-  const prefix = cur && !cur.endsWith("\n") ? cur + "\n" : cur;
-  box.value = prefix + tpl;
-  box.focus();
-  const c1 = tpl.indexOf("：");
-  const c2 = tpl.indexOf(":");
-  let pos = -1;
-  if (c1 !== -1 && c2 !== -1) pos = Math.min(c1, c2);
-  else if (c1 !== -1) pos = c1;
-  else if (c2 !== -1) pos = c2;
-  if (pos !== -1) {
-    const targetPos = prefix.length + pos + 1;
-    box.setSelectionRange(targetPos, targetPos);
-  }
+  _fillTargetInput(document.getElementById("smartInput"), tg.template || tg.name || "");
   ACTIVE_TAG_CAT = "";
   const chipEl = document.getElementById("tagChipList");
   if (chipEl) chipEl.classList.add("hidden");
   renderTags();
 }
 
-function renderTags() {
-  const catEl = document.getElementById("tagCatList");
-  if (!catEl) return;
-  const tags = DASH_DATA.tags || [];
-  if (!tags.length) {
-    catEl.innerHTML = '<span class="muted">暫無常用字眼，按右上「+ 管理 Tag」新增</span>';
+function toggleCalTagCategory(cat) {
+  const chipEl = document.getElementById("calTagChipList");
+  if (!chipEl) return;
+  if (ACTIVE_CAL_TAG_CAT === cat) {
+    ACTIVE_CAL_TAG_CAT = "";
+    chipEl.classList.add("hidden");
+    renderTags();
     return;
   }
+  ACTIVE_CAL_TAG_CAT = cat;
+  renderTags();
+  const tags = DASH_DATA.tags || [];
+  const matched = tags.map((t, i) => ({ ...t, _idx: i }))
+    .filter(t => (t.category || "未分類") === cat);
+  chipEl.innerHTML = matched.map(t =>
+    '<button type="button" class="pill" style="padding:4px 10px;" onclick="applyCalTagTemplate(' + t._idx + ')">' + t.name + '</button>'
+  ).join("");
+  chipEl.classList.remove("hidden");
+}
+
+function applyCalTagTemplate(idx) {
+  const tg = (DASH_DATA.tags || [])[idx];
+  if (!tg) return;
+  const calInp = document.getElementById("calTitleInput") || document.getElementById("newEventTitle") || document.querySelector("#page-cal input[type='text']");
+  _fillTargetInput(calInp, tg.template || tg.name || "");
+  ACTIVE_CAL_TAG_CAT = "";
+  const chipEl = document.getElementById("calTagChipList");
+  if (chipEl) chipEl.classList.add("hidden");
+  renderTags();
+}
+
+function renderTags() {
+  const tags = DASH_DATA.tags || [];
   const cats = [...new Set(tags.map(t => t.category || "未分類"))];
-  catEl.innerHTML = cats.map(c => {
-    const isAct = ACTIVE_TAG_CAT === c ? " active" : "";
-    return '<button type="button" class="pill' + isAct + '" style="padding:4px 12px;" onclick="toggleTagCategory(\'' + c.replace(/'/g, "\\'") + '\')">' + c + '</button>';
-  }).join("");
+
+  const catEl = document.getElementById("tagCatList");
+  if (catEl) {
+    if (!tags.length) {
+      catEl.innerHTML = '<span class="muted">暫無常用字眼，按右上「+ 管理 Tag」新增</span>';
+    } else {
+      catEl.innerHTML = cats.map(c => {
+        const isAct = ACTIVE_TAG_CAT === c ? " active" : "";
+        return '<button type="button" class="pill' + isAct + '" style="padding:4px 12px;" onclick="toggleTagCategory(\'' + c.replace(/'/g, "\\'") + '\')">' + c + '</button>';
+      }).join("");
+    }
+  }
+
+  const calCatEl = document.getElementById("calTagCatList");
+  if (calCatEl) {
+    if (!tags.length) {
+      calCatEl.innerHTML = '<span class="muted">暫無常用字眼，按右上「+ 管理 Tag」新增</span>';
+    } else {
+      calCatEl.innerHTML = cats.map(c => {
+        const isAct = ACTIVE_CAL_TAG_CAT === c ? " active" : "";
+        return '<button type="button" class="pill' + isAct + '" style="padding:4px 12px;" onclick="toggleCalTagCategory(\'' + c.replace(/'/g, "\\'") + '\')">' + c + '</button>';
+      }).join("");
+    }
+  }
 }
 
 function startEditTag(tagId) {
@@ -251,3 +300,4 @@ async function deleteTag(tagId) {
 }
 '''
 # === END: tag_module.py (第 3 段 - 共用 Tag 前端分類展開、光標定位與增刪改 JS) ===
+
