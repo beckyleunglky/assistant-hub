@@ -64,8 +64,7 @@ def handle_cal_action(gas_client, body):
     return {"ok": True, "res": res}
 # === END: cal_module.py (第 1 段 - 自動跟隨裝置所在時區的 Google Calendar 後端引擎) ===
 
-
-# === START: cal_module.py (第 2 段 - 手機自適應月曆網格與自動跟隨裝置時區前端模組) ===
+# === START: cal_module.py (第 2 段 - 手機自適應月曆網格與 Tag 快捷填入 HTML) ===
 CAL_HTML_CARD = r'''<div class="card" style="overflow:hidden;">
   <div class="card-title">
     <div style="display:flex;align-items:center;gap:6px;">
@@ -91,6 +90,14 @@ CAL_HTML_CARD = r'''<div class="card" style="overflow:hidden;">
   </div>
   <div id="calDayList" style="margin-bottom:10px;"><div class="muted">載入中...</div></div>
   <div style="border-top:1px dashed var(--border);padding-top:10px;">
+    <div id="calTagBarWrap" style="margin-bottom:8px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+        <span class="muted">🏷️ 常用字眼</span>
+        <button type="button" class="btn btn-sub btn-sm" style="padding:3px 8px;font-size:11px;" onclick="toggleTagModal(true)">+ 管理 Tag</button>
+      </div>
+      <div class="pill-group" id="calTagCatList" style="margin-bottom:6px;"></div>
+      <div class="pill-group hidden" id="calTagChipList" style="margin-bottom:4px;padding:8px;background:var(--bg);border-radius:10px;border:1px dashed var(--border);"></div>
+    </div>
     <div class="row">
       <input type="text" id="calTitle" placeholder="新增日程標題（如：玲姐放假 / 師傅上門）">
     </div>
@@ -107,7 +114,10 @@ CAL_HTML_CARD = r'''<div class="card" style="overflow:hidden;">
     <button class="btn" style="width:100%;" onclick="addCalEvent()">寫入 Google 日曆</button>
   </div>
 </div>'''
+# === END: cal_module.py (第 2 段 - 手機自適應月曆網格與 Tag 快捷填入 HTML) ===
 
+
+# === START: cal_module.py (第 3 段 - 日期時區轉換、切換控制與新增/刪除日程 JS) ===
 CAL_JS_LOGIC = r'''
 let CAL_VIEW = "month";
 let CAL_CURSOR = new Date();
@@ -207,7 +217,12 @@ async function deleteCalEvent(evId) {
   });
   await loadDash(true);
 }
+'''
+# === END: cal_module.py (第 3 段 - 日期時區轉換、切換控制與新增/刪除日程 JS) ===
 
+
+# === START: cal_module.py (第 4 段 - 月曆網格與單日日程渲染 JS) ===
+CAL_JS_LOGIC += r'''
 function renderEvents() {
   const grid = document.getElementById("calGrid");
   const dayList = document.getElementById("calDayList");
@@ -274,5 +289,5 @@ function renderEvents() {
   }
 }
 '''
-# === END: cal_module.py (第 2 段 - 手機自適應月曆網格與自動跟隨裝置時區前端模組) ===
+# === END: cal_module.py (第 4 段 - 月曆網格與單日日程渲染 JS) ===
 
