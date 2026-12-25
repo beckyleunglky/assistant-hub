@@ -1,5 +1,7 @@
 # === START: shared_core.py (第 1 段 - 雙 GAS 試算表引擎，支援 GET/POST 與並發讀取) ===
+import copy
 import os
+import threading
 import time
 import json
 import re
@@ -23,46 +25,106 @@ def get_hk_iso_str():
     return get_hk_now().strftime("%Y-%m-%d %H:%M:%S")
 
 class GasClient:
-    def __init__(self, env_var_name, cache_ttl=20):
+    def __init__(self, env_var_name, cache_ttl=20, key=None, key_env_var=None):
         self.env_var_name = env_var_name
         self.cache_ttl = cache_ttl
+        self.key = key
+        self.key_env_var = key_env_var
         self._cache = {}
+        self._cache_lock = threading.Lock()
 
     @property
     def url(self):
         return os.environ.get(self.env_var_name, "").strip()
 
+    def _resolve_key(self):
+        # Explicit key wins; otherwise read the named env var at call time
+        # (same pattern as .url). None/empty = no key sent, i.e. the
+        # original behaviour for clients constructed without a key.
+        if self.key:
+            return self.key
+        if self.key_env_var:
+            return os.environ.get(self.key_env_var, "").strip() or None
+        return None
+
     def clear_cache(self):
-        self._cache.clear()
+        with self._cache_lock:
+            self._cache.clear()
 
     def get_params(self, params, use_cache=True):
         target_url = self.url
         if not target_url:
             return {"ok": False, "error": f"Missing {self.env_var_name}"}
 
-        cache_key = "GET:" + json.dumps(params, sort_keys=True, ensure_ascii=False)
-        if use_cache and cache_key in self._cache:
-            ts, cached = self._cache[cache_key]
-            if time.time() - ts < self.cache_ttl:
-                return cached
+        # Cache key is built from the caller's params only (never the
+        # secret key); the request itself gets a copy with the key added,
+        # so the caller's dict is not mutated.
+        try:
+            cache_key = "GET:" + json.dumps(params, sort_keys=True, ensure_ascii=False)
+        except (TypeError, ValueError):
+            cache_key = "GET:" + repr(params)
+        if use_cache:
+            with self._cache_lock:
+                entry = self._cache.get(cache_key)
+                if entry is not None:
+                    ts, cached = entry
+                    if time.time() - ts < self.cache_ttl:
+                        # Hand out a copy so callers cannot pollute the cache.
+                        return copy.deepcopy(cached)
+
+        effective_params = dict(params) if isinstance(params, dict) else params
+        resolved_key = self._resolve_key()
+        if resolved_key and isinstance(effective_params, dict):
+            effective_params["key"] = resolved_key
 
         try:
-            resp = requests.get(target_url, params=params, timeout=25)
+            resp = requests.get(target_url, params=effective_params, timeout=25)
             if resp.status_code == 200:
                 data = resp.json()
-                data["ok"] = True
-                if use_cache:
-                    self._cache[cache_key] = (time.time(), data)
+                if isinstance(data, list):
+                    data = {"ok": True, "rows": data}
+                elif isinstance(data, dict):
+                    # Respect an explicit ok (in particular ok=False from
+                    # GAS); only default it when GAS did not send one.
+                    if "ok" not in data:
+                        data["ok"] = True
+                else:
+                    return {"ok": False, "error": f"Unexpected GAS response type: {type(data).__name__}"}
+                if use_cache and data.get("ok"):
+                    with self._cache_lock:
+                        # Store a copy; the returned object stays caller-owned.
+                        self._cache[cache_key] = (time.time(), copy.deepcopy(data))
                 return data
             return {"ok": False, "error": f"HTTP {resp.status_code}"}
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
-    def read_sheet(self, sheet_name, use_cache=True):
+    def read_sheet_result(self, sheet_name, use_cache=True):
+        """Like read_sheet, but distinguishes a failed read from an empty
+        sheet: {"ok": True, "rows": [...], "error": None} on success
+        (rows may legitimately be []), {"ok": False, "rows": [],
+        "error": ...} on failure."""
         res = self.get_params({"sheet": sheet_name}, use_cache=use_cache)
-        if not res.get("ok"):
+        if not isinstance(res, dict) or not res.get("ok"):
+            error = res.get("error") if isinstance(res, dict) else None
+            return {"ok": False, "rows": [], "error": error or "Unknown GAS error"}
+        if "values" in res:
+            rows = res.get("values")
+        elif "rows" in res:
+            rows = res.get("rows")
+        else:
+            rows = []
+        if rows is None:
+            rows = []
+        if not isinstance(rows, list):
+            return {"ok": False, "rows": [], "error": "Unexpected sheet payload: values/rows is not a list"}
+        return {"ok": True, "rows": rows, "error": None}
+
+    def read_sheet(self, sheet_name, use_cache=True):
+        result = self.read_sheet_result(sheet_name, use_cache=use_cache)
+        if not result.get("ok"):
             return []
-        return res.get("values", [])
+        return result.get("rows", [])
 
     def read_multi_sheets(self, sheet_names, use_cache=True):
         out = {}
@@ -79,10 +141,15 @@ class GasClient:
         target_url = self.url
         if not target_url:
             return {"ok": False, "error": f"Missing {self.env_var_name}"}
+        effective_payload = payload
+        resolved_key = self._resolve_key()
+        if resolved_key and isinstance(payload, dict):
+            effective_payload = dict(payload)
+            effective_payload["key"] = resolved_key
         try:
             resp = requests.post(
                 target_url,
-                json=payload,
+                json=effective_payload,
                 headers={"Content-Type": "application/json"},
                 timeout=25
             )
@@ -97,35 +164,139 @@ genie_gas = GasClient("GENIE_GAS_URL")
 ops_gas = GasClient("OPS_GAS_URL")
 quant_gas = GasClient("QUANT_GAS_URL")
 
-def safe_json_extract(raw_text):
-    if not raw_text:
-        return None
-    text = raw_text.strip()
+def _strip_trailing_commas(text):
+    """Remove commas immediately before } or ], respecting JSON strings."""
+    out = []
+    in_string = False
+    escaped = False
+    n = len(text)
+    for i, ch in enumerate(text):
+        if in_string:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < n and text[j] in " \t\r\n":
+                j += 1
+            if j < n and text[j] in "}]":
+                continue  # trailing comma: drop it
+        out.append(ch)
+    return "".join(out)
+
+def _try_json_loads(text):
     try:
-        return json.loads(text)
+        return True, json.loads(text)
     except Exception:
         pass
-    match = re.search(r"(\{[\s\S]*\}|\[[\s\S]*\])", text)
-    if match:
-        try:
-            return json.loads(match.group(1))
-        except Exception:
-            return None
+    try:
+        return True, json.loads(_strip_trailing_commas(text))
+    except Exception:
+        return False, None
+
+def _extract_balanced(text, start):
+    """Return the balanced {...} / [...] substring starting at text[start],
+    respecting JSON strings and escapes, or None if it never balances
+    (or mismatches) before the end of the text."""
+    closers = {"{": "}", "[": "]"}
+    stack = []
+    in_string = False
+    escaped = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in closers:
+            stack.append(closers[ch])
+        elif ch in "}]":
+            if not stack or stack[-1] != ch:
+                return None
+            stack.pop()
+            if not stack:
+                return text[start:i + 1]
+    return None
+
+def safe_json_extract(raw_text):
+    # Already-parsed structures pass through; other non-strings are not
+    # JSON text and yield None instead of raising.
+    if isinstance(raw_text, (dict, list)):
+        return raw_text
+    if not isinstance(raw_text, str):
+        return None
+    text = raw_text.strip()
+    if not text:
+        return None
+    ok, value = _try_json_loads(text)
+    if ok:
+        return value
+    # Scan each { / [ as a candidate start (covers code fences and
+    # surrounding prose, and skips bracketed prose before the real JSON).
+    for i, ch in enumerate(text):
+        if ch not in "{[":
+            continue
+        candidate = _extract_balanced(text, i)
+        if candidate is None:
+            continue
+        ok, value = _try_json_loads(candidate)
+        if ok:
+            return value
     return None
 # === END: shared_core.py (第 1 段 - 雙 GAS 試算表引擎，支援 GET/POST 與並發讀取) ===
 
 
 # === START: shared_core.py (第 2 段 - 多模型 AI 引擎支援文字與單據圖片 Vision 識別) ===
-def _call_gemini(prompt, system_prompt="", json_mode=False, image_b64="", image_mime="image/jpeg"):
+def _extract_error_message(data, fallback):
+    """Pull a message out of a provider error payload whose "error" field
+    may be a dict, a plain string, or something else entirely."""
+    if isinstance(data, dict):
+        err = data.get("error")
+        if isinstance(err, dict):
+            message = err.get("message")
+            if message:
+                return str(message)
+            return str(err) if err else fallback
+        if isinstance(err, str) and err:
+            return err
+        if err is not None:
+            return str(err)
+        message = data.get("message")
+        if message:
+            return str(message)
+    return fallback
+
+def _is_retryable_status(status_code):
+    return status_code == 429 or (isinstance(status_code, int) and status_code >= 500)
+
+def _call_gemini(prompt, system_prompt="", json_mode=False, image_b64="", image_mime="image/jpeg",
+                 timeout=35, temperature=None, max_tokens=None):
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
-        return {"ok": False, "error": "Missing GEMINI_API_KEY"}
+        return {"ok": False, "error": "Missing GEMINI_API_KEY", "status_code": None,
+                "retryable": False, "missing_key": True}
     raw_model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
     model = raw_model.replace("models/", "").strip()
     if model in ("gemini-2.5-flash", "gemini-2.0-flash"):
         model = "gemini-3.5-flash-lite"
     host = "generativelanguage." + "googleapis.com"
-    url = f"https://{host}/v1beta/models/{model}:generateContent?key={api_key}"
+    # API key goes in the x-goog-api-key header, never in the URL query.
+    url = f"https://{host}/v1beta/models/{model}:generateContent"
 
     parts = []
     if prompt:
@@ -144,58 +315,147 @@ def _call_gemini(prompt, system_prompt="", json_mode=False, image_b64="", image_
     payload = {"contents": [{"role": "user", "parts": parts}]}
     if system_prompt:
         payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+    generation_config = {}
     if json_mode:
-        payload["generationConfig"] = {"responseMimeType": "application/json"}
+        generation_config["responseMimeType"] = "application/json"
+    if temperature is not None:
+        generation_config["temperature"] = temperature
+    if max_tokens is not None:
+        generation_config["maxOutputTokens"] = max_tokens
+    if generation_config:
+        payload["generationConfig"] = generation_config
 
+    headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
     try:
-        res = requests.post(url, json=payload, timeout=35)
+        res = requests.post(url, headers=headers, json=payload, timeout=timeout)
         try:
             data = res.json()
         except Exception:
-            return {"ok": False, "error": f"Gemini HTTP {res.status_code}: {res.text[:100]}"}
+            return {"ok": False, "error": f"Gemini HTTP {res.status_code}: {res.text[:100]}",
+                    "status_code": res.status_code,
+                    "retryable": _is_retryable_status(res.status_code)}
         if res.status_code != 200:
-            err_msg = data.get("error", {}).get("message", f"HTTP {res.status_code}")
-            return {"ok": False, "error": f"Gemini: {err_msg}"}
-        text = data["candidates"][0]["content"]["parts"][0]["text"]
-        return {"ok": True, "text": text, "engine": f"gemini:{model}"}
+            err_msg = _extract_error_message(data, f"HTTP {res.status_code}")
+            return {"ok": False, "error": f"Gemini: {err_msg}",
+                    "status_code": res.status_code,
+                    "retryable": _is_retryable_status(res.status_code)}
+        if not isinstance(data, dict):
+            return {"ok": False, "error": "Gemini: unexpected response shape",
+                    "status_code": res.status_code, "retryable": False}
+        candidates = data.get("candidates")
+        if not isinstance(candidates, list) or not candidates:
+            feedback = data.get("promptFeedback")
+            reason = feedback.get("blockReason") if isinstance(feedback, dict) else None
+            detail = f" ({reason})" if reason else ""
+            return {"ok": False, "error": f"Gemini: no candidates in response{detail}",
+                    "status_code": res.status_code, "retryable": False}
+        candidate = candidates[0]
+        if not isinstance(candidate, dict):
+            return {"ok": False, "error": "Gemini: unexpected candidate shape",
+                    "status_code": res.status_code, "retryable": False}
+        content = candidate.get("content")
+        if isinstance(content, str):
+            return {"ok": True, "text": content, "engine": f"gemini:{model}"}
+        if isinstance(content, list):
+            resp_parts = content
+        elif isinstance(content, dict):
+            resp_parts = content.get("parts")
+        else:
+            resp_parts = None
+        if isinstance(resp_parts, dict):
+            resp_parts = [resp_parts]
+        elif isinstance(resp_parts, str):
+            resp_parts = [{"text": resp_parts}]
+        texts = []
+        if isinstance(resp_parts, list):
+            for part in resp_parts:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    texts.append(part["text"])
+                elif isinstance(part, str):
+                    texts.append(part)
+        if not texts:
+            finish = candidate.get("finishReason")
+            detail = f" (finishReason: {finish})" if finish else ""
+            return {"ok": False, "error": f"Gemini: no text in response{detail}",
+                    "status_code": res.status_code, "retryable": False}
+        return {"ok": True, "text": "".join(texts), "engine": f"gemini:{model}"}
     except Exception as e:
-        return {"ok": False, "error": f"Gemini exception: {e}"}
+        return {"ok": False, "error": f"Gemini exception: {e}", "status_code": None,
+                "retryable": True}
 
-def _call_openai_compat(url, api_key, model, prompt, system_prompt="", json_mode=False, tag="AI"):
+def _call_openai_compat(url, api_key, model, prompt, system_prompt="", json_mode=False, tag="AI",
+                        timeout=25, temperature=None, max_tokens=None):
     if not api_key:
-        return {"ok": False, "error": f"Missing {tag} API Key"}
+        return {"ok": False, "error": f"Missing {tag} API Key", "status_code": None,
+                "retryable": False, "missing_key": True}
     messages = []
     if system_prompt:
         messages.append({"role": "system", "content": system_prompt})
     messages.append({"role": "user", "content": prompt})
-    payload = {"model": model, "messages": messages, "temperature": 0.2}
+    # temperature=None keeps the historical 0.2 default; an explicit
+    # value (including 0) overrides it. max_tokens only when provided.
+    payload = {"model": model, "messages": messages,
+               "temperature": 0.2 if temperature is None else temperature}
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
     if json_mode:
         payload["response_format"] = {"type": "json_object"}
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     try:
-        res = requests.post(url, headers=headers, json=payload, timeout=25)
+        res = requests.post(url, headers=headers, json=payload, timeout=timeout)
         try:
             data = res.json()
         except Exception:
-            return {"ok": False, "error": f"{tag} HTTP {res.status_code}: {res.text[:100]}"}
+            return {"ok": False, "error": f"{tag} HTTP {res.status_code}: {res.text[:100]}",
+                    "status_code": res.status_code,
+                    "retryable": _is_retryable_status(res.status_code)}
         if res.status_code != 200:
-            err_msg = data.get("error", {}).get("message", f"HTTP {res.status_code}")
-            return {"ok": False, "error": f"{tag}: {err_msg}"}
-        text = data["choices"][0]["message"]["content"]
-        return {"ok": True, "text": text, "engine": f"{tag.lower()}:{model}"}
+            err_msg = _extract_error_message(data, f"HTTP {res.status_code}")
+            return {"ok": False, "error": f"{tag}: {err_msg}",
+                    "status_code": res.status_code,
+                    "retryable": _is_retryable_status(res.status_code)}
+        if not isinstance(data, dict):
+            return {"ok": False, "error": f"{tag}: unexpected response shape",
+                    "status_code": res.status_code, "retryable": False}
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices:
+            return {"ok": False, "error": f"{tag}: no choices in response",
+                    "status_code": res.status_code, "retryable": False}
+        choice = choices[0]
+        if not isinstance(choice, dict):
+            return {"ok": False, "error": f"{tag}: unexpected choice shape",
+                    "status_code": res.status_code, "retryable": False}
+        message = choice.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, list):
+            texts = []
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    texts.append(part["text"])
+                elif isinstance(part, str):
+                    texts.append(part)
+            content = "".join(texts) if texts else None
+        if not isinstance(content, str):
+            return {"ok": False, "error": f"{tag}: no text in response",
+                    "status_code": res.status_code, "retryable": False}
+        return {"ok": True, "text": content, "engine": f"{tag.lower()}:{model}"}
     except Exception as e:
-        return {"ok": False, "error": f"{tag} exception: {e}"}
+        return {"ok": False, "error": f"{tag} exception: {e}", "status_code": None,
+                "retryable": True}
 
-def _call_groq(prompt, system_prompt="", json_mode=False):
+def _call_groq(prompt, system_prompt="", json_mode=False,
+               timeout=25, temperature=None, max_tokens=None):
     api_key = os.environ.get("GROQ_API_KEY", "").strip()
     model = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile").strip() or "llama-3.3-70b-versatile"
     groq_host = "api." + "groq.com"
     return _call_openai_compat(
         f"https://{groq_host}/openai/v1/chat/completions",
-        api_key, model, prompt, system_prompt, json_mode, tag="Groq"
+        api_key, model, prompt, system_prompt, json_mode, tag="Groq",
+        timeout=timeout, temperature=temperature, max_tokens=max_tokens
     )
 
-def _call_openrouter(prompt, system_prompt="", json_mode=False):
+def _call_openrouter(prompt, system_prompt="", json_mode=False,
+                     timeout=25, temperature=None, max_tokens=None):
     api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
     model = os.environ.get("OPENROUTER_MODEL", "mistralai/mistral-5-flash").strip() or "mistralai/mistral-5-flash"
     if model == "google/gemini-2.0-flash-001":
@@ -203,27 +463,99 @@ def _call_openrouter(prompt, system_prompt="", json_mode=False):
     or_host = "openrouter." + "ai"
     return _call_openai_compat(
         f"https://{or_host}/api/v1/chat/completions",
-        api_key, model, prompt, system_prompt, json_mode, tag="OpenRouter"
+        api_key, model, prompt, system_prompt, json_mode, tag="OpenRouter",
+        timeout=timeout, temperature=temperature, max_tokens=max_tokens
     )
 
-def ask_ai(prompt, system_prompt="", json_mode=False, prefer="gemini", image_b64="", image_mime="image/jpeg"):
-    if image_b64:
-        return _call_gemini(prompt, system_prompt, json_mode, image_b64=image_b64, image_mime=image_mime)
+def ask_ai(prompt, system_prompt="", json_mode=False, prefer="gemini", image_b64="", image_mime="image/jpeg",
+           temperature=None, max_tokens=None, deadline=60, retry_backoff=True,
+           fallback_on_client_error=False):
+    # deadline is an overall seconds budget across providers/retries
+    # (default 60, so attempts cannot stack to 35+25+25=85s).
+    # deadline=None or 0 disables it, restoring the old stacking.
+    budget = deadline if (deadline is not None and deadline > 0) else None
+    started = time.monotonic()
+
+    def remaining():
+        if budget is None:
+            return None
+        return budget - (time.monotonic() - started)
 
     engines = {
-        "gemini": _call_gemini,
-        "groq": _call_groq,
-        "openrouter": _call_openrouter,
+        "gemini": (_call_gemini, 35),
+        "groq": (_call_groq, 25),
+        "openrouter": (_call_openrouter, 25),
     }
+
+    def attempt(name):
+        """Call one provider, retrying transient failures (429/5xx/
+        network) up to 2 times with 1s/2s backoff, all within budget."""
+        fn, default_timeout = engines[name]
+        max_attempts = 3 if retry_backoff else 1
+        res = None
+        for attempt_index in range(max_attempts):
+            left = remaining()
+            if left is not None and left <= 0:
+                return {"ok": False, "error": f"Deadline exceeded before {name} attempt",
+                        "status_code": None, "retryable": False,
+                        "deadline_exceeded": True}
+            timeout = default_timeout if left is None else min(default_timeout, left)
+            kwargs = {"system_prompt": system_prompt, "json_mode": json_mode,
+                      "timeout": timeout, "temperature": temperature,
+                      "max_tokens": max_tokens}
+            if name == "gemini":
+                kwargs["image_b64"] = image_b64
+                kwargs["image_mime"] = image_mime
+            res = fn(prompt, **kwargs)
+            if not isinstance(res, dict):
+                res = {"ok": False, "error": f"{name}: unexpected result",
+                       "status_code": None, "retryable": False}
+            if res.get("ok"):
+                return res
+            status_code = res.get("status_code")
+            retryable = res.get("retryable")
+            if retryable is None:
+                retryable = _is_retryable_status(status_code) or (
+                    status_code is None and not res.get("missing_key"))
+            if not retryable or attempt_index >= max_attempts - 1:
+                return res
+            backoff = (1, 2)[attempt_index]
+            left = remaining()
+            if left is not None and left <= backoff:
+                # No room to sleep and still make another attempt.
+                return res
+            time.sleep(backoff)
+        return res
+
+    if image_b64:
+        # Vision stays Gemini-only, but honours temperature/max_tokens/
+        # deadline/retry like the text path.
+        return attempt("gemini")
+
     order = [prefer] + [k for k in ("gemini", "groq", "openrouter") if k != prefer]
     errors = []
+    last_status_code = None
     for name in order:
-        fn = engines.get(name)
-        if not fn:
+        if name not in engines:
             continue
-        res = fn(prompt, system_prompt=system_prompt, json_mode=json_mode)
+        res = attempt(name)
         if res.get("ok"):
             return res
         errors.append(res.get("error", name))
-    return {"ok": False, "error": " | ".join(errors)}
+        last_status_code = res.get("status_code")
+        if res.get("deadline_exceeded"):
+            break
+        if res.get("missing_key") or (
+                last_status_code is None
+                and str(res.get("error", "")).startswith("Missing ")):
+            continue  # no key for this provider: skip to the next one
+        if last_status_code in (400, 422) and not fallback_on_client_error:
+            # Parameter error: the next provider would likely reject the
+            # same request, so return immediately instead of falling through.
+            return {"ok": False, "error": " | ".join(errors),
+                    "status_code": last_status_code, "retryable": False}
+        left = remaining()
+        if left is not None and left <= 0:
+            break
+    return {"ok": False, "error": " | ".join(errors), "status_code": last_status_code}
 # === END: shared_core.py (第 2 段 - 多模型 AI 引擎支援文字與單據圖片 Vision 識別) ===
