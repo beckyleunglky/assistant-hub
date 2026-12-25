@@ -413,128 +413,13 @@ def sync_online_calendar_engine(q_gas_get, q_gas_post, trigger_label="自動排�
     today_et = get_et_date_str()
     now_hkt = get_hkt_time_str()
     cal_rows = q_gas_get("Catalyst_Calendar") or []
-    watchlist = q_gas_get("Watchlist") or []
-    existing = {f"{str(r.get('Date',''))[:10]}_{str(r.get('Ticker','')).upper()}_{str(r.get('Title',''))[:8]}" for r in cal_rows}
-    new_rows, errs = [], []
-
-    macro_prompt = (
-        f"今天美東日期是 {today_et}。請列出未來 30 日內美國重要宏觀經濟日曆（FOMC 議息、CPI 通脹、核心 PCE、非農就業 NFP、GDP、初請失業金等）。"
-        "必須全部使用繁體中文撰寫標題與影響說明。"
-        '只輸出純 JSON 陣列：[{"Date":"YYYY-MM-DD","Ticker":"MACRO","Event_Type":"宏觀數據","Title":"美國聯儲局議息決議 (FOMC)","Impact_Note":"高波動，影響美股與黃金方向"}]'
-    )
-    macro_call = ask_ai(macro_prompt, system_prompt="只輸出合法JSON陣列，所有文字必須為繁體中文。", json_mode=True)
-    macro_err = _ask_ai_error(macro_call)
-    macro_events = None
-    if macro_err:
-        errs.append(f"宏觀日曆AI失敗: {macro_err}")
-    else:
-        macro_events = _extract_event_list(safe_json_extract(macro_call.get("text", "")))
-    if isinstance(macro_events, list):
-        for ev in macro_events:
-            if not isinstance(ev, dict):
-                continue
-            d, title = str(ev.get("Date") or "")[:10], str(ev.get("Title") or "").strip()
-            k = f"{d}_MACRO_{title[:8]}"
-            if d >= today_et and title and k not in existing:
-                existing.add(k)
-                new_rows.append({
-                    "Date": d, "Ticker": "MACRO",
-                    "Event_Type": str(ev.get("Event_Type") or "宏觀數據"),
-                    "Title": title,
-                    "Impact_Note": str(ev.get("Impact_Note") or "重要宏觀催化")
-                })
-    elif not macro_err:
-        errs.append("宏觀日曆解析空值")
-
-    y_host = "query1.finance." + "yahoo.com"
-    for w in watchlist[:20]:
-        tk = str(w.get("Ticker") or "").strip().upper()
-        if not tk or tk in ("SPY", "QQQ", "GC=F"):
-            continue
-        try:
-            enc_tk = urllib.parse.quote(tk, safe="")
-            rj = requests.get(f"https://{y_host}/v10/finance/quoteSummary/{enc_tk}?modules=calendarEvents", headers={"User-Agent": "Mozilla/5.0"}, timeout=8).json()
-            qs_result = ((rj or {}).get("quoteSummary") or {}).get("result") or [{}]
-            e_list = (qs_result[0] or {}).get("calendarEvents", {}).get("earnings", {}).get("earningsDate", [])
-            if e_list:
-                ed = str(e_list[0].get("fmt") or "")[:10]
-                etitle = f"{tk} 季度財報公布"
-                k = f"{ed}_{tk}_{etitle[:8]}"
-                if ed >= today_et and k not in existing:
-                    existing.add(k)
-                    new_rows.append({
-                        "Date": ed, "Ticker": tk, "Event_Type": "觀察股財報",
-                        "Title": etitle, "Impact_Note": f"觀察股 {tk} 業績催化，留意隱含波動率"
-                    })
-        except Exception:
-            pass
-
-    added = 0
-    if new_rows:
-        try:
-            _gas_post_checked(q_gas_post, {"sheet": "Catalyst_Calendar", "action": "append", "data": new_rows})
-            added = len(new_rows)
-        except RuntimeError as e:
-            errs.append(f"GAS寫入異常:{str(e)[:60]}")
-
-    if errs:
-        status_msg = f"⚠️ {now_hkt} ({trigger_label}) | 新增 {added} 筆中文事件 | 異常: {'; '.join(errs)}"
-    else:
-        status_msg = f"✅ {now_hkt} ({trigger_label}) | 新增 {added} 筆中文事件"
-    save_res = save_quant_config_item(q_gas_get, q_gas_post, "cal_sync_status", status_msg, desc="日曆最後同步狀態")
-    if isinstance(save_res, dict) and not save_res.get("ok"):
-        errs.append(f"同步狀態寫入失敗: {save_res.get('error', '')}")
-        status_msg = f"{status_msg} | 同步狀態寫入失敗"
-    return {"ok": True, "added": added, "status_msg": status_msg, "errors": errs}
-# === END: quant_engine.py (第 2 段 - 三層規則CRUD、預設條目自動補齊、升級與繁體中文日曆同步) ===
-
-
-# === START: quant_engine.py (第 3 段 - 開市前推演引擎：三層規則 + 基準價格 + 即日與30D預測) ===
-def _format_rules_for_prompt(all_rules, ticker):
-    tk = str(ticker or "").strip().upper()
-    l1 = [f"1.{i+1} {r['content']}" for i, r in enumerate([x for x in all_rules if x["layer"] == "L1"])]
-    l2 = [f"2.{i+1} {r['content']}" for i, r in enumerate([x for x in all_rules if x["layer"] == "L2" and x["target"] == tk])]
-    l3 = [f"3.{i+1} [{r['id']}] (已驗證 {r['verify_count']} 次) {r['content']}" for i, r in enumerate([x for x in all_rules if x["layer"] == "L3" and x["target"] == tk])]
-    return (
-        "【第一層：Macro 開市前推演必須分析條件 (Applied for All)】\n" + ("\n".join(l1) if l1 else "無") + "\n\n"
-        + f"【第二層：{tk} 專屬規則】\n" + ("\n".join(l2) if l2 else "無") + "\n\n"
-        + f"【第三層：{tk} 每日覆盤累積規律 (待驗證)】\n" + ("\n".join(l3) if l3 else "無")
-    )
-
-def _validate_dir_pct(label, direction, pct_val):
-    """Return an error string if direction/magnitude are inconsistent, else None."""
-    if direction not in ("升", "跌", "震盪"):
-        return f"{label}方向無效: {direction or '(空)'}"
-    if pct_val is None:
-        return f"{label}幅度無法解析"
-    if direction == "升" and not pct_val > 0:
-        return f"{label}方向為升但幅度 {fmt_pct_str(pct_val)} 不大於 0"
-    if direction == "跌" and not pct_val < 0:
-        return f"{label}方向為跌但幅度 {fmt_pct_str(pct_val)} 不小於 0"
-    if direction == "震盪" and abs(pct_val) > 0.5:
-        return f"{label}方向為震盪但幅度 {fmt_pct_str(pct_val)} 超出 ±0.50%"
-    return None
-
-def run_pre_market_prediction(q_gas_get, q_gas_post, ticker, asset_category="STOCK"):
-    today_et = get_et_date_str()
-    tk = str(ticker or "").strip().upper()
-    cfg, _ = load_quant_config(q_gas_get)
-    try:
-        all_rules = ensure_default_rules(q_gas_get, q_gas_post, [tk])
-    except RuntimeError as e:
-        return {"ok": False, "ticker": tk, "error": str(e)}
-
-    quote = fetch_quote_and_technicals(tk)
-    if not quote.get("ok"):
-        return {"ok": False, "error": quote.get("error", "報價失敗")}
-
-    cal_rows = q_gas_get("Catalyst_Calendar") or []
     cal_30d_txt = get_30d_calendar_text(cal_rows, ticker=tk)
     news_txt = get_news_bundle(cfg, ticker=tk, intraday=False)
-    rules_block = _format_rules_for_prompt(all_rules, tk)
     custom_note = cfg.get("custom_prompt_note") or ""
 
-    prompt = (
+    # A/B 對照預測：同一基準價/新聞/日曆，prompt 只差規則部分。
+    # A版（正式）= L1+L2；B版（實驗）= L1+L2+L3。
+    base_prompt = (
         f"今日美東日期：{today_et} | 分析標的：{tk} ({asset_category})\n"
         f"【出 Record 當刻基準價格】{tk} 現價: ${quote['price']} (昨收: ${quote['prev_close']}, 變動: {quote['change_pct_str']}) | "
         f"MA20:{_fmt_ma(quote.get('ma20'))} | MA50:{_fmt_ma(quote.get('ma50'))} | MA200:{_fmt_ma(quote.get('ma200'))} | "
@@ -542,38 +427,51 @@ def run_pre_market_prediction(q_gas_get, q_gas_post, ticker, asset_category="STO
         f"報價時間:{quote.get('quote_time') or '未知'}{' (報價已過期)' if quote.get('is_stale') else ''}\n"
         f"【未來 30 日重要宏觀與 {tk} 日曆】\n{cal_30d_txt}\n"
         f"{news_txt}\n"
-        f"{rules_block}\n"
+    )
+    tail_prompt = (
         f"【額外分析原則】{custom_note}\n"
-        "請嚴格執行上述第一層、第二層及第三層規則，輸出繁體中文分析。\n"
         "注意：pct_1d 與 pct_30d 必須嚴格為 0.00% 格式（例如 +0.45% 或 -1.20%）。\n"
         '只輸出純 JSON 物件：{"dir_1d":"升/跌/震盪","pct_1d":"+0.45%","analysis_1d":"即日開市前推演重點",'
         '"dir_30d":"升/跌/震盪","pct_30d":"+2.50%","analysis_30d":"未來30日波段趨勢推演"}'
     )
-    ai_call = ask_ai(prompt, system_prompt="你是量化投資推演引擎，只輸出合法JSON物件，全部使用繁體中文。", json_mode=True)
-    ai_err = _ask_ai_error(ai_call)
-    if ai_err:
-        return {"ok": False, "ticker": tk, "error": f"AI推演失敗: {ai_err}"}
-    ai_res = safe_json_extract(ai_call.get("text", ""))
-    if not isinstance(ai_res, dict):
-        return {"ok": False, "ticker": tk, "error": "AI推演格式解析失敗"}
 
-    dir_1d = str(ai_res.get("dir_1d") or "").strip()
-    dir_30d = str(ai_res.get("dir_30d") or "").strip()
-    pct_1d_val = parse_pct_value(ai_res.get("pct_1d"))
-    pct_30d_val = parse_pct_value(ai_res.get("pct_30d"))
-    for label, direction, pct_val in (("1D", dir_1d, pct_1d_val), ("30D", dir_30d, pct_30d_val)):
-        validation_err = _validate_dir_pct(label, direction, pct_val)
-        if validation_err:
-            return {"ok": False, "ticker": tk, "error": f"AI推演驗證失敗: {validation_err}"}
-    pct_1d_fmt = fmt_pct_str(pct_1d_val)
-    pct_30d_fmt = fmt_pct_str(pct_30d_val)
-    engine = str(ai_call.get("engine") or "")
+    def _single_prediction(rules_block, instruction):
+        prompt = base_prompt + rules_block + "\n" + instruction + "\n" + tail_prompt
+        ai_call = ask_ai(prompt, system_prompt="你是量化投資推演引擎，只輸出合法JSON物件，全部使用繁體中文。", json_mode=True)
+        ai_err = _ask_ai_error(ai_call)
+        if ai_err:
+            return None, f"AI推演失敗: {ai_err}"
+        ai_res = safe_json_extract(ai_call.get("text", ""))
+        if not isinstance(ai_res, dict):
+            return None, "AI推演格式解析失敗"
+        dir_1d = str(ai_res.get("dir_1d") or "").strip()
+        dir_30d = str(ai_res.get("dir_30d") or "").strip()
+        pct_1d_val = parse_pct_value(ai_res.get("pct_1d"))
+        pct_30d_val = parse_pct_value(ai_res.get("pct_30d"))
+        for label, direction, pct_val in (("1D", dir_1d, pct_1d_val), ("30D", dir_30d, pct_30d_val)):
+            validation_err = _validate_dir_pct(label, direction, pct_val)
+            if validation_err:
+                return None, f"AI推演驗證失敗: {validation_err}"
+        return {
+            "dir_1d": dir_1d, "pct_1d_fmt": fmt_pct_str(pct_1d_val),
+            "dir_30d": dir_30d, "pct_30d_fmt": fmt_pct_str(pct_30d_val),
+            "analysis_1d": str(ai_res.get("analysis_1d") or ""),
+            "analysis_30d": str(ai_res.get("analysis_30d") or ""),
+            "engine": str(ai_call.get("engine") or ""),
+            "raw": ai_res,
+        }, None
+
+    pred_a, err_a = _single_prediction(
+        _format_rules_for_prompt(all_rules, tk, include_l3=False),
+        "請嚴格執行上述第一層及第二層規則，輸出繁體中文分析。")
+    pred_b, err_b = _single_prediction(
+        _format_rules_for_prompt(all_rules, tk, include_l3=True),
+        "請嚴格執行上述第一層、第二層及第三層規則，輸出繁體中文分析。")
+    if pred_a is None and pred_b is None:
+        return {"ok": False, "ticker": tk,
+                "error": f"A版失敗: {err_a}；B版失敗: {err_b}"}
+
     ref_tag = f"[基準 {tk} ${quote['price']}]"
-
-    combined_analysis = (
-        f"{ref_tag} [1D {dir_1d} {pct_1d_fmt}] {ai_res.get('analysis_1d','')} "
-        f"|| [30D {dir_30d} {pct_30d_fmt}] {ai_res.get('analysis_30d','')}"
-    )
     target_date = (datetime.strptime(today_et, "%Y-%m-%d").date() + timedelta(days=30)).isoformat()
     # Idempotency: update an existing same Date+Ticker row instead of appending.
     logs = q_gas_get("Stock_Logs") or []
@@ -582,43 +480,69 @@ def run_pre_market_prediction(q_gas_get, q_gas_post, ticker, asset_category="STO
          if str(r.get("Date", ""))[:10] == today_et and str(r.get("Ticker", "")).strip().upper() == tk),
         None,
     )
-    log_id = ""
-    if existing_row:
-        log_id = str(existing_row.get("Log_ID") or "").strip()
+    log_id = str(existing_row.get("Log_ID") or "").strip() if existing_row else ""
     if not log_id:
         log_id = str(uuid.uuid4())
     row_data = {
         "Date": today_et,
         "Ticker": tk,
-        "Pre_Pred_Dir": dir_1d,
-        "Pre_Pred_Pct": f"'{pct_1d_fmt}",
-        "Pre_Analysis": combined_analysis,
         "Updated_At": get_hkt_time_str(),
         # Don't regress a completed post-market row if pre-market is re-run.
         "Status": "POST_DONE" if (existing_row and str(existing_row.get("Status") or "").strip().upper() == "POST_DONE") else "PRE_DONE",
         "Log_ID": log_id,
-        "Pred_30D_Dir": dir_30d,
-        "Pred_30D_Pct": f"'{pct_30d_fmt}",
         "Pred_30D_Target_Date": target_date,
-        "Engine": engine
     }
+    if pred_a is not None:
+        row_data.update({
+            "Pre_Pred_Dir": pred_a["dir_1d"],
+            "Pre_Pred_Pct": f"'{pred_a['pct_1d_fmt']}",
+            "Pre_Analysis": (
+                f"{ref_tag} [A版 L1+L2] [1D {pred_a['dir_1d']} {pred_a['pct_1d_fmt']}] {pred_a['analysis_1d']} "
+                f"|| [30D {pred_a['dir_30d']} {pred_a['pct_30d_fmt']}] {pred_a['analysis_30d']}"
+            ),
+            "Pred_30D_Dir": pred_a["dir_30d"],
+            "Pred_30D_Pct": f"'{pred_a['pct_30d_fmt']}",
+            "Engine": pred_a["engine"],
+        })
+    if pred_b is not None:
+        row_data.update({
+            "Pred_B_Dir": pred_b["dir_1d"],
+            "Pred_B_Pct": f"'{pred_b['pct_1d_fmt']}",
+            "Pred_B_Analysis": (
+                f"{ref_tag} [B版 L1+L2+L3] [1D {pred_b['dir_1d']} {pred_b['pct_1d_fmt']}] {pred_b['analysis_1d']} "
+                f"|| [30D {pred_b['dir_30d']} {pred_b['pct_30d_fmt']}] {pred_b['analysis_30d']}"
+            ),
+            "Pred_B_30D_Dir": pred_b["dir_30d"],
+            "Pred_B_30D_Pct": f"'{pred_b['pct_30d_fmt']}",
+            "Engine_B": pred_b["engine"],
+        })
     try:
         if existing_row:
             existing_row_num = int(existing_row.get("_row") or 0)
             if existing_row_num < 2:
                 return {"ok": False, "ticker": tk, "error": "已存在同日紀錄但欠缺有效行號，未重複寫入"}
             # Actual_30D_Pct intentionally omitted on update (preserve it).
+            # A failed variant's fields are omitted too, preserving prior values.
             _gas_post_checked(q_gas_post, {"sheet": "Stock_Logs", "action": "update", "row": existing_row_num, "data": row_data})
         else:
             row_data["Actual_30D_Pct"] = ""
             _gas_post_checked(q_gas_post, {"sheet": "Stock_Logs", "action": "append", "data": row_data})
     except RuntimeError as e:
         return {"ok": False, "ticker": tk, "error": str(e)}
-    return {
-        "ok": True, "ticker": tk, "ref_price": quote["price"], "prediction": ai_res,
-        "log_id": log_id, "engine": engine,
-        "quote_time": quote.get("quote_time"), "is_stale": quote.get("is_stale")
+    result = {
+        "ok": True, "ticker": tk, "ref_price": quote["price"],
+        "prediction_a": pred_a["raw"] if pred_a else None,
+        "prediction_b": pred_b["raw"] if pred_b else None,
+        "engine_a": pred_a["engine"] if pred_a else "",
+        "engine_b": pred_b["engine"] if pred_b else "",
+        "log_id": log_id,
+        "quote_time": quote.get("quote_time"), "is_stale": quote.get("is_stale"),
     }
+    if err_a:
+        result["error_a"] = err_a
+    if err_b:
+        result["error_b"] = err_b
+    return result
 # === END: quant_engine.py (第 3 段 - 開市前推演引擎：三層規則 + 基準價格 + 即日與30D預測) ===
 
 
@@ -636,7 +560,11 @@ def run_post_market_reflection(q_gas_get, q_gas_post, ticker, asset_category="ST
     logs = q_gas_get("Stock_Logs") or []
     target_row = next((r for r in reversed(logs) if str(r.get("Date", ""))[:10] == today_et and str(r.get("Ticker", "")).upper() == tk), None)
     pre_pct_clean = fmt_pct_str(target_row.get("Pre_Pred_Pct", "")) if target_row else ""
-    pre_info = f"方向:{target_row.get('Pre_Pred_Dir','無')} | 幅度:{pre_pct_clean} | 依據:{target_row.get('Pre_Analysis','無')}" if target_row else "今日無開市前紀錄"
+    pre_b_pct_clean = fmt_pct_str(target_row.get("Pred_B_Pct", "")) if target_row else ""
+    pre_info = (
+        f"A版(L1+L2) 方向:{target_row.get('Pre_Pred_Dir','無')} | 幅度:{pre_pct_clean} | 依據:{target_row.get('Pre_Analysis','無')}\n"
+        f"B版(L1+L2+L3) 方向:{target_row.get('Pred_B_Dir','無')} | 幅度:{pre_b_pct_clean} | 依據:{target_row.get('Pred_B_Analysis','無')}"
+    ) if target_row else "今日無開市前紀錄"
 
     intraday_news = get_news_bundle(cfg, ticker=tk, intraday=True)
     l3_candidates = [r for r in all_rules if r["layer"] == "L3" and r["target"] == tk]
@@ -650,9 +578,11 @@ def run_post_market_reflection(q_gas_get, q_gas_post, ticker, asset_category="ST
         f"【3. 目前 {tk} 第三層(L3)待驗證規律清單】\n{l3_list_txt}\n"
         "請執行收市三維覆盤：\n"
         "A. 比對開市前預期與實際收市表現，分析差異原因，並嚴格判定主導原因為「新聞催化」或「技術面」。\n"
-        "B. 檢查上述 L3 待驗證規律在今日走勢中是否應驗，輸出 verified_rule_ids（今日應驗的 RuleID 陣列）。\n"
+        "B. 檢查上述 L3 待驗證規律在今日走勢中是否應驗，輸出 verified_rule_ids（今日應驗的 RuleID 陣列）；"
+        "同時輸出 failed_rule_ids（今日走勢明確違反/推翻的 L3 RuleID 陣列，無明確違反就留空陣列，唔好估）。\n"
         "C. 若今日出現可複用的價格/技術規律（非一次性突發新聞），提煉成一條精簡規則放入 new_l3_rule（否則留空字串）。\n"
-        '只輸出純 JSON：{"driver":"新聞催化 或 技術面","post_analysis":"比對預期與實際收市的差異原因(含收市價參考)","lesson":"一句核心覆盤結論","verified_rule_ids":["R123"],"new_l3_rule":""}'
+        '只輸出純 JSON：{"driver":"新聞催化 或 技術面","post_analysis":"比對預期與實際收市的差異原因(含收市價參考)","lesson":"一句核心覆盤結論","verified_rule_ids":["R123"],"failed_rule_ids":[],"new_l3_rule":""}'
+
     )
     ai_call = ask_ai(prompt, system_prompt="你是量化三維覆盤引擎，只輸出合法JSON物件，全部使用繁體中文。", json_mode=True)
     ai_err = _ask_ai_error(ai_call)
@@ -687,6 +617,10 @@ def run_post_market_reflection(q_gas_get, q_gas_post, ticker, asset_category="ST
     write_errors = []
     raw_verified = ai_res.get("verified_rule_ids")
     verified_ids = set(raw_verified) if isinstance(raw_verified, (list, tuple, set)) else set()
+    raw_failed = ai_res.get("failed_rule_ids")
+    # Only candidate ids count; a rule listed as both verified and failed
+    # is treated as verified (no deduction).
+    failed_ids = (set(raw_failed) if isinstance(raw_failed, (list, tuple, set)) else set()) - verified_ids
     for r in l3_candidates:
         if r["id"] in verified_ids:
             save_res = save_quant_rule(
@@ -696,6 +630,14 @@ def run_post_market_reflection(q_gas_get, q_gas_post, ticker, asset_category="ST
             )
             if not save_res.get("ok"):
                 write_errors.append(f"L3驗證次數更新失敗({r['id']}): {save_res.get('error', '')}")
+        elif r["id"] in failed_ids:
+            save_res = save_quant_rule(
+                q_gas_get, q_gas_post,
+                rule_id=r["id"], layer="L3", target=tk,
+                content=r["content"], verify_count=max(0, r["verify_count"] - 1), status="active"
+            )
+            if not save_res.get("ok"):
+                write_errors.append(f"L3扣分更新失敗({r['id']}): {save_res.get('error', '')}")
 
     new_l3 = str(ai_res.get("new_l3_rule") or "").strip()
     if new_l3:
