@@ -413,6 +413,120 @@ def sync_online_calendar_engine(q_gas_get, q_gas_post, trigger_label="自動排�
     today_et = get_et_date_str()
     now_hkt = get_hkt_time_str()
     cal_rows = q_gas_get("Catalyst_Calendar") or []
+    watchlist = q_gas_get("Watchlist") or []
+    existing = {f"{str(r.get('Date',''))[:10]}_{str(r.get('Ticker','')).upper()}_{str(r.get('Title',''))[:8]}" for r in cal_rows}
+    new_rows, errs = [], []
+
+    macro_prompt = (
+        f"今天美東日期是 {today_et}。請列出未來 30 日內美國重要宏觀經濟日曆（FOMC 議息、CPI 通脹、核心 PCE、非農就業 NFP、GDP、初請失業金等）。"
+        "必須全部使用繁體中文撰寫標題與影響說明。"
+        '只輸出純 JSON 陣列：[{"Date":"YYYY-MM-DD","Ticker":"MACRO","Event_Type":"宏觀數據","Title":"美國聯儲局議息決議 (FOMC)","Impact_Note":"高波動，影響美股與黃金方向"}]'
+    )
+    macro_call = ask_ai(macro_prompt, system_prompt="只輸出合法JSON陣列，所有文字必須為繁體中文。", json_mode=True)
+    macro_err = _ask_ai_error(macro_call)
+    macro_ai = None if macro_err else _extract_event_list(safe_json_extract(macro_call.get("text", "")))
+    if macro_err:
+        errs.append(f"宏觀日曆AI失敗: {macro_err}")
+    elif isinstance(macro_ai, list):
+        for ev in macro_ai:
+            if not isinstance(ev, dict):
+                continue
+            d, title = str(ev.get("Date") or "")[:10], str(ev.get("Title") or "").strip()
+            k = f"{d}_MACRO_{title[:8]}"
+            if d >= today_et and title and k not in existing:
+                existing.add(k)
+                new_rows.append({
+                    "Date": d, "Ticker": "MACRO",
+                    "Event_Type": str(ev.get("Event_Type") or "宏觀數據"),
+                    "Title": title,
+                    "Impact_Note": str(ev.get("Impact_Note") or "重要宏觀催化")
+                })
+    else:
+        errs.append("宏觀日曆解析空值")
+
+    y_host = "query1.finance." + "yahoo.com"
+    for w in watchlist[:20]:
+        tk = str(w.get("Ticker") or "").strip().upper()
+        if not tk or tk in ("SPY", "QQQ", "GC=F"):
+            continue
+        try:
+            enc_tk = urllib.parse.quote(tk, safe="")
+            rj = requests.get(f"https://{y_host}/v10/finance/quoteSummary/{enc_tk}?modules=calendarEvents", headers={"User-Agent": "Mozilla/5.0"}, timeout=8).json()
+            e_list = (((rj or {}).get("quoteSummary") or {}).get("result") or [{}])[0].get("calendarEvents", {}).get("earnings", {}).get("earningsDate", [])
+            if e_list:
+                ed = str(e_list[0].get("fmt") or "")[:10]
+                etitle = f"{tk} 季度財報公布"
+                k = f"{ed}_{tk}_{etitle[:8]}"
+                if ed >= today_et and k not in existing:
+                    existing.add(k)
+                    new_rows.append({
+                        "Date": ed, "Ticker": tk, "Event_Type": "觀察股財報",
+                        "Title": etitle, "Impact_Note": f"觀察股 {tk} 業績催化，留意隱含波動率"
+                    })
+        except Exception as e:
+            errs.append(f"{tk} 財報日曆失敗: {str(e)[:60]}")
+
+    if new_rows:
+        try:
+            _gas_post_checked(q_gas_post, {"sheet": "Catalyst_Calendar", "action": "append", "data": new_rows})
+        except RuntimeError as e:
+            errs.append(str(e))
+            new_rows = []
+
+    status_msg = f"⚠️ {now_hkt} ({trigger_label}) | 異常: {'; '.join(errs)}" if (errs and not new_rows) else f"✅ {now_hkt} ({trigger_label}) | 新增 {len(new_rows)} 筆中文事件"
+    save_quant_config_item(q_gas_get, q_gas_post, "cal_sync_status", status_msg, desc="日曆最後同步狀態")
+    return {"ok": not errs or bool(new_rows), "added": len(new_rows), "status_msg": status_msg,
+            **({"error": "; ".join(errs)} if errs else {})}
+# === END: quant_engine.py (第 2 段 - 三層規則CRUD、預設條目自動補齊、升級與繁體中文日曆同步) ===
+
+
+# === START: quant_engine.py (第 3 段 - 開市前推演引擎：三層規則 + 基準價格 + 即日與30D預測) ===
+def _format_rules_for_prompt(all_rules, ticker, include_l3=True):
+    """Rules block for prompts. include_l3=False (A版) must not leak any
+    L3 content; include_l3=True (B版) lists L3 with verify counts."""
+    tk = str(ticker or "").strip().upper()
+    l1 = [f"1.{i+1} {r['content']}" for i, r in enumerate([x for x in all_rules if x["layer"] == "L1"])]
+    l2 = [f"2.{i+1} {r['content']}" for i, r in enumerate([x for x in all_rules if x["layer"] == "L2" and x["target"] == tk])]
+    block = (
+        "【第一層：Macro 開市前推演必須分析條件 (Applied for All)】\n" + ("\n".join(l1) if l1 else "無") + "\n\n"
+        + f"【第二層：{tk} 專屬規則】\n" + ("\n".join(l2) if l2 else "無")
+    )
+    if include_l3:
+        l3 = [f"3.{i+1} [{r['id']}] (已驗證 {r['verify_count']} 次) {r['content']}"
+              for i, r in enumerate([x for x in all_rules if x["layer"] == "L3" and x["target"] == tk])]
+        block += "\n\n" + f"【第三層：{tk} 每日覆盤累積規律 (待驗證)】\n" + ("\n".join(l3) if l3 else "無")
+    return block
+
+def _validate_dir_pct(label, direction, pct_val):
+    """Return an error string if direction/magnitude are inconsistent, else None."""
+    if direction not in ("升", "跌", "震盪"):
+        return f"{label}方向無效: {direction or '(空)'}"
+    if pct_val is None:
+        return f"{label}幅度無法解析"
+    if direction == "升" and not pct_val > 0:
+        return f"{label}方向為升但幅度 {fmt_pct_str(pct_val)} 不大於 0"
+    if direction == "跌" and not pct_val < 0:
+        return f"{label}方向為跌但幅度 {fmt_pct_str(pct_val)} 不小於 0"
+    if direction == "震盪" and abs(pct_val) > 0.5:
+        return f"{label}方向為震盪但幅度 {fmt_pct_str(pct_val)} 超出 ±0.50%"
+    return None
+
+def run_pre_market_prediction(q_gas_get, q_gas_post, ticker, asset_category="STOCK"):
+    today_et = get_et_date_str()
+    tk = str(ticker or "").strip().upper()
+    if not tk:
+        return {"ok": False, "ticker": tk, "error": "Empty ticker"}
+    cfg, _ = load_quant_config(q_gas_get)
+    try:
+        all_rules = ensure_default_rules(q_gas_get, q_gas_post, [tk])
+    except RuntimeError as e:
+        return {"ok": False, "ticker": tk, "error": str(e)}
+
+    quote = fetch_quote_and_technicals(tk)
+    if not quote.get("ok"):
+        return {"ok": False, "ticker": tk, "error": quote.get("error", "報價失敗")}
+
+    cal_rows = q_gas_get("Catalyst_Calendar") or []
     cal_30d_txt = get_30d_calendar_text(cal_rows, ticker=tk)
     news_txt = get_news_bundle(cfg, ticker=tk, intraday=False)
     custom_note = cfg.get("custom_prompt_note") or ""
