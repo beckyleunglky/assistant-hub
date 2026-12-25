@@ -1,6 +1,9 @@
 # === START: quant_app.py (第 1 段 - Blueprint 初始化、GAS 金鑰驗證讀寫與 Dashboard 數據聚合 API) ===
 import os
-import json
+import hmac
+import re
+import threading
+import time
 import requests
 from flask import Blueprint, request, jsonify, Response
 from quant_engine import (
@@ -20,131 +23,244 @@ from quant_engine import (
 
 quant_bp = Blueprint("quant_bp", __name__)
 
-QUANT_PIN = os.environ.get("QUANT_PIN", os.environ.get("PIN", "2336")).strip()
-QUANT_GAS_URL = os.environ.get("QUANT_GAS_URL", "").strip()
-QUANT_GAS_SECRET = os.environ.get("QUANT_GAS_SECRET", os.environ.get("GAS_API_SECRET", "2110")).strip()
+# Fail closed: no hardcoded PIN / GAS secret fallbacks. Unset env => feature disabled.
+QUANT_PIN = (os.environ.get("QUANT_PIN") or os.environ.get("PIN") or "").strip()
+QUANT_GAS_URL = (os.environ.get("QUANT_GAS_URL") or "").strip()
+QUANT_GAS_SECRET = (os.environ.get("QUANT_GAS_SECRET") or os.environ.get("GAS_API_SECRET") or "").strip()
+
+TICKER_RE = re.compile(r"^[A-Z0-9.\-^=]{1,15}$")
+CONFIG_WHITELIST = {
+    "news_lookback_hours",
+    "promote_threshold",
+    "news_keywords",
+    "custom_prompt_note",
+    "cal_sync_status",
+}
+_GAS_GENERIC_ERROR = "GAS 服務暫時無法使用，請稍後再試"
+
+
+class QuantGasError(Exception):
+    """Raised when a GAS read fails (missing config, HTTP/GAS error, bad JSON)."""
+
+
+# Per-process in-memory PIN rate limiting (not shared across workers/replicas).
+_PIN_MAX_FAILURES = 5
+_PIN_LOCK_SECONDS = 60
+_pin_failures = {}  # ip -> {"fails": int, "locked_until": float}
+_pin_lock = threading.Lock()
+
+
+def _client_ip(req):
+    return req.remote_addr or "unknown"
+
+
+def _pin_ip_locked(req):
+    ip = _client_ip(req)
+    now = time.time()
+    with _pin_lock:
+        entry = _pin_failures.get(ip)
+        if not entry:
+            return False
+        if entry.get("locked_until", 0) > now:
+            return True
+        if entry.get("locked_until"):
+            # Lock expired: reset the counter.
+            _pin_failures.pop(ip, None)
+        return False
+
+
+def _record_pin_failure(ip):
+    now = time.time()
+    with _pin_lock:
+        entry = _pin_failures.get(ip) or {"fails": 0, "locked_until": 0}
+        if entry.get("locked_until") and entry["locked_until"] <= now:
+            entry = {"fails": 0, "locked_until": 0}
+        entry["fails"] = int(entry.get("fails") or 0) + 1
+        if entry["fails"] >= _PIN_MAX_FAILURES:
+            entry["locked_until"] = now + _PIN_LOCK_SECONDS
+        _pin_failures[ip] = entry
+        if len(_pin_failures) > 10000:
+            for k in [k for k, v in _pin_failures.items()
+                      if not v.get("locked_until") or v["locked_until"] <= now]:
+                _pin_failures.pop(k, None)
+
+
+def _clear_pin_failures(ip):
+    with _pin_lock:
+        _pin_failures.pop(ip, None)
+
 
 def _check_quant_pin(req):
     if not QUANT_PIN:
-        return True
-    p = req.headers.get("X-App-Pin") or req.headers.get("X-Pin") or req.args.get("pin") or ""
+        return False
+    if _pin_ip_locked(req):
+        return False
+    # Header or JSON body only -- never the query string (URLs get logged).
+    p = req.headers.get("X-App-Pin") or req.headers.get("X-Pin") or ""
     if not p and req.is_json:
         body = req.get_json(silent=True) or {}
-        p = str(body.get("pin") or "")
-    return str(p).strip() == QUANT_PIN
+        if isinstance(body, dict):
+            p = str(body.get("pin") or "")
+    supplied = str(p).strip()
+    if supplied and hmac.compare_digest(supplied.encode("utf-8"), QUANT_PIN.encode("utf-8")):
+        _clear_pin_failures(_client_ip(req))
+        return True
+    if supplied:
+        _record_pin_failure(_client_ip(req))
+    return False
+
+
+def _gas_error_response(exc):
+    # Log detail server-side only; QuantGasError messages are sanitized
+    # (no URL / secret / upstream body) by construction below.
+    print(f"[quant] GAS error: {type(exc).__name__}: {exc}", flush=True)
+    return jsonify({"ok": False, "error": _GAS_GENERIC_ERROR}), 502
+
 
 def q_gas_get(sheet_name):
-    if not QUANT_GAS_URL:
-        return []
+    if not QUANT_GAS_URL or not QUANT_GAS_SECRET:
+        raise QuantGasError("GAS URL/secret not configured")
     try:
         r = requests.get(
             QUANT_GAS_URL,
             params={"key": QUANT_GAS_SECRET, "sheet": sheet_name},
             timeout=15
         )
+        r.raise_for_status()
         j = r.json()
-        if isinstance(j, dict) and j.get("status") == "success":
-            return j.get("rows") or []
-    except Exception:
-        pass
-    return []
+    except QuantGasError:
+        raise
+    except Exception as e:
+        # Do not include str(e): request errors may embed the URL incl. key.
+        raise QuantGasError(f"GAS GET failed for sheet {sheet_name!r}: {type(e).__name__}") from e
+    if not isinstance(j, dict) or j.get("status") != "success":
+        raise QuantGasError(f"GAS GET returned non-success status for sheet {sheet_name!r}")
+    rows = j.get("rows")
+    if rows is None:
+        return []
+    if not isinstance(rows, list):
+        raise QuantGasError(f"GAS GET returned non-list rows for sheet {sheet_name!r}")
+    return rows
+
 
 def q_gas_post(payload):
-    if not QUANT_GAS_URL:
-        return {"status": "error", "message": "Missing QUANT_GAS_URL"}
+    if not QUANT_GAS_URL or not QUANT_GAS_SECRET:
+        return {"status": "error", "message": "GAS not configured"}
     try:
         body = dict(payload)
         body["key"] = QUANT_GAS_SECRET
         r = requests.post(QUANT_GAS_URL, json=body, timeout=20)
-        return r.json()
+        r.raise_for_status()
+        j = r.json()
+        if not isinstance(j, dict):
+            return {"status": "error", "message": "GAS request failed"}
+        return j
     except Exception as e:
-        return {"status": "error", "message": str(e)}
+        print(f"[quant] GAS POST failed: {type(e).__name__}", flush=True)
+        return {"status": "error", "message": "GAS request failed"}
+
 
 @quant_bp.route("/")
 @quant_bp.route("/app")
 def quant_home():
     return Response(render_quant_html(), mimetype="text/html")
 
+
 @quant_bp.route("/api/auth", methods=["POST"])
 def quant_auth():
+    if _pin_ip_locked(request):
+        return jsonify({"ok": False, "error": "嘗試次數過多，請稍後再試"}), 429
     if _check_quant_pin(request):
         return jsonify({"ok": True})
     return jsonify({"ok": False, "error": "PIN 碼錯誤"}), 401
+
 
 @quant_bp.route("/api/dash", methods=["GET"])
 def quant_dash():
     if not _check_quant_pin(request):
         return jsonify({"ok": False, "error": "Unauthorized"}), 401
+    try:
+        cfg, _ = load_quant_config(q_gas_get)
+        watch_rows = q_gas_get("Watchlist") or []
+        watchlist = []
+        tickers = []
+        for w in watch_rows:
+            tk = str(w.get("Ticker") or "").strip().upper()
+            if tk and tk != "TICKER":
+                tickers.append(tk)
+                watchlist.append({
+                    "row": w.get("_row"),
+                    "ticker": tk,
+                    "asset_type": str(w.get("Asset_Type") or "STOCK").strip(),
+                    "added_date": str(w.get("Added_Date") or "").strip()
+                })
 
-    cfg, _ = load_quant_config(q_gas_get)
-    watch_rows = q_gas_get("Watchlist") or []
-    watchlist = []
-    tickers = []
-    for w in watch_rows:
-        tk = str(w.get("Ticker") or "").strip().upper()
-        if tk and tk != "TICKER":
-            tickers.append(tk)
-            watchlist.append({
-                "row": w.get("_row"),
-                "ticker": tk,
-                "asset_type": str(w.get("Asset_Type") or "STOCK").strip(),
-                "added_date": str(w.get("Added_Date") or "").strip()
-            })
+        rules = ensure_default_rules(q_gas_get, q_gas_post, tickers)
+        stk_logs = q_gas_get("Stock_Logs") or []
+        mkt_logs = q_gas_get("Market_Logs") or []
+        cal_rows = q_gas_get("Catalyst_Calendar") or []
 
-    rules = ensure_default_rules(q_gas_get, q_gas_post, tickers)
-    stk_logs = q_gas_get("Stock_Logs") or []
-    mkt_logs = q_gas_get("Market_Logs") or []
-    cal_rows = q_gas_get("Catalyst_Calendar") or []
+        def _first(r, *keys):
+            for k in keys:
+                if r.get(k) not in (None, ""):
+                    return r.get(k)
+            return ""
 
-    def _norm_log(r):
-        dt = str(r.get("Date") or "").strip()[:10]
-        tk = str(r.get("Ticker") or r.get("Category") or "").strip().upper()
-        if tk == "MARKET":
-            tk = "SPY"
-        elif tk == "GOLD":
-            tk = "GC=F"
-        return {
-            "row": r.get("_row"),
-            "date": dt,
-            "ticker": tk,
-            "pre_dir": str(r.get("Pre_Pred_Dir") or ""),
-            "pre_pct": fmt_pct_str(r.get("Pre_Pred_Pct")),
-            "pre_analysis": str(r.get("Pre_Analysis") or ""),
-            "post_pct": fmt_pct_str(r.get("Post_Actual_Pct")),
-            "post_analysis": str(r.get("Post_Analysis") or ""),
-            "lesson": str(r.get("Reflection_Lesson") or ""),
-            "updated_at": str(r.get("Updated_At") or ""),
-            "status": str(r.get("Status") or "")
-        }
-
-    records = [_norm_log(r) for r in reversed(stk_logs[-80:]) if r.get("Date")]
-    for r in reversed(mkt_logs[-40:]):
-        if r.get("Date"):
-            records.append(_norm_log(r))
-    records.sort(key=lambda x: x["date"], reverse=True)
-
-    calendar = []
-    for c in cal_rows:
-        dt = str(c.get("Date") or "").strip()[:10]
-        title = str(c.get("Title") or "").strip()
-        if dt and title and dt != "Date":
-            calendar.append({
+        def _norm_log(r):
+            dt = str(r.get("Date") or "").strip()[:10]
+            tk = str(r.get("Ticker") or r.get("Category") or "").strip().upper()
+            if tk == "MARKET":
+                tk = "SPY"
+            elif tk == "GOLD":
+                tk = "GC=F"
+            return {
+                "row": r.get("_row"),
                 "date": dt,
-                "ticker": str(c.get("Ticker") or "MACRO").upper(),
-                "event_type": str(c.get("Event_Type") or "重要事件"),
-                "title": title,
-                "impact_note": str(c.get("Impact_Note") or "")
-            })
-    calendar.sort(key=lambda x: x["date"])
+                "ticker": tk,
+                "pre_dir": str(r.get("Pre_Pred_Dir") or ""),
+                "pre_pct": fmt_pct_str(r.get("Pre_Pred_Pct")),
+                "pre_analysis": str(r.get("Pre_Analysis") or ""),
+                "post_pct": fmt_pct_str(r.get("Post_Actual_Pct")),
+                "post_analysis": str(r.get("Post_Analysis") or ""),
+                "lesson": str(r.get("Reflection_Lesson") or ""),
+                "updated_at": str(r.get("Updated_At") or ""),
+                "status": str(r.get("Status") or ""),
+                "pred_30d_dir": str(_first(r, "Pred_30D_Dir", "Pred_30d_Dir", "Pre_30D_Dir") or ""),
+                "pred_30d_pct": fmt_pct_str(_first(r, "Pred_30D_Pct", "Pred_30d_Pct", "Pre_30D_Pct")),
+                "engine": str(r.get("Engine") or ""),
+                "log_id": _first(r, "Log_ID", "Log_Id", "LogID"),
+            }
 
-    return jsonify({
-        "ok": True,
-        "config": cfg,
-        "rules": rules,
-        "watchlist": watchlist,
-        "records": records,
-        "calendar": calendar
-    })
+        records = [_norm_log(r) for r in reversed(stk_logs[-80:]) if r.get("Date")]
+        for r in reversed(mkt_logs[-40:]):
+            if r.get("Date"):
+                records.append(_norm_log(r))
+        records.sort(key=lambda x: x["date"], reverse=True)
+
+        calendar = []
+        for c in cal_rows:
+            dt = str(c.get("Date") or "").strip()[:10]
+            title = str(c.get("Title") or "").strip()
+            if dt and title and dt != "Date":
+                calendar.append({
+                    "date": dt,
+                    "ticker": str(c.get("Ticker") or "MACRO").upper(),
+                    "event_type": str(c.get("Event_Type") or "重要事件"),
+                    "title": title,
+                    "impact_note": str(c.get("Impact_Note") or "")
+                })
+        calendar.sort(key=lambda x: x["date"])
+
+        return jsonify({
+            "ok": True,
+            "config": cfg,
+            "rules": rules,
+            "watchlist": watchlist,
+            "records": records,
+            "calendar": calendar
+        })
+    except QuantGasError as e:
+        return _gas_error_response(e)
 # === END: quant_app.py (第 1 段 - Blueprint 初始化、GAS 金鑰驗證讀寫與 Dashboard 數據聚合 API) ===
 
 
@@ -156,84 +272,146 @@ def quant_rules_api():
     if not _check_quant_pin(request):
         return jsonify({"ok": False, "error": "Unauthorized"}), 401
     body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "Invalid request"}), 400
     sub = str(body.get("sub_action") or "save").strip()
+    try:
+        if sub == "delete":
+            return jsonify(delete_quant_rule(q_gas_get, q_gas_post, body.get("id")))
+        if sub == "promote":
+            return jsonify(promote_rule_to_l2(q_gas_get, q_gas_post, body.get("id")))
 
-    if sub == "delete":
-        return jsonify(delete_quant_rule(q_gas_get, q_gas_post, body.get("id")))
-    if sub == "promote":
-        return jsonify(promote_rule_to_l2(q_gas_get, q_gas_post, body.get("id")))
+        layer = str(body.get("layer") or "L1").strip().upper()
+        target = str(body.get("target") or "ALL").strip().upper()
+        if not ((layer == "L1" and target == "ALL") or TICKER_RE.fullmatch(target)):
+            return jsonify({"ok": False, "error": "股票代號格式不正確"}), 400
+        raw_verify = body.get("verify_count")
+        if raw_verify in (None, ""):
+            verify_count = 0
+        elif isinstance(raw_verify, bool):
+            return jsonify({"ok": False, "error": "verify_count 格式不正確"}), 400
+        else:
+            try:
+                verify_count = int(raw_verify)
+            except (TypeError, ValueError):
+                return jsonify({"ok": False, "error": "verify_count 格式不正確"}), 400
 
-    out = save_quant_rule(
-        q_gas_get, q_gas_post,
-        rule_id=str(body.get("id") or "").strip(),
-        layer=str(body.get("layer") or "L1").strip(),
-        target=str(body.get("target") or "ALL").strip(),
-        content=str(body.get("content") or "").strip(),
-        verify_count=int(body.get("verify_count") or 1),
-        status=str(body.get("status") or "active").strip()
-    )
-    return jsonify(out), (200 if out.get("ok") else 400)
+        out = save_quant_rule(
+            q_gas_get, q_gas_post,
+            rule_id=str(body.get("id") or "").strip(),
+            layer=layer,
+            target=target,
+            content=str(body.get("content") or "").strip(),
+            verify_count=verify_count,
+            status=str(body.get("status") or "active").strip()
+        )
+        return jsonify(out), (200 if out.get("ok") else 400)
+    except QuantGasError as e:
+        return _gas_error_response(e)
+
 
 @quant_bp.route("/api/config", methods=["POST"])
 def quant_config_api():
     if not _check_quant_pin(request):
         return jsonify({"ok": False, "error": "Unauthorized"}), 401
     body = request.get_json(silent=True) or {}
-    items = body.get("items") or {}
-    for k, v in items.items():
-        save_quant_config_item(q_gas_get, q_gas_post, k, v)
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "Invalid request"}), 400
+    items = body.get("items")
+    if not isinstance(items, dict):
+        return jsonify({"ok": False, "error": "items 格式不正確"}), 400
+    if any(k not in CONFIG_WHITELIST for k in items):
+        return jsonify({"ok": False, "error": "不支援的設定項目"}), 400
+    try:
+        for k, v in items.items():
+            save_quant_config_item(q_gas_get, q_gas_post, k, v)
+    except QuantGasError as e:
+        return _gas_error_response(e)
     return jsonify({"ok": True})
+
 
 @quant_bp.route("/api/watchlist", methods=["POST"])
 def quant_watchlist_api():
     if not _check_quant_pin(request):
         return jsonify({"ok": False, "error": "Unauthorized"}), 401
     body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "Invalid request"}), 400
     sub = str(body.get("sub_action") or "add").strip()
-    if sub == "delete":
-        row_idx = int(body.get("row") or 0)
-        if row_idx >= 2:
-            q_gas_post({"sheet": "Watchlist", "action": "delete", "row": row_idx})
-        return jsonify({"ok": True})
+    try:
+        if sub == "delete":
+            raw_row = body.get("row")
+            if isinstance(raw_row, bool):
+                return jsonify({"ok": False, "error": "row 格式不正確"}), 400
+            try:
+                row_idx = int(raw_row or 0)
+            except (TypeError, ValueError):
+                return jsonify({"ok": False, "error": "row 格式不正確"}), 400
+            if row_idx >= 2:
+                out = q_gas_post({"sheet": "Watchlist", "action": "delete", "row": row_idx})
+                if isinstance(out, dict) and out.get("status") == "error":
+                    return _gas_error_response(QuantGasError("GAS POST delete Watchlist failed"))
+            return jsonify({"ok": True})
 
-    tk = str(body.get("ticker") or "").strip().upper()
-    if not tk:
-        return jsonify({"ok": False, "error": "請輸入股票代號"}), 400
-    atype = str(body.get("asset_type") or ("index" if tk in ("SPY", "QQQ") else ("Gold" if tk == "GC=F" else "STOCK"))).strip()
-    q_gas_post({
-        "sheet": "Watchlist",
-        "action": "append",
-        "data": {
-            "Ticker": tk,
-            "Asset_Type": atype,
-            "Added_Date": get_et_date_str()
-        }
-    })
-    ensure_default_rules(q_gas_get, q_gas_post, [tk])
-    return jsonify({"ok": True})
+        tk = str(body.get("ticker") or "").strip().upper()
+        if not tk:
+            return jsonify({"ok": False, "error": "請輸入股票代號"}), 400
+        if not TICKER_RE.fullmatch(tk):
+            return jsonify({"ok": False, "error": "股票代號格式不正確"}), 400
+        atype = str(body.get("asset_type") or ("index" if tk in ("SPY", "QQQ") else ("Gold" if tk == "GC=F" else "STOCK"))).strip()
+        out = q_gas_post({
+            "sheet": "Watchlist",
+            "action": "append",
+            "data": {
+                "Ticker": tk,
+                "Asset_Type": atype,
+                "Added_Date": get_et_date_str()
+            }
+        })
+        if isinstance(out, dict) and out.get("status") == "error":
+            return _gas_error_response(QuantGasError("GAS POST append Watchlist failed"))
+        ensure_default_rules(q_gas_get, q_gas_post, [tk])
+        return jsonify({"ok": True})
+    except QuantGasError as e:
+        return _gas_error_response(e)
+
 
 @quant_bp.route("/api/run", methods=["POST"])
 def quant_run_api():
     if not _check_quant_pin(request):
         return jsonify({"ok": False, "error": "Unauthorized"}), 401
     body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "Invalid request"}), 400
     action = str(body.get("action") or "pre").strip()
     ticker = str(body.get("ticker") or "SPY").strip().upper()
     cat = str(body.get("category") or "STOCK").strip().upper()
+    if not TICKER_RE.fullmatch(ticker):
+        return jsonify({"ok": False, "error": "股票代號格式不正確"}), 400
+    try:
+        if action == "sync_cal":
+            return jsonify(sync_online_calendar_engine(q_gas_get, q_gas_post, trigger_label="手動同步"))
+        if action == "post":
+            return jsonify(run_post_market_reflection(q_gas_get, q_gas_post, ticker, asset_category=cat))
+        return jsonify(run_pre_market_prediction(q_gas_get, q_gas_post, ticker, asset_category=cat))
+    except QuantGasError as e:
+        return _gas_error_response(e)
 
-    if action == "sync_cal":
-        return jsonify(sync_online_calendar_engine(q_gas_get, q_gas_post, trigger_label="手動同步"))
-    if action == "post":
-        return jsonify(run_post_market_reflection(q_gas_get, q_gas_post, ticker, asset_category=cat))
-    return jsonify(run_pre_market_prediction(q_gas_get, q_gas_post, ticker, asset_category=cat))
 
 @quant_bp.route("/api/cron/<mode>", methods=["GET", "POST"])
 def quant_cron_api(mode):
-    secret = os.environ.get("CRON_SECRET", QUANT_PIN)
-    req_key = request.args.get("key") or request.headers.get("X-Cron-Key") or ""
-    if secret and req_key != secret:
+    # Secret only from CRON_SECRET env (no PIN fallback); fail closed if unset.
+    # Header only (X-Cron-Secret, legacy X-Cron-Key) -- never ?key= query.
+    secret = (os.environ.get("CRON_SECRET") or "").strip()
+    if not secret:
+        return jsonify({"ok": False, "error": "Cron not configured"}), 503
+    req_key = request.headers.get("X-Cron-Secret") or request.headers.get("X-Cron-Key") or ""
+    if not hmac.compare_digest(str(req_key).strip().encode("utf-8"), secret.encode("utf-8")):
         return jsonify({"ok": False, "error": "Forbidden"}), 403
-    return jsonify(run_quant_cron(q_gas_get, q_gas_post, mode="post" if mode == "post" else "pre"))
+    try:
+        return jsonify(run_quant_cron(q_gas_get, q_gas_post, mode="post" if mode == "post" else "pre"))
+    except QuantGasError as e:
+        return _gas_error_response(e)
 # === END: quant_app.py (第 2 段 - 規則 CRUD、升級、Macro設定、Watchlist增刪與推演覆盤 API) ===
 
 # === START: quant_app.py (第 3 段 - 淺色 / 深色雙色主題高對比 CSS 樣式) ===
@@ -329,7 +507,7 @@ QUANT_HTML_BODY = r'''<body>
       <button class="btn btn-sub btn-sm" onclick="closeRuleModal()">✕</button>
     </div>
     <input type="hidden" id="editRuleId">
-    <input type="hidden" id="editRuleVerify" value="1">
+    <input type="hidden" id="editRuleVerify" value="0">
     <div class="row">
       <select id="editRuleLayer" onchange="onRuleLayerChange()">
         <option value="L1">第一層：Macro 開市前必須分析條件 (ALL)</option>
@@ -556,12 +734,28 @@ function initTheme() {
   if (btn) btn.textContent = isDark ? "☀️" : "🌙";
 }
 
+function escHtml(v) {
+  return String(v === null || v === undefined ? "" : v)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
+function escJs(v) {
+  // Escape for a single-quoted JS string inside a double-quoted HTML attribute.
+  return String(v === null || v === undefined ? "" : v)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/\\/g, "\\\\").replace(/'/g, "\\'")
+    .replace(/\r/g, "\\r").replace(/\n/g, "\\n");
+}
+
 function fmtPct(val) {
   if (val === null || val === undefined || String(val).trim() === "") return "";
-  let s = String(val).trim();
-  let num = parseFloat(s.replace("%", "").replace("+", ""));
-  if (isNaN(num)) return s;
-  if (!s.includes("%") && Math.abs(num) < 0.5 && num !== 0) num = num * 100;
+  const s = String(val).trim();
+  // Strict: value is already a percent; no multiply-by-100 guessing.
+  if (!/^[+-]?(\d+(\.\d*)?|\.\d+)%?$/.test(s)) return "";
+  const num = parseFloat(s.replace("%", ""));
+  if (isNaN(num)) return "";
   return (num > 0 ? "+" : "") + num.toFixed(2) + "%";
 }
 
@@ -569,7 +763,7 @@ function pctBadgeHtml(label, pctStr) {
   const clean = fmtPct(pctStr);
   if (!clean) return "";
   const isDown = clean.startsWith("-");
-  return '<span class="badge ' + (isDown ? 'badge-down' : 'badge-up') + '">' + label + ' ' + clean + '</span>';
+  return '<span class="badge ' + (isDown ? 'badge-down' : 'badge-up') + '">' + escHtml(label) + ' ' + escHtml(clean) + '</span>';
 }
 
 function switchTab(tab) {
@@ -662,7 +856,7 @@ function renderWatchSection() {
 
   bar.innerHTML = watch.map(w => {
     const act = w.ticker === ACTIVE_TICKER ? " active" : "";
-    return '<button class="pill' + act + '" onclick="selectWatchTicker(\'' + w.ticker + '\')">' + w.ticker + '</button>';
+    return '<button class="pill' + act + '" onclick="selectWatchTicker(\'' + escJs(w.ticker) + '\')">' + escHtml(w.ticker) + '</button>';
   }).join("");
 
   const curObj = watch.find(w => w.ticker === ACTIVE_TICKER) || watch[0];
@@ -697,14 +891,14 @@ function renderStockLogs() {
   document.getElementById("stockLogCount").textContent = list.length + " 筆";
   const el = document.getElementById("stockLogsContainer");
   if (!list.length) {
-    el.innerHTML = '<div class="muted">尚無 ' + ACTIVE_TICKER + ' 的推演紀錄，點擊上方「🌅 開市前推演」即可開始</div>';
+    el.innerHTML = '<div class="muted">尚無 ' + escHtml(ACTIVE_TICKER) + ' 的推演紀錄，點擊上方「🌅 開市前推演」即可開始</div>';
     return;
   }
 
   el.innerHTML = list.map(r => {
     const rawPre = r.pre_analysis || "";
     const refMatch = rawPre.match(/^\[基準[^\]]+\]/);
-    const refBadge = refMatch ? '<span class="badge badge-gold">' + refMatch[0].replace(/[\[\]]/g, "") + '</span> ' : '';
+    const refBadge = refMatch ? '<span class="badge badge-gold">' + escHtml(refMatch[0].replace(/[\[\]]/g, "")) + '</span> ' : '';
     const parts = rawPre.replace(/^\[基準[^\]]+\]\s*/, "").split("||");
     const part1d = (parts[0] || "").trim();
     const part30d = (parts[1] || "").trim();
@@ -712,8 +906,8 @@ function renderStockLogs() {
     if (ACTIVE_HORIZON === "30D") {
       return '<div class="rule-box" style="margin-bottom:10px;">'
         + '<div style="display:flex;align-items:center;gap:6px;margin-bottom:6px;">'
-        + '<span style="font-weight:800;font-size:13.5px;">📅 ' + r.date + '</span>' + refBadge + '</div>'
-        + '<div style="font-size:13px;line-height:1.55;">' + (part30d || part1d || "當日未記錄 30D 展望") + '</div>'
+        + '<span style="font-weight:800;font-size:13.5px;">📅 ' + escHtml(r.date) + '</span>' + refBadge + '</div>'
+        + '<div style="font-size:13px;line-height:1.55;">' + escHtml(part30d || part1d || "當日未記錄 30D 展望") + '</div>'
         + '</div>';
     }
 
@@ -727,26 +921,26 @@ function renderStockLogs() {
     // 三段式統一 Bubble：1. 開市前推演 -> 2. 收市覆盤 -> 3. 覆盤結果（同步進入第三層統計）
     return '<div class="rule-box" style="margin-bottom:12px;padding:11px 12px;">'
       + '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid var(--border);">'
-      + '<span style="font-weight:800;font-size:14px;">📅 ' + r.date + '</span>'
+      + '<span style="font-weight:800;font-size:14px;">📅 ' + escHtml(r.date) + '</span>'
       + refBadge
-      + pctBadgeHtml("預測 " + r.pre_dir, r.pre_pct)
+      + pctBadgeHtml("預測 " + (r.pre_dir || ""), r.pre_pct)
       + (r.post_pct ? pctBadgeHtml("實際", r.post_pct) : '<span class="muted">待收市覆盤</span>')
       + driverBadge
       + '</div>'
       // Part 1: 開市前推演
       + '<div style="margin-bottom:8px;">'
       + '<div style="font-size:11.5px;font-weight:800;color:var(--primary);margin-bottom:2px;">1️⃣ 開市前推演</div>'
-      + '<div style="font-size:13px;line-height:1.55;">' + (part1d || "無開市前推演紀錄") + '</div>'
+      + '<div style="font-size:13px;line-height:1.55;">' + escHtml(part1d || "無開市前推演紀錄") + '</div>'
       + '</div>'
       // Part 2: 收市覆盤
       + '<div style="margin-bottom:8px;padding-top:6px;border-top:1px dashed var(--border);">'
       + '<div style="font-size:11.5px;font-weight:800;color:var(--muted);margin-bottom:2px;">2️⃣ 收市覆盤（過去8H新聞比對）</div>'
-      + '<div style="font-size:13px;line-height:1.55;">' + (cleanPost || '<span class="muted">尚未執行收市覆盤</span>') + '</div>'
+      + '<div style="font-size:13px;line-height:1.55;">' + (cleanPost ? escHtml(cleanPost) : '<span class="muted">尚未執行收市覆盤</span>') + '</div>'
       + '</div>'
       // Part 3: 覆盤後的結果（同步於第三層統計）
       + '<div style="padding-top:6px;border-top:1px dashed var(--border);">'
       + '<div style="font-size:11.5px;font-weight:800;color:var(--up);margin-bottom:2px;">3️⃣ 覆盤結果（已納入第三層規律統計）</div>'
-      + '<div style="font-size:13px;font-weight:600;line-height:1.5;color:var(--gold);">' + (r.lesson || '<span class="muted">待收市後提煉結論</span>') + '</div>'
+      + '<div style="font-size:13px;font-weight:600;line-height:1.5;color:var(--gold);">' + (r.lesson ? escHtml(r.lesson) : '<span class="muted">待收市後提煉結論</span>') + '</div>'
       + '</div>'
       + '</div>';
   }).join("");
@@ -758,20 +952,21 @@ function renderStockLogs() {
 # === START: quant_app.py (第 6 段 - Macro頁、日曆渲染、規則編輯與 L3 推上L2/Drop 雙按鈕 JS) ===
 QUANT_JS_PART2 = r'''
 function _ruleBoxHtml(r, numPrefix, isL3, threshold) {
-  const ready = isL3 && r.verify_count >= threshold;
+  const vCount = parseInt(r.verify_count, 10) || 0;
+  const ready = isL3 && vCount >= threshold;
   const vTag = isL3
-    ? ' <span class="badge ' + (ready ? 'badge-gold' : 'badge-up') + '">(' + r.verify_count + '次)</span>'
+    ? ' <span class="badge ' + (ready ? 'badge-gold' : 'badge-up') + '">(' + vCount + '次)</span>'
     : '';
   const actionBtns = isL3
-    ? '<button class="btn ' + (ready ? 'btn-gold' : 'btn-sub') + ' btn-sm" onclick="promoteRule(\'' + r.id + '\')">⬆️ 推上 L2</button>'
-      + '<button class="btn btn-sub btn-sm" onclick="openRuleModal(\'' + r.id + '\')">✏️</button>'
-      + '<button class="btn btn-danger btn-sm" onclick="deleteRule(\'' + r.id + '\', true)">🗑️ Drop</button>'
-    : '<button class="btn btn-sub btn-sm" onclick="openRuleModal(\'' + r.id + '\')">✏️</button>'
-      + '<button class="btn btn-danger btn-sm" onclick="deleteRule(\'' + r.id + '\', false)">🗑️</button>';
+    ? '<button class="btn ' + (ready ? 'btn-gold' : 'btn-sub') + ' btn-sm" onclick="promoteRule(\'' + escJs(r.id) + '\')">⬆️ 推上 L2</button>'
+      + '<button class="btn btn-sub btn-sm" onclick="openRuleModal(\'' + escJs(r.id) + '\')">✏️</button>'
+      + '<button class="btn btn-danger btn-sm" onclick="deleteRule(\'' + escJs(r.id) + '\', true)">🗑️ Drop</button>'
+    : '<button class="btn btn-sub btn-sm" onclick="openRuleModal(\'' + escJs(r.id) + '\')">✏️</button>'
+      + '<button class="btn btn-danger btn-sm" onclick="deleteRule(\'' + escJs(r.id) + '\', false)">🗑️</button>';
 
   return '<div class="rule-box">'
     + '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:6px;">'
-    + '<div style="font-size:13.5px;line-height:1.5;flex:1;"><b>' + numPrefix + '</b> ' + r.content + vTag + '</div>'
+    + '<div style="font-size:13.5px;line-height:1.5;flex:1;"><b>' + escHtml(numPrefix) + '</b> ' + escHtml(r.content) + vTag + '</div>'
     + '<div style="display:flex;gap:4px;flex-shrink:0;">' + actionBtns + '</div>'
     + '</div></div>';
 }
@@ -803,11 +998,11 @@ function renderCalendarSection() {
     const isStock = c.ticker && c.ticker !== "MACRO";
     return '<div class="log-item">'
       + '<div style="display:flex;align-items:center;gap:6px;margin-bottom:3px;">'
-      + '<span style="font-weight:800;font-size:13px;">' + c.date + '</span>'
-      + '<span class="badge ' + (isStock ? 'badge-gold' : '') + '">' + (isStock ? c.ticker + ' 財報' : c.event_type) + '</span>'
+      + '<span style="font-weight:800;font-size:13px;">' + escHtml(c.date) + '</span>'
+      + '<span class="badge ' + (isStock ? 'badge-gold' : '') + '">' + escHtml(isStock ? c.ticker + ' 財報' : c.event_type) + '</span>'
       + '</div>'
-      + '<div style="font-weight:700;font-size:13.5px;">' + c.title + '</div>'
-      + '<div class="muted" style="margin-top:2px;">' + c.impact_note + '</div>'
+      + '<div style="font-weight:700;font-size:13.5px;">' + escHtml(c.title) + '</div>'
+      + '<div class="muted" style="margin-top:2px;">' + escHtml(c.impact_note) + '</div>'
       + '</div>';
   }).join("");
 }
@@ -821,7 +1016,7 @@ function openRuleModal(ruleId, defLayer = "L1", defTarget = "ALL") {
   const existing = ruleId ? (DASH_DATA.rules || []).find(x => x.id === ruleId) : null;
   document.getElementById("ruleModalTitle").textContent = existing ? "✏️ 編輯規則" : "➕ 新增規則";
   document.getElementById("editRuleId").value = existing ? existing.id : "";
-  document.getElementById("editRuleVerify").value = existing ? existing.verify_count : 1;
+  document.getElementById("editRuleVerify").value = existing ? (parseInt(existing.verify_count, 10) || 0) : 0;
   document.getElementById("editRuleLayer").value = existing ? existing.layer : defLayer;
   document.getElementById("editRuleTarget").value = existing ? existing.target : defTarget;
   document.getElementById("editRuleContent").value = existing ? existing.content : "";
@@ -838,7 +1033,7 @@ async function saveRuleModal() {
   const layer = document.getElementById("editRuleLayer").value;
   const target = layer === "L1" ? "ALL" : (document.getElementById("editRuleTarget").value.trim().toUpperCase() || ACTIVE_TICKER);
   const content = document.getElementById("editRuleContent").value.trim();
-  const verify_count = parseInt(document.getElementById("editRuleVerify").value || "1", 10);
+  const verify_count = parseInt(document.getElementById("editRuleVerify").value || "0", 10) || 0;
   if (!content) return alert("請輸入規則內容");
   closeRuleModal();
   setSync("儲存規則...");
@@ -908,8 +1103,8 @@ function renderWatchManageList() {
   const watch = DASH_DATA.watchlist || [];
   document.getElementById("watchManageList").innerHTML = watch.map(w =>
     '<div class="rule-box" style="display:flex;justify-content:space-between;align-items:center;">'
-    + '<div><b>' + w.ticker + '</b> <span class="badge">' + w.asset_type + '</span> <span class="muted">' + w.added_date + '</span></div>'
-    + '<button class="btn btn-danger btn-sm" onclick="deleteWatchlist(' + w.row + ')">移除</button></div>'
+    + '<div><b>' + escHtml(w.ticker) + '</b> <span class="badge">' + escHtml(w.asset_type) + '</span> <span class="muted">' + escHtml(w.added_date) + '</span></div>'
+    + '<button class="btn btn-danger btn-sm" onclick="deleteWatchlist(' + (parseInt(w.row, 10) || 0) + ')">移除</button></div>'
   ).join("");
 }
 
