@@ -491,6 +491,7 @@ def sync_online_calendar_engine(q_gas_get, q_gas_post, trigger_label="自動排�
         "Status": "POST_DONE" if (existing_row and str(existing_row.get("Status") or "").strip().upper() == "POST_DONE") else "PRE_DONE",
         "Log_ID": log_id,
         "Pred_30D_Target_Date": target_date,
+        "Base_Price": quote["price"],
     }
     if pred_a is not None:
         row_data.update({
@@ -544,6 +545,160 @@ def sync_online_calendar_engine(q_gas_get, q_gas_post, trigger_label="自動排�
         result["error_b"] = err_b
     return result
 # === END: quant_engine.py (第 3 段 - 開市前推演引擎：三層規則 + 基準價格 + 即日與30D預測) ===
+
+
+
+# === START: quant_engine.py (30D 自動結算) ===
+def _parse_base_price(row):
+    """Baseline price for 30D settlement: Base_Price column first, else
+    parse the [基準 TK $X] / 現價 $X tag embedded in analysis text.
+    Returns float > 0 or None (never fabricates)."""
+    raw = row.get("Base_Price")
+    try:
+        val = float(str(raw).strip().lstrip("'")) if raw not in (None, "") else None
+    except (TypeError, ValueError):
+        val = None
+    if val is not None and math.isfinite(val) and val > 0:
+        return val
+    patterns = [
+        r"\[基準[^\]]*?\$\s*([0-9][0-9,]*(?:\.[0-9]+)?)",
+        r"基準價格[^$]{0,20}\$\s*([0-9][0-9,]*(?:\.[0-9]+)?)",
+        r"現價\s*[:：]?\s*\$\s*([0-9][0-9,]*(?:\.[0-9]+)?)",
+    ]
+    for field in ("Pre_Analysis", "Pred_B_Analysis"):
+        text = str(row.get(field) or "")
+        for pat in patterns:
+            m = re.search(pat, text)
+            if m:
+                try:
+                    val = float(m.group(1).replace(",", ""))
+                except ValueError:
+                    continue
+                if math.isfinite(val) and val > 0:
+                    return val
+    return None
+
+def _fetch_daily_closes(ticker, start_date, end_date):
+    """Yahoo daily closes between start/end (dates, ET). Returns
+    ({date_iso: close}, error_str_or_None). Today's bar is excluded
+    before 16:00 ET (provisional intraday price, not a close)."""
+    t = str(ticker or "").strip().upper()
+    try:
+        p1 = int(datetime(start_date.year, start_date.month, start_date.day, tzinfo=ET_TZ).timestamp()) - 86400
+        p2 = int(datetime(end_date.year, end_date.month, end_date.day, tzinfo=ET_TZ).timestamp()) + 2 * 86400
+        y_host = "query1.finance." + "yahoo.com"
+        enc_t = urllib.parse.quote(t, safe="")
+        res = requests.get(
+            f"https://{y_host}/v8/finance/chart/{enc_t}?period1={p1}&period2={p2}&interval=1d",
+            headers={"User-Agent": "Mozilla/5.0"}, timeout=12).json()
+        chart = (res or {}).get("chart") or {}
+        if chart.get("error"):
+            err = chart["error"]
+            detail = str(err.get("description") or err.get("code") or "") if isinstance(err, dict) else str(err)
+            return {}, f"Yahoo歷史報價錯誤{': ' + detail if detail else ''}"
+        result = chart.get("result") or []
+        if not result:
+            return {}, "無法取得歷史報價"
+        r0 = result[0] or {}
+        stamps = r0.get("timestamp") or []
+        raw_c = ((r0.get("indicators") or {}).get("quote") or [{}])[0].get("close") or []
+        now_et = datetime.now(ET_TZ)
+        closes = {}
+        for ts, c in zip(stamps, raw_c):
+            if c is None:
+                continue
+            try:
+                d = datetime.fromtimestamp(float(ts), tz=timezone.utc).astimezone(ET_TZ).date()
+                val = float(c)
+            except (TypeError, ValueError, OverflowError, OSError):
+                continue
+            if not math.isfinite(val) or val <= 0:
+                continue
+            if d > end_date:
+                continue
+            if d == now_et.date() and now_et.hour < 16:
+                continue  # market not closed yet: not a final close
+            closes[d.isoformat()] = val
+        return closes, None
+    except Exception as e:
+        return {}, f"無法取得歷史報價: {str(e)[:80]}"
+
+def settle_due_30d(q_gas_get, q_gas_post, ticker=None):
+    """Settle due 30D predictions in Stock_Logs.
+
+    Due = Pred_30D_Target_Date <= today (ET), Actual_30D_Pct empty, and a
+    30D prediction exists. Actual = close on target date (or first trading
+    day after, never future / not-yet-closed) vs Base_Price. Idempotent:
+    settled rows are untouched. Per-row errors are isolated.
+    Returns {"settled": [...], "skipped": [...], "errors": [...]}.
+    """
+    summary = {"settled": [], "skipped": [], "errors": []}
+    today = datetime.now(ET_TZ).date()
+    want_tk = str(ticker or "").strip().upper() or None
+    logs = q_gas_get("Stock_Logs") or []
+
+    due = []
+    for r in logs:
+        tk = str(r.get("Ticker") or "").strip().upper()
+        if not tk or (want_tk and tk != want_tk):
+            continue
+        if str(r.get("Actual_30D_Pct") or "").strip().strip("'") != "":
+            continue  # already settled (or manually filled): untouched
+        has_pred = (parse_pct_value(r.get("Pred_30D_Pct")) is not None
+                    or parse_pct_value(r.get("Pred_B_30D_Pct")) is not None)
+        if not has_pred:
+            continue
+        target_raw = str(r.get("Pred_30D_Target_Date") or "").strip()[:10]
+        try:
+            target = datetime.strptime(target_raw, "%Y-%m-%d").date()
+        except ValueError:
+            summary["skipped"].append({"ticker": tk, "date": str(r.get("Date") or "")[:10],
+                                        "reason": f"到期日無效或缺失: {target_raw or '(空)'}"})
+            continue
+        if target > today:
+            continue  # not due yet
+        due.append((r, tk, target))
+
+    # One history fetch per ticker covering its earliest due target.
+    closes_by_tk, fetch_err_by_tk = {}, {}
+    for tk in {tk for _, tk, _ in due}:
+        start = min(t for _, k, t in due if k == tk)
+        closes_by_tk[tk], fetch_err_by_tk[tk] = _fetch_daily_closes(tk, start, today)
+
+    for r, tk, target in due:
+        entry = {"ticker": tk, "date": str(r.get("Date") or "")[:10],
+                 "target_date": target.isoformat(), "log_id": str(r.get("Log_ID") or "")}
+        try:
+            row_num = int(r.get("_row") or 0)
+            if row_num < 2:
+                summary["skipped"].append({**entry, "reason": "欠缺有效行號"})
+                continue
+            base = _parse_base_price(r)
+            if base is None:
+                summary["skipped"].append({**entry, "reason": "無 Base_Price 且分析文字解析唔到基準價"})
+                continue
+            if fetch_err_by_tk.get(tk):
+                summary["errors"].append({**entry, "error": fetch_err_by_tk[tk]})
+                continue
+            closes = closes_by_tk.get(tk) or {}
+            close_date = next((d for d in sorted(closes) if d >= target.isoformat()), None)
+            if close_date is None:
+                summary["skipped"].append({**entry, "reason": "到期日後未有已收市交易日數據，待下次結算"})
+                continue
+            close = closes[close_date]
+            actual_pct = (close / base - 1.0) * 100.0
+            actual_str = fmt_pct_str(actual_pct)
+            upd = {"Actual_30D_Pct": f"'{actual_str}", "Updated_At": get_hkt_time_str()}
+            if str(r.get("Base_Price") or "").strip() == "":
+                upd["Base_Price"] = base  # backfill parsed baseline for audit
+            _gas_post_checked(q_gas_post, {"sheet": "Stock_Logs", "action": "update",
+                                           "row": row_num, "data": upd})
+            summary["settled"].append({**entry, "base_price": base, "close": close,
+                                        "close_date": close_date, "actual_30d_pct": actual_str})
+        except Exception as e:
+            summary["errors"].append({**entry, "error": str(e)[:120]})
+    return summary
+# === END: quant_engine.py (30D 自動結算) ===
 
 
 # === START: quant_engine.py (第 4 段 - 收市覆盤：8小時突發新聞、判定[新聞催化]/[技術面]與L3驗證次數累加) ===
@@ -649,17 +804,32 @@ def run_post_market_reflection(q_gas_get, q_gas_post, ticker, asset_category="ST
         if not save_res.get("ok"):
             write_errors.append(f"新增L3規則失敗: {save_res.get('error', '')}")
 
+    # 30D auto-settlement for this ticker; failure must not fail reflection.
+    try:
+        settlement = settle_due_30d(q_gas_get, q_gas_post, ticker=tk)
+    except Exception as e:
+        settlement = {"settled": [], "skipped": [], "errors": [{"ticker": tk, "error": str(e)[:120]}]}
+
     result = {
         "ok": not write_errors, "ticker": tk, "close_price": quote["price"],
         "actual_pct": actual_str, "driver": driver_tag, "reflection": ai_res,
-        "log_id": log_id, "engine": engine
+        "log_id": log_id, "engine": engine, "settlement_30d": settlement
     }
     if write_errors:
         result["error"] = "; ".join(write_errors)
     return result
 
 def run_quant_cron(q_gas_get, q_gas_post, mode="pre"):
+    if mode not in ("pre", "post", "settle"):
+        return {"ok": False, "mode": mode, "error": "mode 只接受 pre / post / settle"}
     results = []
+    if mode == "settle":
+        try:
+            results.append({"settlement_30d": settle_due_30d(q_gas_get, q_gas_post)})
+        except Exception as e:
+            results.append({"settlement_30d": {"settled": [], "skipped": [],
+                                               "errors": [{"error": str(e)[:120]}]}})
+        return {"ok": True, "mode": mode, "count": len(results), "details": results}
     if mode == "pre":
         try:
             results.append({"calendar_sync": sync_online_calendar_engine(q_gas_get, q_gas_post, trigger_label="開市前自動排程")})
@@ -674,5 +844,12 @@ def run_quant_cron(q_gas_get, q_gas_post, mode="pre"):
                 results.append(fn(q_gas_get, q_gas_post, tk, asset_category=cat))
             except Exception as e:
                 results.append({"ok": False, "ticker": tk, "error": str(e)})
+    if mode == "post":
+        # Settle all due 30D rows (incl. tickers no longer on watchlist).
+        try:
+            results.append({"settlement_30d": settle_due_30d(q_gas_get, q_gas_post)})
+        except Exception as e:
+            results.append({"settlement_30d": {"settled": [], "skipped": [],
+                                               "errors": [{"error": str(e)[:120]}]}})
     return {"ok": True, "mode": mode, "count": len(results), "details": results}
 # === END: quant_engine.py (第 4 段 - 收市覆盤：8小時突發新聞、判定[新聞催化]/[技術面]與L3驗證次數累加) ===
