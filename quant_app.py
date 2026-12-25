@@ -233,6 +233,12 @@ def quant_dash():
                 "pred_30d_target_date": str(_first(r, "Pred_30D_Target_Date", "Pred_30d_Target_Date") or "")[:10],
                 "actual_30d_pct": fmt_pct_str(_first(r, "Actual_30D_Pct", "Actual_30d_Pct")),
                 "engine": str(r.get("Engine") or ""),
+                "pred_b_dir": str(r.get("Pred_B_Dir") or ""),
+                "pred_b_pct": fmt_pct_str(r.get("Pred_B_Pct")),
+                "pred_b_analysis": str(r.get("Pred_B_Analysis") or ""),
+                "pred_b_30d_dir": str(r.get("Pred_B_30D_Dir") or ""),
+                "pred_b_30d_pct": fmt_pct_str(r.get("Pred_B_30D_Pct")),
+                "engine_b": str(r.get("Engine_B") or ""),
                 "log_id": _first(r, "Log_ID", "Log_Id", "LogID"),
             }
 
@@ -492,9 +498,9 @@ body.dark{
   --gold:#f59e0b;--gold-soft:rgba(245,158,11,.16);
 }
 *{box-sizing:border-box}
-html,body{max-width:100%;overflow-x:hidden}
+html,body{max-width:100%;overflow-x:clip}
 body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);padding-bottom:72px}
-.topbar{position:sticky;top:0;z-index:60;background:var(--card);border-bottom:1px solid var(--border);padding:8px 12px 6px}
+.topbar{position:sticky;top:0;z-index:60;background:var(--card);border-bottom:1px solid var(--border);padding:8px 12px 6px;box-shadow:0 2px 8px rgba(15,23,42,.08)}
 .topbar-row{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px}
 .brand{font-weight:800;font-size:16px;display:flex;align-items:center;gap:8px;min-width:0}
 .chip-bar{display:flex;gap:6px;overflow-x:auto;padding-bottom:4px;scrollbar-width:none}
@@ -539,6 +545,11 @@ textarea{resize:vertical}
 .period-btn .cnt{display:block;font-size:11px;font-weight:600;margin-top:2px}
 .period-btn.active{border-color:var(--primary);color:var(--primary);background:var(--primary-soft)}
 .score-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
+.ab-table{width:100%;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums}
+.ab-table th,.ab-table td{padding:7px 6px;border-bottom:1px solid var(--border);text-align:right}
+.ab-table th:first-child,.ab-table td:first-child{text-align:left;color:var(--muted);font-weight:700}
+.ab-table thead th{color:var(--text);font-weight:800}
+.ab-win{color:var(--primary);font-weight:800}
 .score-cell{background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:9px 10px}
 .score-label{color:var(--muted);font-size:11.5px;font-weight:700}
 .score-val{font-size:19px;font-weight:800;margin-top:2px;font-variant-numeric:tabular-nums}
@@ -947,36 +958,50 @@ function scoreRecords(pairs) {
     bias: bias / n
   };
 }
-function currentScore(tk) {
+function currentScore(tk, variant) {
   const recs = tickerRecords(tk);
   const pairs = [];
   recs.forEach(r => {
-    const pred = parsePct(PERIOD === "1D" ? r.pre_pct : r.pred_30d_pct);
-    const actual = parsePct(PERIOD === "1D" ? r.post_pct : r.actual_30d_pct);
+    let pred, actual;
+    if (PERIOD === "1D") {
+      pred = parsePct(variant === "B" ? r.pred_b_pct : r.pre_pct);
+      actual = parsePct(r.post_pct);
+    } else {
+      pred = parsePct(variant === "B" ? r.pred_b_30d_pct : r.pred_30d_pct);
+      actual = parsePct(r.actual_30d_pct);
+    }
     if (pred != null && actual != null) pairs.push({ pred: pred, actual: actual });
   });
   return scoreRecords(pairs);
 }
 function renderScore() {
   const box = document.getElementById("scoreBox");
-  const s = currentScore(ACTIVE_TICKER);
+  const a = currentScore(ACTIVE_TICKER, "A");
+  const b = currentScore(ACTIVE_TICKER, "B");
   document.getElementById("scoreNote").textContent =
-    PERIOD === "1D" ? "即日推演 vs 收市實際" : "30日推演 vs 到期實際";
-  if (!s) {
+    (PERIOD === "1D" ? "即日推演 vs 收市實際" : "30日推演 vs 到期實際") + " · A/B 對照";
+  if (!a && !b) {
     box.innerHTML = '<div class="muted">未有足夠已結算記錄計命中率' +
-      (PERIOD === "30D" ? "（30日推演要到期結算後先有實際幅度）" : "") + "。</div>";
+      (PERIOD === "30D" ? "（30日推演要到期結算後先有實際幅度）" : "") + "。數據不足，唔作假數。</div>";
     return;
   }
-  const cell = (label, val) =>
-    '<div class="score-cell"><div class="score-label">' + escHtml(label) +
-    '</div><div class="score-val">' + escHtml(val) + "</div></div>";
-  box.innerHTML = '<div class="score-grid">' +
-    cell("方向命中率", s.dirRate.toFixed(0) + "%") +
-    cell("幅度命中率（誤差 ≤0.5%）", s.magRate.toFixed(0) + "%") +
-    cell("平均幅度誤差 MAE", s.mae.toFixed(2) + "%") +
-    cell("預測偏差 Bias", fmtSigned(s.bias) + "%") +
-    "</div>" +
-    '<div class="muted" style="margin-top:6px;">以 ' + s.n + " 筆已結算記錄計算；偏差正數代表預測偏高。</div>";
+  const fmt = (s, key, suffix) => s ? s[key].toFixed(key === "mae" ? 2 : 0) + suffix : "—";
+  const winCls = (better) => better ? ' class="ab-win"' : "";
+  const row = (label, va, vb, aBetter, bBetter) =>
+    "<tr><td>" + escHtml(label) + "</td><td" + winCls(aBetter) + ">" + escHtml(va) +
+    "</td><td" + winCls(bBetter) + ">" + escHtml(vb) + "</td></tr>";
+  const both = a && b;
+  box.innerHTML =
+    '<table class="ab-table"><thead><tr><th></th><th>A版 L1+L2（正式）</th><th>B版 L1+L2+L3（實驗）</th></tr></thead><tbody>' +
+    row("方向命中率", fmt(a, "dirRate", "%"), fmt(b, "dirRate", "%"),
+        both && a.dirRate > b.dirRate, both && b.dirRate > a.dirRate) +
+    row("幅度命中率（誤差 ≤0.5%）", fmt(a, "magRate", "%"), fmt(b, "magRate", "%"),
+        both && a.magRate > b.magRate, both && b.magRate > a.magRate) +
+    row("平均幅度誤差 MAE", fmt(a, "mae", "%"), fmt(b, "mae", "%"),
+        both && a.mae < b.mae, both && b.mae < a.mae) +
+    row("已結算樣本", a ? String(a.n) + " 筆" : "0 筆", b ? String(b.n) + " 筆" : "0 筆", false, false) +
+    "</tbody></table>" +
+    '<div class="muted" style="margin-top:6px;">B版加入待驗證 L3 規律；樣本少嗰陣只作參考，唔好太早下定論。</div>';
 }
 
 /* ---------- 個股詳情 ---------- */
@@ -1001,7 +1026,7 @@ function renderDetailQuote() {
 }
 function renderLogs() {
   const recsAll = tickerRecords(ACTIVE_TICKER);
-  const recs = PERIOD === "1D" ? recsAll : recsAll.filter(r => parsePct(r.pred_30d_pct) != null || r.pred_30d_dir);
+  const recs = PERIOD === "1D" ? recsAll : recsAll.filter(r => parsePct(r.pred_30d_pct) != null || r.pred_30d_dir || parsePct(r.pred_b_30d_pct) != null || r.pred_b_30d_dir);
   document.getElementById("logCount").textContent = recs.length + " 筆";
   const el = document.getElementById("logList");
   if (!recs.length) {
@@ -1012,7 +1037,8 @@ function renderLogs() {
     let h = '<div class="log-item"><div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">' +
       '<b>' + escHtml(r.date) + "</b>";
     if (PERIOD === "1D") {
-      h += dirBadge(r.pre_dir, r.pre_pct);
+      h += '<span class="badge">A版</span>' + dirBadge(r.pre_dir, r.pre_pct);
+      if (r.pred_b_dir || r.pred_b_pct) h += '<span class="badge badge-gold">B版</span>' + dirBadge(r.pred_b_dir, r.pred_b_pct);
       const actual = parsePct(r.post_pct);
       if (actual != null) {
         h += '<span class="badge ' + (actual > 0 ? "badge-up" : (actual < 0 ? "badge-down" : "")) +
@@ -1025,16 +1051,19 @@ function renderLogs() {
         }
       }
     } else {
-      h += dirBadge(r.pred_30d_dir, r.pred_30d_pct);
+      h += '<span class="badge">A版</span>' + dirBadge(r.pred_30d_dir, r.pred_30d_pct);
+      if (r.pred_b_30d_dir || r.pred_b_30d_pct) h += '<span class="badge badge-gold">B版</span>' + dirBadge(r.pred_b_30d_dir, r.pred_b_30d_pct);
       if (r.pred_30d_target_date) h += '<span class="badge">到期 ' + escHtml(r.pred_30d_target_date) + "</span>";
       const actual30 = parsePct(r.actual_30d_pct);
       h += actual30 != null
         ? '<span class="badge ' + (actual30 > 0 ? "badge-up" : "badge-down") + '">實際 ' + escHtml(r.actual_30d_pct) + "</span>"
         : '<span class="badge badge-gold">未結算</span>';
     }
-    if (r.engine) h += '<span class="muted">' + escHtml(r.engine) + "</span>";
+    if (r.engine) h += '<span class="muted">A:' + escHtml(r.engine) + "</span>";
+    if (r.engine_b) h += '<span class="muted">B:' + escHtml(r.engine_b) + "</span>";
     h += "</div>";
-    if (r.pre_analysis) h += '<div class="stage"><div class="stage-hd">🌅 開市前推演</div>' + escBr(r.pre_analysis) + "</div>";
+    if (r.pre_analysis) h += '<div class="stage"><div class="stage-hd">🌅 開市前推演（A版 L1+L2）</div>' + escBr(r.pre_analysis) + "</div>";
+    if (r.pred_b_analysis) h += '<div class="stage"><div class="stage-hd">🧪 開市前推演（B版 L1+L2+L3）</div>' + escBr(r.pred_b_analysis) + "</div>";
     if (PERIOD === "1D" && r.post_analysis) h += '<div class="stage"><div class="stage-hd">🌃 收市覆盤</div>' + escBr(r.post_analysis) + "</div>";
     if (PERIOD === "1D" && r.lesson) h += '<div class="stage"><div class="stage-hd" style="color:var(--gold);">🧪 覆盤結果</div>' + escBr(r.lesson) + "</div>";
     h += "</div>";
@@ -1079,7 +1108,7 @@ function renderDetail() {
   document.getElementById("detailType").textContent = w.asset_type || "";
   document.getElementById("detailAdded").textContent = w.added_date ? ("加入日期：" + w.added_date) : "";
   const recs = tickerRecords(ACTIVE_TICKER);
-  const n30 = recs.filter(r => parsePct(r.pred_30d_pct) != null || r.pred_30d_dir).length;
+  const n30 = recs.filter(r => parsePct(r.pred_30d_pct) != null || r.pred_30d_dir || parsePct(r.pred_b_30d_pct) != null || r.pred_b_30d_dir).length;
   document.getElementById("period1dCnt").textContent = recs.length + " 筆記錄";
   document.getElementById("period30dCnt").textContent = n30 + " 筆記錄";
   document.getElementById("period1dBtn").classList.toggle("active", PERIOD === "1D");
@@ -1136,12 +1165,15 @@ async function triggerRun(action) {
   const w = (DASH_DATA.watchlist || []).find(x => x.ticker === ACTIVE_TICKER) || {};
   setSync(action === "sync_cal" ? "同步日曆中..." : (action === "pre" ? "開市前推演中..." : "收市覆盤中..."));
   try {
-    await apiPost("/api/run", {
+    const out = await apiPost("/api/run", {
       action: action,
       ticker: ACTIVE_TICKER || "SPY",
       category: w.asset_type || "STOCK"
     });
     await loadDash();
+    const partial = [out.error_a ? "A版失敗：" + out.error_a : "",
+                     out.error_b ? "B版失敗：" + out.error_b : ""].filter(Boolean);
+    if (partial.length) alert("推演已儲存成功嗰版，但有部分失敗：\n" + partial.join("\n"));
     if (action !== "sync_cal") showView("detail");
   } catch (e) {
     setSync("執行失敗", false);
