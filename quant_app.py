@@ -20,6 +20,7 @@ from quant_engine import (
     run_pre_market_prediction,
     run_post_market_reflection,
     run_quant_cron,
+    settle_due_30d,
     get_et_date_str,
     fetch_quote_and_technicals,
 )
@@ -209,6 +210,13 @@ def quant_dash():
                     return r.get(k)
             return ""
 
+        def _base_price(r):
+            try:
+                v = float(str(_first(r, "Base_Price")).strip().lstrip("'"))
+                return v if v > 0 else ""
+            except (TypeError, ValueError):
+                return ""
+
         def _norm_log(r):
             dt = str(r.get("Date") or "").strip()[:10]
             tk = str(r.get("Ticker") or r.get("Category") or "").strip().upper()
@@ -232,6 +240,7 @@ def quant_dash():
                 "pred_30d_pct": fmt_pct_str(_first(r, "Pred_30D_Pct", "Pred_30d_Pct", "Pre_30D_Pct")),
                 "pred_30d_target_date": str(_first(r, "Pred_30D_Target_Date", "Pred_30d_Target_Date") or "")[:10],
                 "actual_30d_pct": fmt_pct_str(_first(r, "Actual_30D_Pct", "Actual_30d_Pct")),
+                "base_price": _base_price(r),
                 "engine": str(r.get("Engine") or ""),
                 "pred_b_dir": str(r.get("Pred_B_Dir") or ""),
                 "pred_b_pct": fmt_pct_str(r.get("Pred_B_Pct")),
@@ -449,6 +458,15 @@ def quant_run_api():
     if not isinstance(body, dict):
         return jsonify({"ok": False, "error": "Invalid request"}), 400
     action = str(body.get("action") or "pre").strip()
+    if action == "settle":
+        raw_tk = str(body.get("ticker") or "").strip().upper()
+        if raw_tk and not TICKER_RE.fullmatch(raw_tk):
+            return jsonify({"ok": False, "error": "股票代號格式不正確"}), 400
+        try:
+            return jsonify({"ok": True, "settlement_30d":
+                            settle_due_30d(q_gas_get, q_gas_post, ticker=raw_tk or None)})
+        except QuantGasError as e:
+            return _gas_error_response(e)
     ticker = str(body.get("ticker") or "SPY").strip().upper()
     cat = str(body.get("category") or "STOCK").strip().upper()
     if not TICKER_RE.fullmatch(ticker):
@@ -473,8 +491,10 @@ def quant_cron_api(mode):
     req_key = request.headers.get("X-Cron-Secret") or request.headers.get("X-Cron-Key") or ""
     if not hmac.compare_digest(str(req_key).strip().encode("utf-8"), secret.encode("utf-8")):
         return jsonify({"ok": False, "error": "Forbidden"}), 403
+    if mode not in ("pre", "post", "settle"):
+        return jsonify({"ok": False, "error": "mode 只接受 pre / post / settle"}), 400
     try:
-        return jsonify(run_quant_cron(q_gas_get, q_gas_post, mode="post" if mode == "post" else "pre"))
+        return jsonify(run_quant_cron(q_gas_get, q_gas_post, mode=mode))
     except QuantGasError as e:
         return _gas_error_response(e)
 # === END: quant_app.py (第 2 段 - 規則 CRUD、升級、Macro設定、Watchlist增刪與推演覆盤 API) ===
@@ -1054,10 +1074,16 @@ function renderLogs() {
       h += '<span class="badge">A版</span>' + dirBadge(r.pred_30d_dir, r.pred_30d_pct);
       if (r.pred_b_30d_dir || r.pred_b_30d_pct) h += '<span class="badge badge-gold">B版</span>' + dirBadge(r.pred_b_30d_dir, r.pred_b_30d_pct);
       if (r.pred_30d_target_date) h += '<span class="badge">到期 ' + escHtml(r.pred_30d_target_date) + "</span>";
+      if (r.base_price) h += '<span class="badge">基準 $' + escHtml(Number(r.base_price).toFixed(2)) + "</span>";
       const actual30 = parsePct(r.actual_30d_pct);
-      h += actual30 != null
-        ? '<span class="badge ' + (actual30 > 0 ? "badge-up" : "badge-down") + '">實際 ' + escHtml(r.actual_30d_pct) + "</span>"
-        : '<span class="badge badge-gold">未結算</span>';
+      if (actual30 != null) {
+        h += '<span class="badge ' + (actual30 > 0 ? "badge-up" : (actual30 < 0 ? "badge-down" : "")) +
+          '">已結算 實際 ' + escHtml(r.actual_30d_pct) + "</span>";
+      } else {
+        const todayStr = new Date().toISOString().slice(0, 10);
+        const due = r.pred_30d_target_date && r.pred_30d_target_date <= todayStr;
+        h += '<span class="badge badge-gold">' + (due ? "待結算" : "未到期") + "</span>";
+      }
     }
     if (r.engine) h += '<span class="muted">A:' + escHtml(r.engine) + "</span>";
     if (r.engine_b) h += '<span class="muted">B:' + escHtml(r.engine_b) + "</span>";
