@@ -276,6 +276,9 @@ textarea { resize: vertical; min-height: 76px; }
 .pill.active { background: var(--primary); color: #fff; border-color: var(--primary); }
 .list-item { padding: 10px 0; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
 .list-item:last-child { border-bottom: none; padding-bottom: 0; }
+.day-bubble { background: var(--bg); border: 1px solid var(--border); border-radius: 14px; padding: 10px 12px 4px; margin-bottom: 10px; }
+.day-bubble-head { display: flex; justify-content: space-between; align-items: center; font-weight: 800; font-size: 13px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
+.day-bubble .list-item:last-child { border-bottom: none; }
 .badge { display: inline-block; padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 600; background: var(--primary-soft); color: var(--primary); }
 .bottom-nav { position: fixed; bottom: 0; left: 0; right: 0; z-index: 40; background: var(--card); border-top: 1px solid var(--border); display: grid; grid-template-columns: repeat(2, 1fr); height: 62px; }
 .nav-btn { border: none; background: transparent; color: var(--muted); display: flex; flex-direction: column; align-items: center; justify-content: center; font-size: 11px; font-weight: 600; gap: 3px; cursor: pointer; }
@@ -364,7 +367,6 @@ GENIE_HTML_RECORD = EDIT_MODAL_HTML + r'''
         <button class="pill" onclick="filterRecords('accounting', this)">💰 記帳</button>
         <button class="pill" onclick="filterRecords('intake', this)">🍽️ 飲食</button>
         <button class="pill" onclick="filterRecords('inventory', this)">📦 庫存</button>
-        <button class="pill" onclick="filterRecords('health', this)">❤️ 健康</button>
         <button class="pill" onclick="filterRecords('skincare', this)">✨ 護膚</button>
       </div>
       <div id="invSummaryBox" class="hidden"></div>
@@ -653,21 +655,80 @@ async function deleteCurrentRecord() {
   await loadDash(true);
 }
 
-function renderRecords() {
-  renderInventorySummaryCard("invSummaryBox");
-  const listEl = document.getElementById("recordList");
-  const all = (DASH_DATA.records || []).map((r, i) => ({ ...r, _origIdx: i }));
-  const filtered = all.filter(r => CURRENT_FILTER === "all" || r.category === CURRENT_FILTER);
-  document.getElementById("recCount").textContent = filtered.length + " 筆";
-  if (!filtered.length) { listEl.innerHTML = '<div class="muted">暫無符合條件的紀錄</div>'; return; }
-  listEl.innerHTML = filtered.slice(0, 45).map(r => {
+// 近期紀錄：記帳/飲食/護膚同一日一個 bubble，只顯示最近 7 日（純顯示限制，唔刪資料）；健康唔顯示（Sheet 資料保留）
+const RECENT_DAY_LIMIT = 7;
+const GROUPED_CATS = ["accounting", "intake", "skincare"];
+function _recordDayKey(r) {
+  const m = String((r && r.date) || "").trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return "";
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+  const dt = new Date(y, mo - 1, d);
+  if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return "";
+  return m[1] + "-" + m[2] + "-" + m[3];
+}
+function _recordDayLabel(key) {
+  if (!key) return "未標日期";
+  const p = key.split("-").map(Number);
+  const dt = new Date(p[0], p[1] - 1, p[2]);
+  const wk = "日一二三四五六"[dt.getDay()];
+  const fmt = x => x.getFullYear() + "-" + String(x.getMonth() + 1).padStart(2, "0") + "-" + String(x.getDate()).padStart(2, "0");
+  const now = new Date();
+  const yest = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  const rel = key === fmt(now) ? "今日 · " : (key === fmt(yest) ? "昨日 · " : "");
+  return rel + key + "（星期" + wk + "）";
+}
+function groupRecentDays(records) {
+  const byDay = new Map();
+  const undated = [];
+  (records || []).forEach(r => {
+    const k = _recordDayKey(r);
+    if (!k) { undated.push(r); return; }
+    if (!byDay.has(k)) byDay.set(k, []);
+    byDay.get(k).push(r);
+  });
+  const keys = Array.from(byDay.keys()).sort().reverse();
+  const days = keys.slice(0, RECENT_DAY_LIMIT).map(k => ({ key: k, items: byDay.get(k) }));
+  if (undated.length) days.push({ key: "", items: undated });
+  return { days, totalDays: keys.length };
+}
+
+function _renderRecordItem(r, grouped) {
     const amt = Number(r.amount || 0);
     const amtText = amt ? "$" + amt.toLocaleString() : "";
     const warn = r.crosspost_ok === false
       ? '<div style="margin-top:3px;color:var(--danger);font-size:12px;">⚠️ 未同步到 Ops <button class="btn btn-sub btn-sm" data-record-id="' + escapeAttr(r.record_id || "") + '" onclick="retryCrosspost(this)">重試同步</button></div>'
       : "";
-    return '<div class="list-item"><div style="flex:1;"><div style="font-weight:700;font-size:14px;"><span class="badge">' + escapeHtml(r.cat_label || r.category) + '</span> ' + escapeHtml(r.item || "") + '</div><div class="muted" style="margin-top:3px;">' + escapeHtml(r.date || "") + (r.sub_cat ? " · " + escapeHtml(r.sub_cat) : "") + (r.note ? " · " + escapeHtml(r.note) : "") + '</div>' + warn + '</div><div style="display:flex;align-items:center;gap:6px;"><span style="font-weight:700;font-size:14px;">' + escapeHtml(amtText) + '</span><button class="icon-btn" style="padding:3px 7px;" data-edit-idx="' + r._origIdx + '" onclick="openEditModal(Number(this.dataset.editIdx))">編輯</button></div></div>';
-  }).join("");
+    const meta = [];
+    if ((!grouped || !_recordDayKey(r)) && r.date) meta.push(r.date);
+    if (r.sub_cat) meta.push(r.sub_cat);
+    if (r.note) meta.push(r.note);
+    return '<div class="list-item"><div style="flex:1;"><div style="font-weight:700;font-size:14px;"><span class="badge">' + escapeHtml(r.cat_label || r.category) + '</span> ' + escapeHtml(r.item || "") + '</div>'
+      + (meta.length ? '<div class="muted" style="margin-top:3px;">' + escapeHtml(meta.join(" · ")) + '</div>' : "")
+      + warn + '</div><div style="display:flex;align-items:center;gap:6px;"><span style="font-weight:700;font-size:14px;">' + escapeHtml(amtText) + '</span><button class="icon-btn" style="padding:3px 7px;" data-edit-idx="' + r._origIdx + '" onclick="openEditModal(Number(this.dataset.editIdx))">編輯</button></div></div>';
+}
+
+function renderRecords() {
+  renderInventorySummaryCard("invSummaryBox");
+  const listEl = document.getElementById("recordList");
+  const all = (DASH_DATA.records || []).map((r, i) => ({ ...r, _origIdx: i }));
+  const filtered = all.filter(r => r.category !== "health" && (CURRENT_FILTER === "all" || r.category === CURRENT_FILTER));
+  if (!filtered.length) {
+    document.getElementById("recCount").textContent = "0 筆";
+    listEl.innerHTML = '<div class="muted">暫無符合條件的紀錄</div>';
+    return;
+  }
+  if (GROUPED_CATS.includes(CURRENT_FILTER)) {
+    const grouped = groupRecentDays(filtered);
+    document.getElementById("recCount").textContent = filtered.length + " 筆" + (grouped.totalDays > RECENT_DAY_LIMIT ? " · 最近" + RECENT_DAY_LIMIT + "日" : "");
+    listEl.innerHTML = grouped.days.map(day =>
+      '<div class="day-bubble"><div class="day-bubble-head"><span>🗓️ ' + escapeHtml(_recordDayLabel(day.key)) + '</span><span class="muted">' + day.items.length + ' 筆</span></div>'
+      + day.items.map(r => _renderRecordItem(r, true)).join("")
+      + '</div>'
+    ).join("");
+    return;
+  }
+  document.getElementById("recCount").textContent = filtered.length + " 筆";
+  listEl.innerHTML = filtered.slice(0, 45).map(r => _renderRecordItem(r, false)).join("");
 }
 '''
 # === END: genie_app.py (第 8B 段 - 前端 JS 呼叫共用小標題表單渲染、庫存總覽小卡與近期紀錄列表) ===
