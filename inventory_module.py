@@ -193,7 +193,36 @@ def inventory_key(item, sub):
     return _key(item, sub)
 
 
-INVENTORY_JS_HELPER = r'''
+INVENTORY_JS_HELPER = r"""
+// Group latest balances by item/category: brands summed together,
+// zero balances hidden. Brand detail only on tap-to-expand.
+function invGroupSummary(list) {
+  const groups = [];
+  const byKey = {};
+  (list || []).forEach(x => {
+    const remain = Number(x.remain);
+    if (!x.item || !isFinite(remain) || remain === 0) return;
+    const key = String(x.item).trim().toLowerCase();
+    if (!byKey[key]) {
+      byKey[key] = { item: String(x.item).trim(), totals: {}, brands: [] };
+      groups.push(byKey[key]);
+    }
+    const unit = String(x.unit || "").trim();
+    byKey[key].totals[unit] = (byKey[key].totals[unit] || 0) + remain;
+    byKey[key].brands.push({ sub: String(x.sub || "").trim(), remain: remain, unit: unit });
+  });
+  return groups.filter(g => Object.values(g.totals).some(v => v !== 0));
+}
+function _invFmtNum(n) { return String(Math.round(n * 100) / 100); }
+function _invTotalsText(totals) {
+  return Object.keys(totals).filter(u => totals[u] !== 0)
+    .map(u => _invFmtNum(totals[u]) + u).join(" + ");
+}
+let INV_EXPANDED = {};
+function toggleInvGroup(key) {
+  INV_EXPANDED[key] = !INV_EXPANDED[key];
+  if (typeof renderRecords === "function") renderRecords();
+}
 function renderInventorySummaryCard(containerId) {
   const box = document.getElementById(containerId);
   if (!box) return;
@@ -202,21 +231,32 @@ function renderInventorySummaryCard(containerId) {
     box.innerHTML = "";
     return;
   }
-  const list = DASH_DATA.inventory_summary || [];
-  if (!list.length) {
+  const groups = invGroupSummary(DASH_DATA.inventory_summary || []);
+  if (!groups.length) {
     box.classList.add("hidden");
+    box.innerHTML = "";
     return;
   }
   box.classList.remove("hidden");
   box.innerHTML = '<div style="padding:10px;margin-bottom:10px;border-radius:10px;background:var(--primary-soft);border:1px solid var(--border);">'
     + '<div style="font-size:12px;font-weight:800;color:var(--primary);margin-bottom:6px;">📦 最新現有庫存總覽</div>'
-    + '<div style="display:flex;flex-wrap:wrap;gap:6px;">'
-    + list.map(x => {
-        const sub = x.sub ? ' · ' + escapeHtml(x.sub) : '';
-        return '<span style="font-size:12px;padding:4px 8px;border-radius:8px;background:var(--card);border:1px solid var(--border);font-weight:600;">'
-          + escapeHtml(x.item) + '<span class="muted">' + sub + '</span>：<b>' + escapeHtml(x.remain) + escapeHtml(x.unit || '') + '</b></span>';
+    + groups.map(g => {
+        const key = g.item.toLowerCase();
+        const open = !!INV_EXPANDED[key];
+        const hasBrands = g.brands.some(b => b.sub);
+        let html = '<div onclick="toggleInvGroup(' + escapeAttr(JSON.stringify(key)) + ')" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 8px;border-radius:8px;background:var(--card);border:1px solid var(--border);margin-bottom:6px;cursor:pointer;font-size:13px;">'
+          + '<span style="font-weight:700;">' + escapeHtml(g.item)
+          + (hasBrands ? ' <span class="muted" style="font-size:11px;">' + (open ? "▾" : "▸ 牌子") + '</span>' : '')
+          + '</span><b>' + escapeHtml(_invTotalsText(g.totals)) + '</b></div>';
+        if (open && hasBrands) {
+          html += '<div style="margin:-2px 0 8px 14px;">' + g.brands.map(b =>
+            '<div style="display:flex;justify-content:space-between;padding:3px 8px;font-size:12px;" class="muted"><span>'
+            + escapeHtml(b.sub || "一般") + '</span><span>' + _invFmtNum(b.remain) + escapeHtml(b.unit) + '</span></div>'
+          ).join("") + '</div>';
+        }
+        return html;
       }).join("")
-    + '</div></div>';
+    + '</div>';
 }
-'''
+"""
 # === END: inventory_module.py ===
