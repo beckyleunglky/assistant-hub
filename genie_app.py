@@ -279,6 +279,14 @@ textarea { resize: vertical; min-height: 76px; }
 .day-bubble { background: var(--bg); border: 1px solid var(--border); border-radius: 14px; padding: 10px 12px 4px; margin-bottom: 10px; }
 .day-bubble-head { display: flex; justify-content: space-between; align-items: center; font-weight: 800; font-size: 13px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
 .day-bubble .list-item:last-child { border-bottom: none; }
+.skin-cal { display: grid; grid-template-columns: repeat(7, minmax(0,1fr)); gap: 4px; margin-bottom: 10px; }
+.skin-cal-wk { text-align: center; font-size: 11px; font-weight: 700; color: var(--muted); padding: 2px 0; }
+.skin-cal-cell { min-height: 64px; border: 1px solid var(--border); border-radius: 10px; padding: 4px; background: var(--bg); cursor: pointer; overflow: hidden; }
+.skin-cal-cell.today { border-color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }
+.skin-cal-cell.sel { background: var(--primary-soft); }
+.skin-cal-cell.empty { opacity: .45; }
+.skin-cal-day { font-size: 12px; font-weight: 800; }
+.skin-cal-item { font-size: 10px; line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .badge { display: inline-block; padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 600; background: var(--primary-soft); color: var(--primary); }
 .bottom-nav { position: fixed; bottom: 0; left: 0; right: 0; z-index: 40; background: var(--card); border-top: 1px solid var(--border); display: grid; grid-template-columns: repeat(2, 1fr); height: 62px; }
 .nav-btn { border: none; background: transparent; color: var(--muted); display: flex; flex-direction: column; align-items: center; justify-content: center; font-size: 11px; font-weight: 600; gap: 3px; cursor: pointer; }
@@ -504,10 +512,11 @@ async function loadDash(force = false) {
 
 # === START: genie_app.py (第 8A 段 - 前端 JS 多筆純文字預覽格式與解析 支援數量單價總金額) ===
 GENIE_JS_RECORD = r'''
+function _localTodayStr() { const n = new Date(); return n.getFullYear() + "-" + String(n.getMonth()+1).padStart(2,"0") + "-" + String(n.getDate()).padStart(2,"0"); }
 function formatItemsToLines(items) {
   return items.map(it => {
     const c = it.category || "accounting";
-    const d = it.date || new Date().toISOString().slice(0, 10);
+    const d = it.date || _localTodayStr();
     if (c === "intake") {
       return "[intake] " + d + " | " + (it.item || "") + " | " + (it.qty ?? 1) + " | " + (it.unit || "份");
     }
@@ -533,7 +542,7 @@ function parseLinesToItems(rawText) {
   return rawText.split("\n").map(l => l.trim()).filter(Boolean).map(line => {
     const m = line.match(/^\[([a-zA-Z]+)\]\s*([^|]+)\|(.*)$/);
     if (!m) {
-      return { category: "accounting", date: new Date().toISOString().slice(0, 10), item: line, qty: 1, unit_price: 0, amount: 0 };
+      return { category: "accounting", date: _localTodayStr(), item: line, qty: 1, unit_price: 0, amount: 0 };
     }
     const cat = m[1].trim().toLowerCase();
     const date = m[2].trim();
@@ -655,11 +664,22 @@ async function deleteCurrentRecord() {
   await loadDash(true);
 }
 
-// 近期紀錄：記帳/飲食/護膚同一日一個 bubble，只顯示最近 7 日（純顯示限制，唔刪資料）；健康唔顯示（Sheet 資料保留）
+// 近期紀錄：記帳/飲食同一日一個 bubble（最近 7 日）；護膚 14 日 calendar；健康唔顯示（Sheet 資料保留）
 const RECENT_DAY_LIMIT = 7;
-const GROUPED_CATS = ["accounting", "intake", "skincare"];
+const GROUPED_CATS = ["accounting", "intake"];
 function _recordDayKey(r) {
-  const m = String((r && r.date) || "").trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+  const raw = String((r && r.date) || "").trim();
+  // Timezone-bearing instant: convert to Asia/Hong_Kong local date.
+  if (/[T ]\d{2}:\d{2}/.test(raw) && /(Z|[+-]\d{2}:?\d{2})$/i.test(raw)) {
+    const dt = new Date(raw);
+    if (!isNaN(dt.getTime())) {
+      const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Hong_Kong", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(dt);
+      const g = t => (parts.find(x => x.type === t) || {}).value || "";
+      if (g("year")) return g("year") + "-" + g("month") + "-" + g("day");
+    }
+  }
+  // Bare date / naive datetime: stored Y-M-D prefix is the local date.
+  const m = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
   if (!m) return "";
   const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
   const dt = new Date(y, mo - 1, d);
@@ -671,11 +691,7 @@ function _recordDayLabel(key) {
   const p = key.split("-").map(Number);
   const dt = new Date(p[0], p[1] - 1, p[2]);
   const wk = "日一二三四五六"[dt.getDay()];
-  const fmt = x => x.getFullYear() + "-" + String(x.getMonth() + 1).padStart(2, "0") + "-" + String(x.getDate()).padStart(2, "0");
-  const now = new Date();
-  const yest = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
-  const rel = key === fmt(now) ? "今日 · " : (key === fmt(yest) ? "昨日 · " : "");
-  return rel + key + "（星期" + wk + "）";
+  return key + "（星期" + wk + "）";
 }
 function groupRecentDays(records) {
   const byDay = new Map();
@@ -690,6 +706,41 @@ function groupRecentDays(records) {
   const days = keys.slice(0, RECENT_DAY_LIMIT).map(k => ({ key: k, items: byDay.get(k) }));
   if (undated.length) days.push({ key: "", items: undated });
   return { days, totalDays: keys.length };
+}
+
+let SKIN_CAL_SEL = "";
+function _skinCalDays() {
+  const now = new Date();
+  const days = [];
+  for (let i = 13; i >= 0; i--) {
+    const dt = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+    days.push({ key: dt.getFullYear() + "-" + String(dt.getMonth()+1).padStart(2,"0") + "-" + String(dt.getDate()).padStart(2,"0"), dt });
+  }
+  return days;
+}
+function selectSkinCalDay(key) { SKIN_CAL_SEL = key; renderRecords(); }
+function _renderSkincareCalendar(filtered) {
+  const byDay = new Map();
+  filtered.forEach(r => { const k = _recordDayKey(r); if (!byDay.has(k)) byDay.set(k, []); byDay.get(k).push(r); });
+  const days = _skinCalDays();
+  const todayKey = days[days.length - 1].key;
+  if (!SKIN_CAL_SEL || !days.some(d => d.key === SKIN_CAL_SEL)) SKIN_CAL_SEL = todayKey;
+  const wkHead = "日一二三四五六".split("").map(w => '<div class="skin-cal-wk">' + w + '</div>').join("");
+  // align first cell to its weekday column
+  const lead = days[0].dt.getDay();
+  const blanks = Array.from({length: lead}, () => '<div></div>').join("");
+  const cells = days.map(({key, dt}) => {
+    const items = byDay.get(key) || [];
+    const cls = "skin-cal-cell" + (key === todayKey ? " today" : "") + (key === SKIN_CAL_SEL ? " sel" : "") + (items.length ? "" : " empty");
+    const lines = items.slice(0, 4).map(r => '<div class="skin-cal-item">' + escapeHtml((r.sub_cat ? r.sub_cat + " " : "") + (r.item || "")) + '</div>').join("")
+      + (items.length > 4 ? '<div class="skin-cal-item">+' + (items.length - 4) + '</div>' : "");
+    return '<div class="' + cls + '" onclick="selectSkinCalDay(\'' + key + '\')"><div class="skin-cal-day">' + dt.getDate() + '</div>' + lines + '</div>';
+  }).join("");
+  const selItems = byDay.get(SKIN_CAL_SEL) || [];
+  const detail = '<div class="day-bubble"><div class="day-bubble-head"><span>🗓️ ' + escapeHtml(_recordDayLabel(SKIN_CAL_SEL)) + '</span><span class="muted">' + selItems.length + ' 筆</span></div>'
+    + (selItems.length ? selItems.map(r => _renderRecordItem(r, true)).join("") : '<div class="muted" style="padding:8px 0;">呢日冇護膚紀錄</div>')
+    + '</div>';
+  return '<div class="skin-cal">' + wkHead + blanks + cells + '</div>' + detail;
 }
 
 function _renderRecordItem(r, grouped) {
@@ -712,9 +763,14 @@ function renderRecords() {
   const listEl = document.getElementById("recordList");
   const all = (DASH_DATA.records || []).map((r, i) => ({ ...r, _origIdx: i }));
   const filtered = all.filter(r => r.category !== "health" && (CURRENT_FILTER === "all" || r.category === CURRENT_FILTER));
-  if (!filtered.length) {
+  if (!filtered.length && CURRENT_FILTER !== "skincare") {
     document.getElementById("recCount").textContent = "0 筆";
     listEl.innerHTML = '<div class="muted">暫無符合條件的紀錄</div>';
+    return;
+  }
+  if (CURRENT_FILTER === "skincare") {
+    document.getElementById("recCount").textContent = filtered.length + " 筆 · 最近14日";
+    listEl.innerHTML = _renderSkincareCalendar(filtered);
     return;
   }
   if (GROUPED_CATS.includes(CURRENT_FILTER)) {
@@ -745,7 +801,7 @@ if (savedGenieTab && document.getElementById("page-" + savedGenieTab)) {
 }
 
   const todayInput = document.getElementById("recDate");
-  if (todayInput) todayInput.value = new Date().toISOString().slice(0, 10);
+  if (todayInput) todayInput.value = (typeof _localTodayStr === "function") ? _localTodayStr() : "";
   if (APP_PIN) {
     document.getElementById("pinMask").classList.add("hidden");
     loadDash(false);
