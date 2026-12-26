@@ -11,12 +11,6 @@ from todo_module import (
     TODO_HTML_CARD,
     TODO_JS_LOGIC,
 )
-from notes_module import (
-    parse_notes_sheet,
-    handle_notes_action,
-    NOTES_HTML_CARD,
-    NOTES_JS_LOGIC,
-)
 from record_module import (
     smart_parse_or_query,
     build_records_context,
@@ -134,7 +128,7 @@ def ops_dash():
             ops_gas.clear_cache()
         if not ops_gas.url:
             return jsonify({"ok": False, "error": "資料服務未設定"}), 500
-        target_sheets = ["Maintenance", "Purchasing", "Inventory", "to-do", "Tags", "notes"]
+        target_sheets = ["Maintenance", "Purchasing", "Inventory", "to-do", "Tags"]
         with ThreadPoolExecutor(max_workers=2) as pool:
             f_sheets = pool.submit(ops_gas.read_multi_sheets, target_sheets, not force)
             f_events = pool.submit(fetch_cal_events_result, ops_gas, 30, not force)
@@ -151,7 +145,6 @@ def ops_dash():
                 sheets.get("Inventory", []), sub_col_name="位置(選填)"),
             "todos": todos,
             "todo_lists": todo_lists,
-            "notes": parse_notes_sheet(sheets.get("notes", []), "notes"),
             "events": events,
             "events_error": events_error,
             "tags": parse_tags_sheet(sheets.get("Tags", [])),
@@ -248,16 +241,6 @@ def ops_todo():
     return jsonify(out), (200 if out.get("ok") else 400)
 
 
-@ops_bp.route("/api/notes", methods=["POST"])
-def ops_notes():
-    err_resp = require_pin(_pin_guard)
-    if err_resp:
-        return err_resp
-    body, err_resp = _dict_body_or_400()
-    if err_resp:
-        return err_resp
-    out = handle_notes_action(ops_gas, "notes", body)
-    return jsonify(out), (200 if out.get("ok") else 400)
 
 
 @ops_bp.route("/api/cal", methods=["POST"])
@@ -272,7 +255,7 @@ def ops_cal():
     return jsonify(out), (200 if out.get("ok") else 400)
 
 
-# === START: ops_app.py (第 3 段 - HTML 頭部、綠色 Favicon 與雙主題 CSS 4 分頁版) ===
+# === START: ops_app.py (第 3 段 - HTML 頭部、綠色 Favicon 與雙主題 CSS 3 分頁版) ===
 OPS_HTML_HEAD = r'''<!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
@@ -326,11 +309,11 @@ textarea { resize: vertical; min-height: 76px; }
 </style>
 </head>
 '''
-# === END: ops_app.py (第 3 段 - HTML 頭部、綠色 Favicon 與雙主題 CSS 4 分頁版) ===
+# === END: ops_app.py (第 3 段 - HTML 頭部、綠色 Favicon 與雙主題 CSS 3 分頁版) ===
 
 
 
-# === START: ops_app.py (第 4 段 - 綠色頂部列、純圖示 📷 拍照 + 🖼️ 選圖與 4 分頁 HTML) ===
+# === START: ops_app.py (第 4 段 - 綠色頂部列、純圖示 📷 拍照 + 🖼️ 選圖與 3 分頁 HTML) ===
 OPS_HTML_BODY = EDIT_MODAL_HTML + TAG_MODAL_HTML + r'''<body>
 
 <div id="pinMask" class="modal-mask">
@@ -409,28 +392,24 @@ OPS_HTML_BODY = EDIT_MODAL_HTML + TAG_MODAL_HTML + r'''<body>
 ''' + CAL_HTML_CARD + r'''
   </div>
 
-  <div id="page-notes" class="page">
-''' + NOTES_HTML_CARD + r'''
-  </div>
 </div>
 
 <nav class="bottom-nav">
   <button class="nav-btn active" onclick="switchTab('todo', this)"><span class="ico">📌</span>To-Do</button>
   <button class="nav-btn" onclick="switchTab('record', this)"><span class="ico">📝</span>Record</button>
   <button class="nav-btn" onclick="switchTab('cal', this)"><span class="ico">📅</span>Cal</button>
-  <button class="nav-btn" onclick="switchTab('notes', this)"><span class="ico">📂</span>Notes</button>
 </nav>
 '''
-# === END: ops_app.py (第 4 段 - 綠色頂部列、純圖示 📷 拍照 + 🖼️ 選圖與 4 分頁 HTML) ===
+# === END: ops_app.py (第 4 段 - 綠色頂部列、純圖示 📷 拍照 + 🖼️ 選圖與 3 分頁 HTML) ===
 
-# === START: ops_app.py (第 5 段 - 前端 JS 核心狀態、PIN 驗證、Tag 快捷與儀表板載入含 Notes) ===
+# === START: ops_app.py (第 5 段 - 前端 JS 核心狀態、PIN 驗證、Tag 快捷與儀表板載入) ===
 OPS_JS_CORE = "<script>\n" + ESCAPE_JS + r'''
 const BASE_PATH = "/ops";
 // PIN lives in sessionStorage only; drop any localStorage copy from
 // older versions.
 localStorage.removeItem("ops_pin");
 let APP_PIN = sessionStorage.getItem("ops_pin") || "";
-let DASH_DATA = { records: [], inventory_summary: [], todos: [], todo_lists: [], notes: [], events: [], tags: [] };
+let DASH_DATA = { records: [], inventory_summary: [], todos: [], todo_lists: [], events: [], tags: [] };
 let CURRENT_FILTER = "all";
 
 function apiHeaders() {
@@ -517,7 +496,6 @@ async function loadDash(force = false) {
       inventory_summary: data.inventory_summary || [],
       todos: data.todos || [],
       todo_lists: data.todo_lists || [],
-      notes: data.notes || [],
       events: data.events || [],
       tags: data.tags || []
     };
@@ -525,19 +503,18 @@ async function loadDash(force = false) {
     renderRecords();
     renderTodos();
     renderEvents();
-    renderNotes();
     setSync("已同步");
   } catch (e) {
     setSync("離線", false);
   }
 }
 '''
-# === END: ops_app.py (第 5 段 - 前端 JS 核心狀態、PIN 驗證、Tag 快捷與儀表板載入含 Notes) ===
+# === END: ops_app.py (第 5 段 - 前端 JS 核心狀態、PIN 驗證、Tag 快捷與儀表板載入) ===
 
 
 
 
-# === START: ops_app.py (第 6 段 - 前端 JS 維修採購庫存預覽、小標題編輯、庫存總覽小卡與路由組裝含 Notes) ===
+# === START: ops_app.py (第 6 段 - 前端 JS 維修採購庫存預覽、小標題編輯、庫存總覽小卡與路由組裝) ===
 OPS_JS_RECORD = r'''
 const OPS_EDIT_SCHEMAS = {
   maintenance: [
@@ -691,10 +668,9 @@ def ops_app_page():
         + INVENTORY_JS_HELPER
         + TODO_JS_LOGIC
         + CAL_JS_LOGIC
-        + NOTES_JS_LOGIC
         + OPS_JS_RECORD
     )
     return Response(full_html, mimetype="text/html")
-# === END: ops_app.py (第 6 段 - 前端 JS 維修採購庫存預覽、小標題編輯、庫存總覽小卡與路由組裝含 Notes) ===
+# === END: ops_app.py (第 6 段 - 前端 JS 維修採購庫存預覽、小標題編輯、庫存總覽小卡與路由組裝) ===
 
 
