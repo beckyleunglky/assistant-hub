@@ -162,7 +162,7 @@ def genie_parse():
         return jsonify({"ok": False, "error": "請輸入內容、問題或上傳圖片"}), 400
     schema_hint = (
         "5 類新增紀錄格式：\n"
-        "1) accounting（記帳，支援數量/單價/總金額任填兩項；公司預付 sub_cat 用「公司預付」）：{\"category\":\"accounting\",\"date\":\"YYYY-MM-DD\",\"sub_cat\":\"食|行|住|Kids|通訊|醫療|購物|公司預付\",\"item\":\"項目\",\"qty\":1,\"unit_price\":0,\"amount\":0,\"note\":\"付款方式\"}\n"
+        "1) accounting（記帳，支援數量/單價/總金額任填兩項；輸入以 CF 開頭代表公司預付，sub_cat 必須用「CF」（唔好寫公司預付），item 唔好重複 CF）：{\"category\":\"accounting\",\"date\":\"YYYY-MM-DD\",\"sub_cat\":\"食|行|住|Kids|通訊|醫療|購物|CF\",\"item\":\"項目\",\"qty\":1,\"unit_price\":0,\"amount\":0,\"note\":\"付款方式\"}\n"
         "2) intake（飲食，無需營養值）：{\"category\":\"intake\",\"date\":\"YYYY-MM-DD\",\"item\":\"食物\",\"qty\":份量數字,\"unit\":\"單位(如g/份/碗)\"}\n"
         "3) inventory（庫存，入庫正數、消耗負數）：{\"category\":\"inventory\",\"date\":\"YYYY-MM-DD\",\"sub_cat\":\"牌子\",\"item\":\"物品\",\"qty\":數量,\"note\":\"單位\"}\n"
         "4) health（健康）：{\"category\":\"health\",\"date\":\"YYYY-MM-DD\",\"sub_cat\":\"Body Measurement\",\"item\":\"指標\",\"note\":\"數值連單位\"}\n"
