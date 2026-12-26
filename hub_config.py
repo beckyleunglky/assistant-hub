@@ -13,14 +13,15 @@ DEFAULT_CONFIG = {
     # Genie accounting sub_cat values that mean "company prepaid" and should
     # cross-post to Ops Purchasing. Chan can extend via Hub_Config sheet:
     #   prepaid_categories | ["公司預付", "預付", "墊支"]
-    "prepaid_categories": ["公司預付", "預付", "墊支", "company prepaid", "prepaid"],
+    "prepaid_categories": ["CF", "公司預付", "預付", "墊支", "company prepaid", "prepaid"],
     # Category aliases: alias (normalised) -> canonical name.
     "category_aliases": {
-        "公司預付": "公司預付",
-        "預付": "公司預付",
-        "墊支": "公司預付",
-        "company prepaid": "公司預付",
-        "prepaid": "公司預付",
+        "cf": "CF",
+        "公司預付": "CF",
+        "預付": "CF",
+        "墊支": "CF",
+        "company prepaid": "CF",
+        "prepaid": "CF",
         "飲食": "食",
         "food": "食",
         "transport": "行",
