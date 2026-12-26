@@ -238,12 +238,24 @@ function _dateOnlyParts(raw) {
   return { y: Number(m[1]), m: Number(m[2]), d: Number(m[3]), str: m[1] + "-" + m[2] + "-" + m[3] };
 }
 
+// All-day date from GAS may arrive as a timezone-bearing instant
+// (e.g. 2026-12-25T16:00:00Z = 2026-12-26 in Hong Kong). Convert those
+// to the local date; only bare date / naive values use the Y-M-D prefix.
+function _allDayDateStr(raw) {
+  const s = String(raw || "").trim();
+  if (/(Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
+    const dt = new Date(s);
+    if (!isNaN(dt.getTime())) return _fmtYMD(dt);
+  }
+  const p = _dateOnlyParts(s);
+  return p ? p.str : "";
+}
+
 function _parseEventLocal(ev) {
   const raw = String(ev.start || "");
   if (!raw) return { date: "", time: "全天" };
   if (ev.all_day || /^\d{4}-\d{2}-\d{2}$/.test(raw.trim())) {
-    const p = _dateOnlyParts(raw);
-    return p ? { date: p.str, time: "全天" } : { date: "", time: "全天" };
+    return { date: _allDayDateStr(raw), time: "全天" };
   }
   const dt = new Date(raw);
   if (isNaN(dt.getTime())) {
@@ -267,7 +279,7 @@ function _eventCoveredDays(ev) {
   const rawEnd = String(ev.end || "");
   if (rawEnd) {
     if (ev.all_day || /^\d{4}-\d{2}-\d{2}$/.test(rawEnd.trim())) {
-      const ep = _dateOnlyParts(rawEnd);
+      const ep = _dateOnlyParts(_allDayDateStr(rawEnd));
       if (ep) {
         const endExclusive = new Date(ep.y, ep.m - 1, ep.d);
         const last = new Date(endExclusive.getFullYear(), endExclusive.getMonth(), endExclusive.getDate() - 1);
