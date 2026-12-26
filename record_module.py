@@ -1,34 +1,65 @@
 # === START: record_module.py (第 1 段 - 共用智慧一句寫入、單據圖片識別與無前綴查詢引擎) ===
 import re
+from decimal import Decimal, ROUND_HALF_UP
 from shared_core import ask_ai, safe_json_extract, get_hk_date_str, get_hk_time_str
+from hub_common import finite_decimal
+from hub_config import DEFAULT_CONFIG, normalize_category
+
+_CENT = Decimal("0.01")
+
+
+def _money_decimal(value):
+    """Finite Decimal or None (missing). NaN/inf/garbage count as missing,
+    never as a number that can poison a stored total."""
+    if value in (None, "") or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        value = value.replace("$", "").replace(",", "").strip()
+        if not value:
+            return None
+    return finite_decimal(value, default=None)
+
+
+def _num_out(d):
+    d = d.quantize(_CENT, rounding=ROUND_HALF_UP)
+    return int(d) if d == d.to_integral_value() else float(d)
+
 
 def calc_qty_unit_total(qty, unit_price, amount):
-    try:
-        q = float(qty) if qty not in (None, "") else 1.0
-    except Exception:
-        q = 1.0
-    if q <= 0:
-        q = 1.0
-    try:
-        u = float(unit_price) if unit_price not in (None, "") else 0.0
-    except Exception:
-        u = 0.0
-    try:
-        a = float(amount) if amount not in (None, "") else 0.0
-    except Exception:
-        a = 0.0
+    """數量/單價/總金額三者互算 — the actual total is the source of truth.
 
-    if u > 0 and a <= 0:
-        a = round(q * u, 2)
-    elif a > 0 and u <= 0:
-        u = round(a / q, 2)
-    elif u > 0 and a > 0 and abs(q * u - a) > 0.05:
-        a = round(q * u, 2)
+    - amount provided, finite and non-zero: keep it exactly as given
+      (receipt totals include discounts/rounding qty*unit cannot know);
+      derive unit_price only when unit_price is missing/zero.
+    - amount missing/zero and unit_price provided: amount = qty * unit.
+    - both missing/zero: both stay 0. NaN/inf are treated as missing.
+    """
+    q = _money_decimal(qty)
+    if q is None or q <= 0:
+        q = Decimal(1)
+    u = _money_decimal(unit_price)
+    a = _money_decimal(amount)
+    if a is not None and a != 0:
+        if u is None or u == 0:
+            u = a / q
+    elif u is not None and u != 0:
+        a = q * u
+    else:
+        u = Decimal(0)
+        a = Decimal(0)
+    return _num_out(q), _num_out(u), _num_out(a)
 
-    q_out = int(q) if q.is_integer() else round(q, 2)
-    u_out = int(u) if u.is_integer() else round(u, 2)
-    a_out = int(a) if a.is_integer() else round(a, 2)
-    return q_out, u_out, a_out
+
+def is_amount_category(category, config=None):
+    cfg = config or DEFAULT_CONFIG
+    cats = {normalize_category(c) for c in cfg.get("amount_categories") or []}
+    return normalize_category(category) in cats
+
+
+def is_inventory_category(category, config=None):
+    cfg = config or DEFAULT_CONFIG
+    cats = {normalize_category(c) for c in cfg.get("inventory_categories") or []}
+    return normalize_category(category) in cats
 
 def smart_parse_or_query(
     text,
@@ -75,7 +106,8 @@ def smart_parse_or_query(
         image_mime=image_mime,
     )
     if not ai_res.get("ok"):
-        return {"ok": False, "error": ai_res.get("error", "AI 處理失敗")}
+        # Never forward provider/exception text to the client.
+        return {"ok": False, "error": "AI 處理失敗，請稍後再試"}
 
     parsed = safe_json_extract(ai_res.get("text", ""))
     if not parsed or not isinstance(parsed, dict):
@@ -95,6 +127,7 @@ def smart_parse_or_query(
     items = parsed.get("items")
     if not isinstance(items, list):
         items = [parsed] if parsed.get("item") else []
+    items = [it for it in items if isinstance(it, dict)][:50]
 
     return {
         "ok": True,
@@ -144,6 +177,7 @@ EDIT_MODAL_HTML = r'''<div id="editRecMask" class="modal-mask hidden">
   <div class="modal-box" style="max-width:440px;">
     <div style="font-size:16px;font-weight:800;margin-bottom:10px;" id="editModalTitle">✏️ 修改紀錄內容</div>
     <input type="hidden" id="editRowId">
+    <input type="hidden" id="editRecordId">
     <input type="hidden" id="editCategory">
     <div id="editDynamicFields"></div>
     <div class="row" style="margin-top:12px;margin-bottom:0;justify-content:space-between;align-items:center;">
@@ -241,7 +275,7 @@ function clearPreviewBox() {
 }
 
 function labeledField(label, inputHtml) {
-  return '<div style="flex:1;min-width:0;"><div class="muted" style="font-size:11px;margin-bottom:3px;font-weight:600;">' + label + '</div>' + inputHtml + '</div>';
+  return '<div style="flex:1;min-width:0;"><div class="muted" style="font-size:11px;margin-bottom:3px;font-weight:600;">' + escapeHtml(label) + '</div>' + inputHtml + '</div>';
 }
 
 function syncQtyPriceTotal(changed) {
@@ -275,7 +309,7 @@ function renderLabeledSchema(schemaRows, fields) {
       if (key === "qty" || key === "unit_price" || key === "amount") {
         extra = ' oninput="syncQtyPriceTotal(\'' + key + '\')"';
       }
-      return labeledField(label, '<input type="' + type + '" id="ef_' + key + '" value="' + String(val).replace(/"/g, "&quot;") + '"' + extra + '>');
+      return labeledField(label, '<input type="' + escapeAttr(type) + '" id="ef_' + escapeAttr(key) + '" value="' + escapeAttr(val) + '"' + extra + '>');
     }).join("");
     return '<div class="row">' + cols + '</div>';
   }).join("");
@@ -302,8 +336,8 @@ async function aiParseInput() {
         ...clk
       })
     });
-    const out = await res.json();
-    if (!out.ok) {
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok || !out.ok) {
       setSync("失敗", false);
       return alert(out.error || "處理失敗");
     }
@@ -350,15 +384,46 @@ async function confirmSaveRecord() {
       headers: apiHeaders(),
       body: JSON.stringify({ items, ...clk })
     });
-    const out = await res.json();
-    if (!out.ok) {
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok || !out.ok) {
+      // Keep the preview/input intact so nothing typed is lost; reload the
+      // list so any partially-saved rows (207) are visible before retrying.
       setSync("寫入失敗", false);
-      return alert(out.error || "寫入失敗");
+      alert((out.error || "寫入失敗") + (out.saved_count ? "（已儲存 " + out.saved_count + " 筆，請核對清單後再改預覽內容）" : ""));
+      await loadDash(true);
+      return;
+    }
+    if (out.crosspost && !out.crosspost.ok) {
+      alert("已儲存，但同步到 Ops Purchasing 失敗，紀錄清單會標示未同步，可按「重試同步」。");
     }
     clearPreviewBox();
     await loadDash(true);
   } catch (e) {
     setSync("連線失敗", false);
+  }
+}
+
+async function retryCrosspost(btn) {
+  const recordId = btn && btn.dataset ? btn.dataset.recordId : "";
+  if (!recordId) return;
+  setSync("同步中...");
+  try {
+    const res = await fetch(BASE_PATH + "/api/record", {
+      method: "POST",
+      headers: apiHeaders(),
+      body: JSON.stringify({ sub_action: "retry_crosspost", record_id: recordId })
+    });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok || !out.ok) {
+      setSync("同步失敗", false);
+      alert(out.error || "同步失敗，請稍後再試");
+      await loadDash(true);
+      return;
+    }
+    await loadDash(true);
+  } catch (e) {
+    setSync("連線失敗", false);
+    alert("連線失敗，請稍後再試");
   }
 }
 '''

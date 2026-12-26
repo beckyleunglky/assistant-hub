@@ -4,10 +4,12 @@ import hmac
 import re
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import requests
 from flask import Blueprint, request, jsonify, Response
+from hub_common import ESCAPE_JS
 from quant_engine import (
     fmt_pct_str,
     load_quant_config,
@@ -16,11 +18,7 @@ from quant_engine import (
     save_quant_rule,
     promote_rule_to_l2,
     delete_quant_rule,
-    sync_online_calendar_engine,
-    run_pre_market_prediction,
-    run_post_market_reflection,
     run_quant_cron,
-    settle_due_30d,
     get_et_date_str,
     fetch_quote_and_technicals,
 )
@@ -38,8 +36,11 @@ CONFIG_WHITELIST = {
     "promote_threshold",
     "news_keywords",
     "custom_prompt_note",
-    "cal_sync_status",
 }
+# Canonical Asset_Type values as stored in the sheet / shown in the UI.
+ASSET_TYPE_MAP = {"STOCK": "STOCK", "INDEX": "index", "GOLD": "Gold"}
+RULE_LAYERS = ("L1", "L2", "L3")
+RULE_STATUSES = ("active", "archived")
 _GAS_GENERIC_ERROR = "GAS 服務暫時無法使用，請稍後再試"
 
 
@@ -55,6 +56,11 @@ _pin_lock = threading.Lock()
 
 
 def _client_ip(req):
+    # Behind Render's proxy remote_addr is the proxy; first XFF hop is the
+    # real client (mirrors hub_common.PinGuard). No XFF -> remote_addr.
+    xff = req.headers.get("X-Forwarded-For", "")
+    if xff:
+        return xff.split(",")[0].strip() or "unknown"
     return req.remote_addr or "unknown"
 
 
@@ -112,6 +118,21 @@ def _check_quant_pin(req):
     if supplied:
         _record_pin_failure(_client_ip(req))
     return False
+
+
+def _server_error_response(exc):
+    print(f"[quant] server error: {type(exc).__name__}: {exc}", flush=True)
+    return jsonify({"ok": False, "error": "伺服器暫時無法處理，請稍後再試"}), 500
+
+
+def _rule_result_response(out):
+    if isinstance(out, dict) and out.get("ok"):
+        return jsonify(out)
+    err = str((out or {}).get("error") or "")
+    if err.startswith("GAS寫入失敗"):
+        return jsonify({"ok": False, "error": _GAS_GENERIC_ERROR}), 502
+    # Remaining engine rule errors are controlled validation messages.
+    return jsonify({"ok": False, "error": err or "操作失敗"}), 400
 
 
 def _gas_error_response(exc):
@@ -196,7 +217,8 @@ def quant_dash():
                     "row": w.get("_row"),
                     "ticker": tk,
                     "asset_type": str(w.get("Asset_Type") or "STOCK").strip(),
-                    "added_date": str(w.get("Added_Date") or "").strip()
+                    "added_date": str(w.get("Added_Date") or "").strip(),
+                    "watch_id": str(w.get("Watch_ID") or "").strip()
                 })
 
         rules = ensure_default_rules(q_gas_get, q_gas_post, tickers)
@@ -248,6 +270,7 @@ def quant_dash():
                 "pred_b_30d_dir": str(r.get("Pred_B_30D_Dir") or ""),
                 "pred_b_30d_pct": fmt_pct_str(r.get("Pred_B_30D_Pct")),
                 "engine_b": str(r.get("Engine_B") or ""),
+                "engine_post": str(r.get("Engine_Post") or ""),
                 "log_id": _first(r, "Log_ID", "Log_Id", "LogID"),
             }
 
@@ -281,6 +304,8 @@ def quant_dash():
         })
     except QuantGasError as e:
         return _gas_error_response(e)
+    except Exception as e:
+        return _server_error_response(e)
 # === END: quant_app.py (第 1 段 - Blueprint 初始化、GAS 金鑰驗證讀寫與 Dashboard 數據聚合 API) ===
 
 # --- Live quotes for 現價一覽 (authenticated, read-only, cached) ---
@@ -294,7 +319,11 @@ def _cached_quote(ticker):
         hit = _QUOTE_CACHE.get(ticker)
         if hit and hit[0] > now:
             return hit[1]
-    q = fetch_quote_and_technicals(ticker)
+    try:
+        q = fetch_quote_and_technicals(ticker)
+    except Exception as e:
+        print(f"[quant] quote failed {ticker}: {type(e).__name__}", flush=True)
+        q = {"ok": False}
     if isinstance(q, dict) and q.get("ok"):
         try:
             price = float(q["price"]); prev = float(q["prev_close"])
@@ -330,6 +359,7 @@ def quant_quotes_api():
         with ThreadPoolExecutor(max_workers=min(5, len(tickers))) as pool:
             for tk, q in zip(tickers, pool.map(_cached_quote, tickers)):
                 quotes[tk] = q
+    # (per-ticker failures already degrade to ok:false in _cached_quote)
     hkt = timezone(timedelta(hours=8))
     return jsonify({
         "ok": True, "quotes": quotes,
@@ -349,39 +379,98 @@ def quant_rules_api():
     if not isinstance(body, dict):
         return jsonify({"ok": False, "error": "Invalid request"}), 400
     sub = str(body.get("sub_action") or "save").strip()
+    if sub not in ("save", "delete", "promote"):
+        return jsonify({"ok": False, "error": "不支援的操作"}), 400
     try:
-        if sub == "delete":
-            return jsonify(delete_quant_rule(q_gas_get, q_gas_post, body.get("id")))
-        if sub == "promote":
-            return jsonify(promote_rule_to_l2(q_gas_get, q_gas_post, body.get("id")))
+        if sub in ("delete", "promote"):
+            rule_id = str(body.get("id") or "").strip()
+            if not rule_id or len(rule_id) > 128:
+                return jsonify({"ok": False, "error": "規則 id 格式不正確"}), 400
+            fn = delete_quant_rule if sub == "delete" else promote_rule_to_l2
+            return _rule_result_response(fn(q_gas_get, q_gas_post, rule_id))
 
         layer = str(body.get("layer") or "L1").strip().upper()
+        if layer not in RULE_LAYERS:
+            return jsonify({"ok": False, "error": "layer 只接受 L1 / L2 / L3"}), 400
+        status = str(body.get("status") or "active").strip().lower()
+        if status not in RULE_STATUSES:
+            return jsonify({"ok": False, "error": "status 只接受 active / archived"}), 400
         target = str(body.get("target") or "ALL").strip().upper()
-        if not ((layer == "L1" and target == "ALL") or TICKER_RE.fullmatch(target)):
+        if layer == "L1":
+            if target not in ("ALL", ""):
+                return jsonify({"ok": False, "error": "L1 規則 target 必須為 ALL"}), 400
+            target = "ALL"
+        elif not TICKER_RE.fullmatch(target):
             return jsonify({"ok": False, "error": "股票代號格式不正確"}), 400
+        content = str(body.get("content") or "").strip()
+        if not content:
+            return jsonify({"ok": False, "error": "規則內容不能為空"}), 400
+        if len(content) > 2000:
+            return jsonify({"ok": False, "error": "規則內容太長（上限 2000 字）"}), 400
+        rule_id = str(body.get("id") or "").strip()
+        if len(rule_id) > 128:
+            return jsonify({"ok": False, "error": "規則 id 格式不正確"}), 400
         raw_verify = body.get("verify_count")
         if raw_verify in (None, ""):
             verify_count = 0
-        elif isinstance(raw_verify, bool):
+        elif isinstance(raw_verify, bool) or (isinstance(raw_verify, float) and not raw_verify.is_integer()):
             return jsonify({"ok": False, "error": "verify_count 格式不正確"}), 400
         else:
             try:
                 verify_count = int(raw_verify)
             except (TypeError, ValueError):
                 return jsonify({"ok": False, "error": "verify_count 格式不正確"}), 400
+        if not 0 <= verify_count <= 10000:
+            return jsonify({"ok": False, "error": "verify_count 超出範圍（0–10000）"}), 400
 
         out = save_quant_rule(
             q_gas_get, q_gas_post,
-            rule_id=str(body.get("id") or "").strip(),
+            rule_id=rule_id,
             layer=layer,
             target=target,
-            content=str(body.get("content") or "").strip(),
+            content=content,
             verify_count=verify_count,
-            status=str(body.get("status") or "active").strip()
+            status=status
         )
-        return jsonify(out), (200 if out.get("ok") else 400)
+        return _rule_result_response(out)
     except QuantGasError as e:
         return _gas_error_response(e)
+    except Exception as e:
+        return _server_error_response(e)
+
+
+def _validate_config_items(items):
+    """Return (clean_items, error). Numeric ranges + length caps."""
+    if not items:
+        return None, "items 不能為空"
+    clean = {}
+    for k, v in items.items():
+        if isinstance(v, bool) or v is None or isinstance(v, (dict, list)):
+            return None, f"{k} 格式不正確"
+        if k in ("news_lookback_hours", "promote_threshold"):
+            lo, hi = (1, 168) if k == "news_lookback_hours" else (1, 100)
+            if isinstance(v, float) and not v.is_integer():
+                return None, f"{k} 必須為整數"
+            try:
+                num = int(str(v).strip())
+            except (TypeError, ValueError):
+                return None, f"{k} 必須為整數"
+            if not lo <= num <= hi:
+                return None, f"{k} 超出範圍（{lo}–{hi}）"
+            clean[k] = str(num)
+        elif k == "news_keywords":
+            text = str(v).strip()
+            if len(text) > 500:
+                return None, "news_keywords 太長（上限 500 字）"
+            clean[k] = text
+        elif k == "custom_prompt_note":
+            text = str(v).strip()
+            if len(text) > 2000:
+                return None, "custom_prompt_note 太長（上限 2000 字）"
+            clean[k] = text
+        else:  # pragma: no cover - whitelist checked by caller
+            return None, "不支援的設定項目"
+    return clean, None
 
 
 @quant_bp.route("/api/config", methods=["POST"])
@@ -396,12 +485,30 @@ def quant_config_api():
         return jsonify({"ok": False, "error": "items 格式不正確"}), 400
     if any(k not in CONFIG_WHITELIST for k in items):
         return jsonify({"ok": False, "error": "不支援的設定項目"}), 400
+    clean, err = _validate_config_items(items)
+    if err:
+        return jsonify({"ok": False, "error": err}), 400
     try:
-        for k, v in items.items():
-            save_quant_config_item(q_gas_get, q_gas_post, k, v)
+        # Load Quant_Config once for the whole batch (not once per item),
+        # and check every save result instead of assuming success.
+        _, row_map = load_quant_config(q_gas_get)
+        saved = []
+        for k, v in clean.items():
+            out = save_quant_config_item(q_gas_get, q_gas_post, k, v, row_map=row_map)
+            if not (isinstance(out, dict) and out.get("ok")):
+                print(f"[quant] config save failed key={k}: {(out or {}).get('error', '')}", flush=True)
+                return jsonify({
+                    "ok": False,
+                    "error": f"設定 {k} 儲存失敗，請稍後再試",
+                    "failed_key": k,
+                    "saved": saved,
+                }), 502
+            saved.append(k)
     except QuantGasError as e:
         return _gas_error_response(e)
-    return jsonify({"ok": True})
+    except Exception as e:
+        return _server_error_response(e)
+    return jsonify({"ok": True, "saved": saved})
 
 
 @quant_bp.route("/api/watchlist", methods=["POST"])
@@ -412,6 +519,8 @@ def quant_watchlist_api():
     if not isinstance(body, dict):
         return jsonify({"ok": False, "error": "Invalid request"}), 400
     sub = str(body.get("sub_action") or "add").strip()
+    if sub not in ("add", "delete"):
+        return jsonify({"ok": False, "error": "不支援的操作"}), 400
     try:
         if sub == "delete":
             raw_row = body.get("row")
@@ -421,10 +530,11 @@ def quant_watchlist_api():
                 row_idx = int(raw_row or 0)
             except (TypeError, ValueError):
                 return jsonify({"ok": False, "error": "row 格式不正確"}), 400
-            if row_idx >= 2:
-                out = q_gas_post({"sheet": "Watchlist", "action": "delete", "row": row_idx})
-                if isinstance(out, dict) and out.get("status") == "error":
-                    return _gas_error_response(QuantGasError("GAS POST delete Watchlist failed"))
+            if row_idx < 2:
+                return jsonify({"ok": False, "error": "row 格式不正確"}), 400
+            out = q_gas_post({"sheet": "Watchlist", "action": "delete", "row": row_idx})
+            if isinstance(out, dict) and out.get("status") == "error":
+                return _gas_error_response(QuantGasError("GAS POST delete Watchlist failed"))
             return jsonify({"ok": True})
 
         tk = str(body.get("ticker") or "").strip().upper()
@@ -432,14 +542,30 @@ def quant_watchlist_api():
             return jsonify({"ok": False, "error": "請輸入股票代號"}), 400
         if not TICKER_RE.fullmatch(tk):
             return jsonify({"ok": False, "error": "股票代號格式不正確"}), 400
-        atype = str(body.get("asset_type") or ("index" if tk in ("SPY", "QQQ") else ("Gold" if tk == "GC=F" else "STOCK"))).strip()
+        raw_type = str(body.get("asset_type") or "").strip()
+        if raw_type:
+            atype = ASSET_TYPE_MAP.get(raw_type.upper())
+            if atype is None:
+                return jsonify({"ok": False, "error": "asset_type 只接受 STOCK / index / Gold"}), 400
+        else:
+            atype = "index" if tk in ("SPY", "QQQ") else ("Gold" if tk == "GC=F" else "STOCK")
+        # Dedupe (case-insensitive; tickers are stored upper-case).
+        existing = {
+            str(w.get("Ticker") or "").strip().upper()
+            for w in (q_gas_get("Watchlist") or [])
+        }
+        if tk in existing:
+            return jsonify({"ok": False, "error": f"{tk} 已在自選清單", "duplicate": True}), 409
         out = q_gas_post({
             "sheet": "Watchlist",
             "action": "append",
             "data": {
                 "Ticker": tk,
                 "Asset_Type": atype,
-                "Added_Date": get_et_date_str()
+                "Added_Date": get_et_date_str(),
+                # Tail ID column (same auto-append assumption as Pred_B_* /
+                # Engine_Post). Rules already carry RuleID; Stock_Logs Log_ID.
+                "Watch_ID": f"W-{uuid.uuid4().hex[:12].upper()}",
             }
         })
         if isinstance(out, dict) and out.get("status") == "error":
@@ -448,38 +574,13 @@ def quant_watchlist_api():
         return jsonify({"ok": True})
     except QuantGasError as e:
         return _gas_error_response(e)
-
-
-@quant_bp.route("/api/run", methods=["POST"])
-def quant_run_api():
-    if not _check_quant_pin(request):
-        return jsonify({"ok": False, "error": "Unauthorized"}), 401
-    body = request.get_json(silent=True) or {}
-    if not isinstance(body, dict):
-        return jsonify({"ok": False, "error": "Invalid request"}), 400
-    action = str(body.get("action") or "pre").strip()
-    if action == "settle":
-        raw_tk = str(body.get("ticker") or "").strip().upper()
-        if raw_tk and not TICKER_RE.fullmatch(raw_tk):
-            return jsonify({"ok": False, "error": "股票代號格式不正確"}), 400
-        try:
-            return jsonify({"ok": True, "settlement_30d":
-                            settle_due_30d(q_gas_get, q_gas_post, ticker=raw_tk or None)})
-        except QuantGasError as e:
-            return _gas_error_response(e)
-    ticker = str(body.get("ticker") or "SPY").strip().upper()
-    cat = str(body.get("category") or "STOCK").strip().upper()
-    if not TICKER_RE.fullmatch(ticker):
-        return jsonify({"ok": False, "error": "股票代號格式不正確"}), 400
-    try:
-        if action == "sync_cal":
-            return jsonify(sync_online_calendar_engine(q_gas_get, q_gas_post, trigger_label="手動同步"))
-        if action == "post":
-            return jsonify(run_post_market_reflection(q_gas_get, q_gas_post, ticker, asset_category=cat))
-        return jsonify(run_pre_market_prediction(q_gas_get, q_gas_post, ticker, asset_category=cat))
-    except QuantGasError as e:
+    except RuntimeError as e:
         return _gas_error_response(e)
+    except Exception as e:
+        return _server_error_response(e)
 
+
+# No manual run API: pre/post/settle run only via /api/cron/<mode>.
 
 @quant_bp.route("/api/cron/<mode>", methods=["GET", "POST"])
 def quant_cron_api(mode):
@@ -497,6 +598,8 @@ def quant_cron_api(mode):
         return jsonify(run_quant_cron(q_gas_get, q_gas_post, mode=mode))
     except QuantGasError as e:
         return _gas_error_response(e)
+    except Exception as e:
+        return _server_error_response(e)
 # === END: quant_app.py (第 2 段 - 規則 CRUD、升級、Macro設定、Watchlist增刪與推演覆盤 API) ===
 
 # === START: quant_app.py (第 3 段 - 新 UI：富途牛牛式自選 / 現價一覽 / 個股詳情) ===
@@ -685,10 +788,7 @@ QUANT_HTML_BODY = r'''<body>
       </div>
       <div class="muted" style="margin-bottom:4px;">現價一覽</div>
       <div id="detailQuote"><div class="muted">暫無報價</div></div>
-      <div class="row" style="margin:10px 0 0;">
-        <button class="btn" style="flex:1;" data-action="run-pre">🌅 開市前推演</button>
-        <button class="btn btn-sub" style="flex:1;" data-action="run-post">🌃 收市覆盤 (8H新聞)</button>
-      </div>
+      <div class="muted" style="margin-top:10px;">🌅 開市前推演同 🌃 收市覆盤由排程自動執行，唔使手動㩒。</div>
     </div>
 
     <div class="card">
@@ -744,7 +844,7 @@ QUANT_HTML_BODY = r'''<body>
     <div class="card">
       <div class="card-hd">
         <div><div class="title">📅 未來 30 日重要日曆</div><div class="muted" id="calSyncLabel"></div></div>
-        <button class="btn btn-sm" data-action="sync-calendar">🔄 同步日曆</button>
+        <span class="muted">排程自動同步</span>
       </div>
       <div id="calendarContainer"><div class="muted">載入中...</div></div>
     </div>
@@ -777,9 +877,8 @@ function apiHeaders() {
   return { "Content-Type": "application/json", "X-App-Pin": APP_PIN };
 }
 function escHtml(v) {
-  return String(v == null ? "" : v)
-    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  // escapeHtml comes from hub_common.ESCAPE_JS, injected before this script.
+  return escapeHtml(v);
 }
 function escBr(v) { return escHtml(v).replace(/\n/g, "<br>"); }
 function setSync(txt, ok) {
@@ -1087,6 +1186,7 @@ function renderLogs() {
     }
     if (r.engine) h += '<span class="muted">A:' + escHtml(r.engine) + "</span>";
     if (r.engine_b) h += '<span class="muted">B:' + escHtml(r.engine_b) + "</span>";
+    if (r.engine_post) h += '<span class="muted">覆盤:' + escHtml(r.engine_post) + "</span>";
     h += "</div>";
     if (r.pre_analysis) h += '<div class="stage"><div class="stage-hd">🌅 開市前推演（A版 L1+L2）</div>' + escBr(r.pre_analysis) + "</div>";
     if (r.pred_b_analysis) h += '<div class="stage"><div class="stage-hd">🧪 開市前推演（B版 L1+L2+L3）</div>' + escBr(r.pred_b_analysis) + "</div>";
@@ -1159,7 +1259,7 @@ function renderMacro() {
 }
 function calendarHtml(limit) {
   const cal = (DASH_DATA.calendar || []).slice(0, limit || 60);
-  if (!cal.length) return '<div class="muted">未有日曆事件，㩒「同步日曆」更新。</div>';
+  if (!cal.length) return '<div class="muted">未有日曆事件，排程同步後會自動更新。</div>';
   return cal.map(c =>
     '<div class="log-item"><div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">' +
       "<b>" + escHtml(c.date) + "</b>" +
@@ -1186,25 +1286,6 @@ async function apiPost(path, body) {
   const out = await res.json().catch(() => ({}));
   if (!res.ok || out.ok === false) throw new Error(out.error || "操作失敗");
   return out;
-}
-async function triggerRun(action) {
-  const w = (DASH_DATA.watchlist || []).find(x => x.ticker === ACTIVE_TICKER) || {};
-  setSync(action === "sync_cal" ? "同步日曆中..." : (action === "pre" ? "開市前推演中..." : "收市覆盤中..."));
-  try {
-    const out = await apiPost("/api/run", {
-      action: action,
-      ticker: ACTIVE_TICKER || "SPY",
-      category: w.asset_type || "STOCK"
-    });
-    await loadDash();
-    const partial = [out.error_a ? "A版失敗：" + out.error_a : "",
-                     out.error_b ? "B版失敗：" + out.error_b : ""].filter(Boolean);
-    if (partial.length) alert("推演已儲存成功嗰版，但有部分失敗：\n" + partial.join("\n"));
-    if (action !== "sync_cal") showView("detail");
-  } catch (e) {
-    setSync("執行失敗", false);
-    alert(e.message || "執行失敗");
-  }
 }
 function openRuleModal(ruleId, defLayer, defTarget) {
   const existing = ruleId ? (DASH_DATA.rules || []).find(x => x.id === ruleId) : null;
@@ -1312,9 +1393,6 @@ document.addEventListener("click", function (ev) {
   else if (action === "chip-ticker") selectTicker(btn.getAttribute("data-ticker"));
   else if (action === "nav") showView(btn.getAttribute("data-view"));
   else if (action === "period") { PERIOD = btn.getAttribute("data-period"); renderDetail(); }
-  else if (action === "run-pre") triggerRun("pre");
-  else if (action === "run-post") triggerRun("post");
-  else if (action === "sync-calendar") triggerRun("sync_cal");
   else if (action === "add-macro-rule") openRuleModal(null, "L1", "ALL");
   else if (action === "add-stock-rule") openRuleModal(null, "L2", ACTIVE_TICKER);
   else if (action === "edit-rule") openRuleModal(btn.getAttribute("data-id"));
@@ -1350,6 +1428,8 @@ def render_quant_html():
         '<!DOCTYPE html><html lang="zh-HK"><head><meta charset="UTF-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         '<title>Quant</title><style>' + QUANT_CSS + '</style></head>'
-        + QUANT_HTML_BODY + QUANT_JS
+        + QUANT_HTML_BODY
+        + "<script>" + ESCAPE_JS + "</script>"
+        + QUANT_JS
     )
 # === END: quant_app.py (第 3 段 - 新 UI) ===

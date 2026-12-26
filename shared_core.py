@@ -1,5 +1,6 @@
 # === START: shared_core.py (第 1 段 - 雙 GAS 試算表引擎，支援 GET/POST 與並發讀取) ===
 import copy
+import logging
 import os
 import threading
 import time
@@ -7,10 +8,26 @@ import json
 import re
 import datetime
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import quote
 import pytz
 import requests
 
+logger = logging.getLogger(__name__)
+
 HK_TZ = pytz.timezone("Asia/Hong_Kong")
+
+# GasClient cache is per-process and bounded so a long-lived worker cannot
+# grow it without limit; oldest entries are evicted first.
+_CACHE_MAX_ENTRIES = 200
+# Vision guard: cap the base64 payload (~7.5 MB decoded at this length)
+# and only accept image types Gemini inline_data supports. Oversized or
+# unsupported images are rejected before any provider call.
+_MAX_IMAGE_B64_CHARS = 10_000_000
+_ALLOWED_IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp",
+                        "image/heic", "image/heif"}
+# safe_json_extract input cap: AI replies are far smaller than this, and
+# the balanced-bracket scan is quadratic on adversarial text.
+_MAX_JSON_EXTRACT_CHARS = 200_000
 
 def get_hk_now():
     return datetime.datetime.now(HK_TZ)
@@ -51,6 +68,17 @@ class GasClient:
         with self._cache_lock:
             self._cache.clear()
 
+    def _prune_cache_locked(self, now):
+        """Caller must hold _cache_lock. Drop expired entries, then evict
+        oldest (insertion order) until within the entry cap."""
+        expired = [k for k, (ts, _v) in self._cache.items()
+                   if now - ts >= self.cache_ttl]
+        for k in expired:
+            self._cache.pop(k, None)
+        while len(self._cache) > _CACHE_MAX_ENTRIES:
+            oldest = next(iter(self._cache))
+            self._cache.pop(oldest, None)
+
     def get_params(self, params, use_cache=True):
         target_url = self.url
         if not target_url:
@@ -64,13 +92,21 @@ class GasClient:
         except (TypeError, ValueError):
             cache_key = "GET:" + repr(params)
         if use_cache:
+            cached = None
             with self._cache_lock:
                 entry = self._cache.get(cache_key)
                 if entry is not None:
-                    ts, cached = entry
-                    if time.time() - ts < self.cache_ttl:
-                        # Hand out a copy so callers cannot pollute the cache.
-                        return copy.deepcopy(cached)
+                    ts, value = entry
+                    # Monotonic clock: TTL is immune to wall-clock jumps.
+                    if time.monotonic() - ts < self.cache_ttl:
+                        cached = value
+                    else:
+                        self._cache.pop(cache_key, None)
+            if cached is not None:
+                # Deepcopy outside the lock; the cached object is never
+                # mutated after storing, and callers get their own copy
+                # so they cannot pollute the cache.
+                return copy.deepcopy(cached)
 
         effective_params = dict(params) if isinstance(params, dict) else params
         resolved_key = self._resolve_key()
@@ -79,25 +115,43 @@ class GasClient:
 
         try:
             resp = requests.get(target_url, params=effective_params, timeout=25)
-            if resp.status_code == 200:
+            if resp.status_code != 200:
+                # Generic message only: never echo resp.text, the URL or
+                # the key to callers. Detail stays server-side, redacted.
+                logger.warning("GAS GET failed env=%s status=%s",
+                               self.env_var_name, resp.status_code)
+                return {"ok": False, "error": f"GAS HTTP {resp.status_code}"}
+            try:
                 data = resp.json()
-                if isinstance(data, list):
-                    data = {"ok": True, "rows": data}
-                elif isinstance(data, dict):
-                    # Respect an explicit ok (in particular ok=False from
-                    # GAS); only default it when GAS did not send one.
-                    if "ok" not in data:
-                        data["ok"] = True
-                else:
-                    return {"ok": False, "error": f"Unexpected GAS response type: {type(data).__name__}"}
-                if use_cache and data.get("ok"):
-                    with self._cache_lock:
-                        # Store a copy; the returned object stays caller-owned.
-                        self._cache[cache_key] = (time.time(), copy.deepcopy(data))
-                return data
-            return {"ok": False, "error": f"HTTP {resp.status_code}"}
+            except Exception:
+                logger.warning("GAS GET non-JSON response env=%s",
+                               self.env_var_name)
+                return {"ok": False, "error": "GAS response not JSON"}
+            if isinstance(data, list):
+                data = {"ok": True, "rows": data}
+            elif isinstance(data, dict):
+                # Respect an explicit ok (in particular ok=False from
+                # GAS); only default it when GAS did not send one.
+                if "ok" not in data:
+                    data["ok"] = True
+            else:
+                return {"ok": False, "error": f"Unexpected GAS response type: {type(data).__name__}"}
+            if use_cache and data.get("ok"):
+                # Deepcopy before taking the lock; the returned object
+                # stays caller-owned.
+                stored = copy.deepcopy(data)
+                now = time.monotonic()
+                with self._cache_lock:
+                    self._cache.pop(cache_key, None)  # refresh eviction order
+                    self._cache[cache_key] = (now, stored)
+                    self._prune_cache_locked(now)
+            return data
         except Exception as e:
-            return {"ok": False, "error": str(e)}
+            # str(e) can embed the full URL incl. ?key=...; log only the
+            # exception type server-side and return a generic message.
+            logger.warning("GAS GET exception env=%s type=%s",
+                           self.env_var_name, type(e).__name__)
+            return {"ok": False, "error": "GAS request failed"}
 
     def read_sheet_result(self, sheet_name, use_cache=True):
         """Like read_sheet, but distinguishes a failed read from an empty
@@ -126,16 +180,33 @@ class GasClient:
             return []
         return result.get("rows", [])
 
-    def read_multi_sheets(self, sheet_names, use_cache=True):
+    def read_multi_sheets_result(self, sheet_names, use_cache=True):
+        """Parallel read keeping per-sheet success/failure:
+        {name: {"ok": bool, "rows": [...], "error": str|None}}.
+        Duplicate names are read once; workers are capped at 6 so a long
+        sheet list cannot fan out unbounded requests to GAS."""
+        names = list(dict.fromkeys(sheet_names or []))
+        if not names:
+            return {}
         out = {}
-        with ThreadPoolExecutor(max_workers=len(sheet_names) or 1) as pool:
-            futures = {pool.submit(self.read_sheet, name, use_cache): name for name in sheet_names}
+        with ThreadPoolExecutor(max_workers=min(6, len(names))) as pool:
+            futures = {pool.submit(self.read_sheet_result, name, use_cache): name
+                       for name in names}
             for fut, name in futures.items():
                 try:
                     out[name] = fut.result()
-                except Exception:
-                    out[name] = []
+                except Exception as e:
+                    logger.warning("GAS multi-read exception env=%s type=%s",
+                                   self.env_var_name, type(e).__name__)
+                    out[name] = {"ok": False, "rows": [],
+                                 "error": "GAS request failed"}
         return out
+
+    def read_multi_sheets(self, sheet_names, use_cache=True):
+        # Behaviour unchanged: {name: rows}, [] for a failed sheet.
+        results = self.read_multi_sheets_result(sheet_names, use_cache=use_cache)
+        return {name: (res.get("rows", []) if res.get("ok") else [])
+                for name, res in results.items()}
 
     def post_json(self, payload):
         target_url = self.url
@@ -153,12 +224,36 @@ class GasClient:
                 headers={"Content-Type": "application/json"},
                 timeout=25
             )
-            if resp.status_code == 200:
-                self.clear_cache()
+            # Clear the cache on every completed POST attempt, not only
+            # on ok JSON: if the write may have landed (non-JSON 200,
+            # HTTP error after GAS processed it), serving pre-write
+            # cached rows is the worse failure. Clearing only costs a
+            # refetch.
+            self.clear_cache()
+            if resp.status_code != 200:
+                logger.warning("GAS POST failed env=%s status=%s",
+                               self.env_var_name, resp.status_code)
+                return {"ok": False, "error": f"GAS HTTP {resp.status_code}"}
+            try:
                 return resp.json()
-            return {"ok": False, "error": f"HTTP {resp.status_code}: {resp.text[:150]}"}
+            except Exception:
+                # GAS answered 200 but not JSON (e.g. an HTML error
+                # page): the write may or may not have happened, so
+                # flag outcome_unknown instead of a plain failure that
+                # invites a blind retry / duplicate write.
+                logger.warning("GAS POST non-JSON 200 response env=%s",
+                               self.env_var_name)
+                return {"ok": False, "error": "GAS response not JSON",
+                        "outcome_unknown": True}
         except Exception as e:
-            return {"ok": False, "error": str(e)}
+            # As above, the write may have landed before a timeout;
+            # clear cache and flag it. str(e) may embed URL/key, so
+            # only the exception type is logged.
+            self.clear_cache()
+            logger.warning("GAS POST exception env=%s type=%s",
+                           self.env_var_name, type(e).__name__)
+            return {"ok": False, "error": "GAS request failed",
+                    "outcome_unknown": True}
 
 genie_gas = GasClient("GENIE_GAS_URL")
 ops_gas = GasClient("OPS_GAS_URL")
@@ -240,6 +335,13 @@ def safe_json_extract(raw_text):
         return raw_text
     if not isinstance(raw_text, str):
         return None
+    if len(raw_text) > _MAX_JSON_EXTRACT_CHARS:
+        # Oversized input: return None (the existing "no JSON found"
+        # result callers already handle) rather than truncating, which
+        # could silently parse a partial structure.
+        logger.warning("safe_json_extract input too large: %d chars",
+                       len(raw_text))
+        return None
     text = raw_text.strip()
     if not text:
         return None
@@ -284,8 +386,30 @@ def _extract_error_message(data, fallback):
 def _is_retryable_status(status_code):
     return status_code == 429 or (isinstance(status_code, int) and status_code >= 500)
 
+def _validate_image_input(image_b64, image_mime):
+    """Return an error dict if the vision input is oversized or an
+    unsupported type, else None. Only rejects; valid input is untouched
+    (image/jpg is normalised to image/jpeg by the caller)."""
+    if not image_b64:
+        return None
+    if not isinstance(image_b64, str) or len(image_b64) > _MAX_IMAGE_B64_CHARS:
+        return {"ok": False, "error": "Image too large",
+                "status_code": 400, "retryable": False}
+    mime = (image_mime or "image/jpeg").strip().lower()
+    if mime == "image/jpg":
+        mime = "image/jpeg"
+    if mime not in _ALLOWED_IMAGE_MIMES:
+        return {"ok": False, "error": f"Unsupported image type: {mime}",
+                "status_code": 400, "retryable": False}
+    return None
+
 def _call_gemini(prompt, system_prompt="", json_mode=False, image_b64="", image_mime="image/jpeg",
                  timeout=35, temperature=None, max_tokens=None):
+    image_error = _validate_image_input(image_b64, image_mime)
+    if image_error is not None:
+        return image_error
+    if (image_mime or "").strip().lower() == "image/jpg":
+        image_mime = "image/jpeg"
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         return {"ok": False, "error": "Missing GEMINI_API_KEY", "status_code": None,
@@ -293,10 +417,14 @@ def _call_gemini(prompt, system_prompt="", json_mode=False, image_b64="", image_
     raw_model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
     model = raw_model.replace("models/", "").strip()
     if model in ("gemini-2.5-flash", "gemini-2.0-flash"):
+        logger.warning("GEMINI_MODEL %r remapped to %r",
+                       model, "gemini-3.5-flash-lite")
         model = "gemini-3.5-flash-lite"
     host = "generativelanguage." + "googleapis.com"
     # API key goes in the x-goog-api-key header, never in the URL query.
-    url = f"https://{host}/v1beta/models/{model}:generateContent"
+    # Model is quoted as a single path segment so an env value containing
+    # "/" or other reserved characters cannot alter the URL path.
+    url = f"https://{host}/v1beta/models/{quote(model, safe='')}:generateContent"
 
     parts = []
     if prompt:
@@ -459,6 +587,8 @@ def _call_openrouter(prompt, system_prompt="", json_mode=False,
     api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
     model = os.environ.get("OPENROUTER_MODEL", "mistralai/mistral-5-flash").strip() or "mistralai/mistral-5-flash"
     if model == "google/gemini-2.0-flash-001":
+        logger.warning("OPENROUTER_MODEL %r remapped to %r",
+                       model, "mistralai/mistral-5-flash")
         model = "mistralai/mistral-5-flash"
     or_host = "openrouter." + "ai"
     return _call_openai_compat(

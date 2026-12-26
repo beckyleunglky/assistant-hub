@@ -1,7 +1,8 @@
-flask
-requests
-google-genai
-pytz
-gunicorn
-gspread
-python-dotenv
+# Pinned with compatible-release ranges so deploys are reproducible
+# without freezing patch updates. Only packages actually imported by
+# the codebase are listed (google-genai / gspread / python-dotenv were
+# removed: no module imports them; AI and Sheets go through requests).
+flask~=3.1
+requests~=2.32
+pytz~=2026.1
+gunicorn~=27.0

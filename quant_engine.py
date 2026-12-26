@@ -58,10 +58,13 @@ def _gas_post_checked(q_gas_post, payload):
     """POST via GAS, raising RuntimeError unless status == 'success'."""
     res = q_gas_post(payload)
     if not isinstance(res, dict) or res.get("status") != "success":
+        # Upstream message stays server-side; callers/clients get a generic
+        # error (no GAS body / URL / secret can leak through it).
         detail = ""
         if isinstance(res, dict):
             detail = str(res.get("message") or res.get("error") or "").strip()
-        raise RuntimeError(f"GAS寫入失敗{': ' + detail if detail else ''} (sheet={payload.get('sheet', '')})")
+        print(f"[quant] GAS write failed sheet={payload.get('sheet', '')}: {detail[:120]}", flush=True)
+        raise RuntimeError("GAS寫入失敗，請稍後再試")
     return res
 
 def calc_rsi(closes, period=14):
@@ -93,10 +96,8 @@ def fetch_quote_and_technicals(ticker):
         chart = (res or {}).get("chart") or {}
         y_err = chart.get("error")
         if y_err:
-            detail = ""
-            if isinstance(y_err, dict):
-                detail = str(y_err.get("description") or y_err.get("code") or "").strip()
-            return {"ok": False, "ticker": t, "error": f"Yahoo報價錯誤{': ' + detail if detail else ''}"}
+            print(f"[quant] Yahoo quote error {t}: {str(y_err)[:120]}", flush=True)
+            return {"ok": False, "ticker": t, "error": "報價服務暫時無法使用"}
         result = chart.get("result") or []
         if not result:
             return {"ok": False, "ticker": t, "error": "無法取得報價"}
@@ -117,7 +118,8 @@ def fetch_quote_and_technicals(ticker):
             except (TypeError, ValueError, OverflowError, OSError):
                 quote_time, is_stale = None, True
     except Exception as e:
-        return {"ok": False, "ticker": t, "error": f"無法取得報價: {str(e)[:80]}"}
+        print(f"[quant] quote fetch failed {t}: {type(e).__name__}", flush=True)
+        return {"ok": False, "ticker": t, "error": "無法取得報價"}
     if cur_p is None and closes:
         cur_p = closes[-1]
     if prev_p is None:
@@ -161,8 +163,10 @@ def load_quant_config(q_gas_get):
                 cfg[k] = v
     return cfg, row_map
 
-def save_quant_config_item(q_gas_get, q_gas_post, key, value, desc=""):
-    _, row_map = load_quant_config(q_gas_get)
+def save_quant_config_item(q_gas_get, q_gas_post, key, value, desc="", row_map=None):
+    # row_map lets a multi-item save load Quant_Config once instead of N+1.
+    if row_map is None:
+        _, row_map = load_quant_config(q_gas_get)
     now_hkt = get_hkt_time_str()
     def_desc = DEFAULT_QUANT_CONFIG.get(key, ("", ""))[1]
     data = {"Key": key, "Value": str(value).strip(), "Description": desc or def_desc, "UpdatedAt": now_hkt}
@@ -210,14 +214,25 @@ def save_quant_rule(q_gas_get, q_gas_post, rule_id="", layer="L1", target="ALL",
     rules = load_quant_rules(q_gas_get)
     now_hkt = get_hkt_time_str()
     clean_layer = str(layer or "L1").strip().upper()
+    if clean_layer not in ("L1", "L2", "L3"):
+        return {"ok": False, "error": "規則 layer 只接受 L1 / L2 / L3"}
+    clean_status = str(status or "active").strip().lower()
+    if clean_status not in ("active", "archived"):
+        return {"ok": False, "error": "規則 status 只接受 active / archived"}
     clean_target = "ALL" if clean_layer == "L1" else (str(target or "ALL").strip().upper() or "ALL")
     clean_content = str(content or "").strip()
     if not clean_content:
         return {"ok": False, "error": "規則內容不能為空"}
+    if len(clean_content) > 2000:
+        return {"ok": False, "error": "規則內容太長（上限 2000 字）"}
+    if isinstance(verify_count, bool):
+        return {"ok": False, "error": "verify_count 格式不正確"}
     try:
-        clean_verify_count = int(float(verify_count or 0))
+        clean_verify_count = int(verify_count)
     except (TypeError, ValueError):
-        clean_verify_count = 0
+        return {"ok": False, "error": "verify_count 格式不正確"}
+    if not 0 <= clean_verify_count <= 10000:
+        return {"ok": False, "error": "verify_count 超出範圍（0–10000）"}
 
     target_r = next((x for x in rules if x["id"] == rule_id), None) if rule_id else None
     new_rid = rule_id or f"R_{uuid.uuid4().hex}"
@@ -227,7 +242,7 @@ def save_quant_rule(q_gas_get, q_gas_post, rule_id="", layer="L1", target="ALL",
         "Target (ALL/US/GOLD/個股代號)": clean_target,
         "Content": clean_content,
         "VerifyCount": clean_verify_count,
-        "Status (active/archived)": status,
+        "Status (active/archived)": clean_status,
         "UpdatedAt": now_hkt
     }
     try:
@@ -357,7 +372,8 @@ def fetch_rss_news(query, limit=6, window="1d"):
                 ts = pub_dt.astimezone(ET_TZ).strftime("%Y-%m-%d %H:%M ET")
                 out.append(f"- {t.text.strip()} [{ts}] ({link})" if link else f"- {t.text.strip()} [{ts}]")
     except Exception as e:
-        out.append(f"- [新聞讀取異常: {str(e)[:30]}]")
+        print(f"[quant] RSS news failed: {type(e).__name__}", flush=True)
+        out.append("- [新聞讀取異常]")
     return out
 
 def get_news_bundle(cfg, ticker="", intraday=False):
@@ -393,7 +409,9 @@ def _ask_ai_error(ai):
     if not isinstance(ai, dict):
         return "AI回應格式異常"
     if not ai.get("ok"):
-        return str(ai.get("error") or "AI呼叫失敗")
+        # Provider error text stays server-side only.
+        print(f"[quant] AI call failed: {str(ai.get('error') or '')[:160]}", flush=True)
+        return "AI呼叫失敗"
     return None
 
 def _extract_event_list(parsed):
@@ -464,7 +482,8 @@ def sync_online_calendar_engine(q_gas_get, q_gas_post, trigger_label="自動排�
                         "Title": etitle, "Impact_Note": f"觀察股 {tk} 業績催化，留意隱含波動率"
                     })
         except Exception as e:
-            errs.append(f"{tk} 財報日曆失敗: {str(e)[:60]}")
+            print(f"[quant] earnings calendar failed {tk}: {type(e).__name__}", flush=True)
+            errs.append(f"{tk} 財報日曆失敗")
 
     if new_rows:
         try:
@@ -473,10 +492,13 @@ def sync_online_calendar_engine(q_gas_get, q_gas_post, trigger_label="自動排�
             errs.append(str(e))
             new_rows = []
 
-    status_msg = f"⚠️ {now_hkt} ({trigger_label}) | 異常: {'; '.join(errs)}" if (errs and not new_rows) else f"✅ {now_hkt} ({trigger_label}) | 新增 {len(new_rows)} 筆中文事件"
+    if errs:
+        print(f"[quant] calendar sync errors: {'; '.join(errs)[:300]}", flush=True)
+    # status_msg is shown on the dashboard: keep it free of upstream detail.
+    status_msg = f"⚠️ {now_hkt} ({trigger_label}) | 同步異常，請稍後再試" if (errs and not new_rows) else f"✅ {now_hkt} ({trigger_label}) | 新增 {len(new_rows)} 筆中文事件"
     save_quant_config_item(q_gas_get, q_gas_post, "cal_sync_status", status_msg, desc="日曆最後同步狀態")
     return {"ok": not errs or bool(new_rows), "added": len(new_rows), "status_msg": status_msg,
-            **({"error": "; ".join(errs)} if errs else {})}
+            **({"error": "日曆同步部分失敗"} if errs else {})}
 # === END: quant_engine.py (第 2 段 - 三層規則CRUD、預設條目自動補齊、升級與繁體中文日曆同步) ===
 
 
@@ -511,89 +533,149 @@ def _validate_dir_pct(label, direction, pct_val):
         return f"{label}方向為震盪但幅度 {fmt_pct_str(pct_val)} 超出 ±0.50%"
     return None
 
-def run_pre_market_prediction(q_gas_get, q_gas_post, ticker, asset_category="STOCK"):
-    today_et = get_et_date_str()
-    tk = str(ticker or "").strip().upper()
-    if not tk:
-        return {"ok": False, "ticker": tk, "error": "Empty ticker"}
+# --- Trading-day guard (no external calendar dependency) ---
+# Exact rule, deliberately conservative because there is no holiday feed:
+#   * Sat/Sun (ET): pre and post always skip. Settle is exempt (it only
+#     reads already-closed daily bars, so a weekend run is harmless).
+#   * Post: the quote's ET date must equal today (ET). On a weekday holiday
+#     the latest quote is dated the previous trading day, so post skips
+#     instead of writing stale "actuals"; a missing/unparseable quote date
+#     also skips (today's close cannot be proven).
+#   * Pre: quote date may be the last trading day (Monday pre-open legitimately
+#     sees Friday's quote, 3 calendar days old; a Tuesday after a Monday
+#     holiday sees Friday, 4 days). Pre skips only when the quote is more
+#     than 4 calendar days old, future-dated, or undated. Limitation: a
+#     weekday-holiday pre-open run is indistinguishable from a normal
+#     pre-open run (both see the previous close), so that day's prediction
+#     may be written; its post run will skip, and the next trading day's
+#     pre run writes a fresh dated row. No stale actuals / L3 updates result.
+def _quote_et_date(quote):
+    raw = (quote or {}).get("quote_time")
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=ET_TZ)
+    return dt.astimezone(ET_TZ).date()
+
+def _trading_day_guard(mode, quote, today):
+    """Return a skip-reason code, or None if the run may proceed."""
+    if today.weekday() >= 5:
+        return "weekend_et"
+    qd = _quote_et_date(quote)
+    if qd is None:
+        return "quote_date_unknown"
+    if qd > today:
+        return "quote_date_future"
+    if mode == "post" and qd != today:
+        return "quote_not_today"
+    if mode == "pre" and (today - qd).days > 4:
+        return "quote_stale_over_4d"
+    return None
+
+def _skip_result(tk, today_et, reason):
+    return {"ok": True, "skipped": True, "ticker": tk, "date": today_et,
+            "reason": reason}
+
+def _find_log_row(logs, date_str, tk):
+    return next(
+        (r for r in reversed(logs or [])
+         if str(r.get("Date", ""))[:10] == date_str
+         and str(r.get("Ticker", "")).strip().upper() == tk),
+        None,
+    )
+
+def _is_post_done(row):
+    return bool(row) and str(row.get("Status") or "").strip().upper() == "POST_DONE"
+
+def _pre_fetch_context(q_gas_get, q_gas_post, tk, asset_category, today_et):
+    """Fetch everything pre needs. Returns (ctx, early_result); exactly one
+    is not None. early_result is a skip/error dict to return as-is."""
+    today = datetime.strptime(today_et, "%Y-%m-%d").date()
+    if today.weekday() >= 5:
+        return None, _skip_result(tk, today_et, "weekend_et")
     cfg, _ = load_quant_config(q_gas_get)
     try:
         all_rules = ensure_default_rules(q_gas_get, q_gas_post, [tk])
     except RuntimeError as e:
-        return {"ok": False, "ticker": tk, "error": str(e)}
-
+        return None, {"ok": False, "ticker": tk, "error": str(e)}
+    # Idempotency / no data mixing: a POST_DONE row is final for the day;
+    # a same-day pre rerun must not overwrite predictions post already used.
+    existing_row = _find_log_row(q_gas_get("Stock_Logs") or [], today_et, tk)
+    if _is_post_done(existing_row):
+        return None, _skip_result(tk, today_et, "already_done")
     quote = fetch_quote_and_technicals(tk)
     if not quote.get("ok"):
-        return {"ok": False, "ticker": tk, "error": quote.get("error", "報價失敗")}
-
+        return None, {"ok": False, "ticker": tk, "error": quote.get("error", "報價失敗")}
+    guard = _trading_day_guard("pre", quote, today)
+    if guard:
+        return None, _skip_result(tk, today_et, guard)
     cal_rows = q_gas_get("Catalyst_Calendar") or []
-    cal_30d_txt = get_30d_calendar_text(cal_rows, ticker=tk)
-    news_txt = get_news_bundle(cfg, ticker=tk, intraday=False)
-    custom_note = cfg.get("custom_prompt_note") or ""
+    ctx = {
+        "today_et": today_et, "ticker": tk,
+        "asset_category": str(asset_category or "STOCK")[:20],
+        "cfg": cfg, "all_rules": all_rules, "quote": quote,
+        "existing_row": existing_row,
+        "cal_30d_txt": get_30d_calendar_text(cal_rows, ticker=tk),
+        "news_txt": get_news_bundle(cfg, ticker=tk, intraday=False),
+    }
+    return ctx, None
 
-    # A/B 對照預測：同一基準價/新聞/日曆，prompt 只差規則部分。
-    # A版（正式）= L1+L2；B版（實驗）= L1+L2+L3。
+def _build_pre_prompts(ctx):
+    """Shared base/tail prompt; A/B differ only in the rules block between."""
+    tk, quote = ctx["ticker"], ctx["quote"]
     base_prompt = (
-        f"今日美東日期：{today_et} | 分析標的：{tk} ({asset_category})\n"
+        f"今日美東日期：{ctx['today_et']} | 分析標的：{tk} ({ctx['asset_category']})\n"
         f"【出 Record 當刻基準價格】{tk} 現價: ${quote['price']} (昨收: ${quote['prev_close']}, 變動: {quote['change_pct_str']}) | "
         f"MA20:{_fmt_ma(quote.get('ma20'))} | MA50:{_fmt_ma(quote.get('ma50'))} | MA200:{_fmt_ma(quote.get('ma200'))} | "
         f"RSI14:{quote['rsi14'] if quote.get('rsi14') is not None else '數據不足'} | "
         f"報價時間:{quote.get('quote_time') or '未知'}{' (報價已過期)' if quote.get('is_stale') else ''}\n"
-        f"【未來 30 日重要宏觀與 {tk} 日曆】\n{cal_30d_txt}\n"
-        f"{news_txt}\n"
+        f"【未來 30 日重要宏觀與 {tk} 日曆】\n{ctx['cal_30d_txt']}\n"
+        f"{ctx['news_txt']}\n"
     )
     tail_prompt = (
-        f"【額外分析原則】{custom_note}\n"
+        f"【額外分析原則】{ctx['cfg'].get('custom_prompt_note') or ''}\n"
         "注意：pct_1d 與 pct_30d 必須嚴格為 0.00% 格式（例如 +0.45% 或 -1.20%）。\n"
         '只輸出純 JSON 物件：{"dir_1d":"升/跌/震盪","pct_1d":"+0.45%","analysis_1d":"即日開市前推演重點",'
         '"dir_30d":"升/跌/震盪","pct_30d":"+2.50%","analysis_30d":"未來30日波段趨勢推演"}'
     )
+    return base_prompt, tail_prompt
 
-    def _single_prediction(rules_block, instruction):
-        prompt = base_prompt + rules_block + "\n" + instruction + "\n" + tail_prompt
-        ai_call = ask_ai(prompt, system_prompt="你是量化投資推演引擎，只輸出合法JSON物件，全部使用繁體中文。", json_mode=True)
-        ai_err = _ask_ai_error(ai_call)
-        if ai_err:
-            return None, f"AI推演失敗: {ai_err}"
-        ai_res = safe_json_extract(ai_call.get("text", ""))
-        if not isinstance(ai_res, dict):
-            return None, "AI推演格式解析失敗"
-        dir_1d = str(ai_res.get("dir_1d") or "").strip()
-        dir_30d = str(ai_res.get("dir_30d") or "").strip()
-        pct_1d_val = parse_pct_value(ai_res.get("pct_1d"))
-        pct_30d_val = parse_pct_value(ai_res.get("pct_30d"))
-        for label, direction, pct_val in (("1D", dir_1d, pct_1d_val), ("30D", dir_30d, pct_30d_val)):
-            validation_err = _validate_dir_pct(label, direction, pct_val)
-            if validation_err:
-                return None, f"AI推演驗證失敗: {validation_err}"
-        return {
-            "dir_1d": dir_1d, "pct_1d_fmt": fmt_pct_str(pct_1d_val),
-            "dir_30d": dir_30d, "pct_30d_fmt": fmt_pct_str(pct_30d_val),
-            "analysis_1d": str(ai_res.get("analysis_1d") or ""),
-            "analysis_30d": str(ai_res.get("analysis_30d") or ""),
-            "engine": str(ai_call.get("engine") or ""),
-            "raw": ai_res,
-        }, None
+def _call_pre_prediction(base_prompt, tail_prompt, rules_block, instruction):
+    """One A or B prediction. Returns (pred_dict_or_None, error_or_None)."""
+    prompt = base_prompt + rules_block + "\n" + instruction + "\n" + tail_prompt
+    ai_call = ask_ai(prompt, system_prompt="你是量化投資推演引擎，只輸出合法JSON物件，全部使用繁體中文。", json_mode=True)
+    ai_err = _ask_ai_error(ai_call)
+    if ai_err:
+        return None, f"AI推演失敗: {ai_err}"
+    ai_res = safe_json_extract(ai_call.get("text", ""))
+    if not isinstance(ai_res, dict):
+        return None, "AI推演格式解析失敗"
+    dir_1d = str(ai_res.get("dir_1d") or "").strip()
+    dir_30d = str(ai_res.get("dir_30d") or "").strip()
+    pct_1d_val = parse_pct_value(ai_res.get("pct_1d"))
+    pct_30d_val = parse_pct_value(ai_res.get("pct_30d"))
+    for label, direction, pct_val in (("1D", dir_1d, pct_1d_val), ("30D", dir_30d, pct_30d_val)):
+        validation_err = _validate_dir_pct(label, direction, pct_val)
+        if validation_err:
+            return None, f"AI推演驗證失敗: {validation_err}"
+    return {
+        "dir_1d": dir_1d, "pct_1d_fmt": fmt_pct_str(pct_1d_val),
+        "dir_30d": dir_30d, "pct_30d_fmt": fmt_pct_str(pct_30d_val),
+        "analysis_1d": str(ai_res.get("analysis_1d") or ""),
+        "analysis_30d": str(ai_res.get("analysis_30d") or ""),
+        "engine": str(ai_call.get("engine") or ""),
+        "raw": ai_res,
+    }, None
 
-    pred_a, err_a = _single_prediction(
-        _format_rules_for_prompt(all_rules, tk, include_l3=False),
-        "請嚴格執行上述第一層及第二層規則，輸出繁體中文分析。")
-    pred_b, err_b = _single_prediction(
-        _format_rules_for_prompt(all_rules, tk, include_l3=True),
-        "請嚴格執行上述第一層、第二層及第三層規則，輸出繁體中文分析。")
-    if pred_a is None and pred_b is None:
-        return {"ok": False, "ticker": tk,
-                "error": f"A版失敗: {err_a}；B版失敗: {err_b}"}
-
+def _persist_pre_prediction(q_gas_post, ctx, pred_a, err_a, pred_b, err_b):
+    tk, today_et, quote = ctx["ticker"], ctx["today_et"], ctx["quote"]
+    existing_row = ctx["existing_row"]
     ref_tag = f"[基準 {tk} ${quote['price']}]"
     target_date = (datetime.strptime(today_et, "%Y-%m-%d").date() + timedelta(days=30)).isoformat()
-    # Idempotency: update an existing same Date+Ticker row instead of appending.
-    logs = q_gas_get("Stock_Logs") or []
-    existing_row = next(
-        (r for r in reversed(logs)
-         if str(r.get("Date", ""))[:10] == today_et and str(r.get("Ticker", "")).strip().upper() == tk),
-        None,
-    )
     log_id = str(existing_row.get("Log_ID") or "").strip() if existing_row else ""
     if not log_id:
         log_id = str(uuid.uuid4())
@@ -601,12 +683,14 @@ def run_pre_market_prediction(q_gas_get, q_gas_post, ticker, asset_category="STO
         "Date": today_et,
         "Ticker": tk,
         "Updated_At": get_hkt_time_str(),
-        # Don't regress a completed post-market row if pre-market is re-run.
-        "Status": "POST_DONE" if (existing_row and str(existing_row.get("Status") or "").strip().upper() == "POST_DONE") else "PRE_DONE",
+        # POST_DONE rows never reach here (skipped in fetch); keep PRE_DONE.
+        "Status": "PRE_DONE",
         "Log_ID": log_id,
         "Pred_30D_Target_Date": target_date,
         "Base_Price": quote["price"],
     }
+    # A failed side is cleared, not left stale from an earlier same-day run,
+    # so A/B scoring never mixes runs.
     if pred_a is not None:
         row_data.update({
             "Pre_Pred_Dir": pred_a["dir_1d"],
@@ -619,6 +703,9 @@ def run_pre_market_prediction(q_gas_get, q_gas_post, ticker, asset_category="STO
             "Pred_30D_Pct": f"'{pred_a['pct_30d_fmt']}",
             "Engine": pred_a["engine"],
         })
+    else:
+        row_data.update({"Pre_Pred_Dir": "", "Pre_Pred_Pct": "", "Pre_Analysis": "",
+                         "Pred_30D_Dir": "", "Pred_30D_Pct": "", "Engine": ""})
     if pred_b is not None:
         row_data.update({
             "Pred_B_Dir": pred_b["dir_1d"],
@@ -631,13 +718,15 @@ def run_pre_market_prediction(q_gas_get, q_gas_post, ticker, asset_category="STO
             "Pred_B_30D_Pct": f"'{pred_b['pct_30d_fmt']}",
             "Engine_B": pred_b["engine"],
         })
+    else:
+        row_data.update({"Pred_B_Dir": "", "Pred_B_Pct": "", "Pred_B_Analysis": "",
+                         "Pred_B_30D_Dir": "", "Pred_B_30D_Pct": "", "Engine_B": ""})
     try:
         if existing_row:
             existing_row_num = int(existing_row.get("_row") or 0)
             if existing_row_num < 2:
                 return {"ok": False, "ticker": tk, "error": "已存在同日紀錄但欠缺有效行號，未重複寫入"}
             # Actual_30D_Pct intentionally omitted on update (preserve it).
-            # A failed variant's fields are omitted too, preserving prior values.
             _gas_post_checked(q_gas_post, {"sheet": "Stock_Logs", "action": "update", "row": existing_row_num, "data": row_data})
         else:
             row_data["Actual_30D_Pct"] = ""
@@ -658,6 +747,30 @@ def run_pre_market_prediction(q_gas_get, q_gas_post, ticker, asset_category="STO
     if err_b:
         result["error_b"] = err_b
     return result
+
+def run_pre_market_prediction(q_gas_get, q_gas_post, ticker, asset_category="STOCK"):
+    today_et = get_et_date_str()
+    tk = str(ticker or "").strip().upper()
+    if not tk:
+        return {"ok": False, "ticker": tk, "error": "Empty ticker"}
+    ctx, early = _pre_fetch_context(q_gas_get, q_gas_post, tk, asset_category, today_et)
+    if early is not None:
+        return early
+    # A/B 對照預測：同一基準價/新聞/日曆，prompt 只差規則部分。
+    # A版（正式）= L1+L2；B版（實驗）= L1+L2+L3。
+    base_prompt, tail_prompt = _build_pre_prompts(ctx)
+    pred_a, err_a = _call_pre_prediction(
+        base_prompt, tail_prompt,
+        _format_rules_for_prompt(ctx["all_rules"], tk, include_l3=False),
+        "請嚴格執行上述第一層及第二層規則，輸出繁體中文分析。")
+    pred_b, err_b = _call_pre_prediction(
+        base_prompt, tail_prompt,
+        _format_rules_for_prompt(ctx["all_rules"], tk, include_l3=True),
+        "請嚴格執行上述第一層、第二層及第三層規則，輸出繁體中文分析。")
+    if pred_a is None and pred_b is None:
+        return {"ok": False, "ticker": tk,
+                "error": f"A版失敗: {err_a}；B版失敗: {err_b}"}
+    return _persist_pre_prediction(q_gas_post, ctx, pred_a, err_a, pred_b, err_b)
 # === END: quant_engine.py (第 3 段 - 開市前推演引擎：三層規則 + 基準價格 + 即日與30D預測) ===
 
 
@@ -707,9 +820,8 @@ def _fetch_daily_closes(ticker, start_date, end_date):
             headers={"User-Agent": "Mozilla/5.0"}, timeout=12).json()
         chart = (res or {}).get("chart") or {}
         if chart.get("error"):
-            err = chart["error"]
-            detail = str(err.get("description") or err.get("code") or "") if isinstance(err, dict) else str(err)
-            return {}, f"Yahoo歷史報價錯誤{': ' + detail if detail else ''}"
+            print(f"[quant] Yahoo history error {t}: {str(chart['error'])[:120]}", flush=True)
+            return {}, "歷史報價服務暫時無法使用"
         result = chart.get("result") or []
         if not result:
             return {}, "無法取得歷史報價"
@@ -735,7 +847,8 @@ def _fetch_daily_closes(ticker, start_date, end_date):
             closes[d.isoformat()] = val
         return closes, None
     except Exception as e:
-        return {}, f"無法取得歷史報價: {str(e)[:80]}"
+        print(f"[quant] history fetch failed {t}: {type(e).__name__}", flush=True)
+        return {}, "無法取得歷史報價"
 
 def settle_due_30d(q_gas_get, q_gas_post, ticker=None):
     """Settle due 30D predictions in Stock_Logs.
@@ -810,40 +923,53 @@ def settle_due_30d(q_gas_get, q_gas_post, ticker=None):
             summary["settled"].append({**entry, "base_price": base, "close": close,
                                         "close_date": close_date, "actual_30d_pct": actual_str})
         except Exception as e:
-            summary["errors"].append({**entry, "error": str(e)[:120]})
+            print(f"[quant] settle row failed {tk}: {type(e).__name__}: {e}", flush=True)
+            summary["errors"].append({**entry, "error": "結算寫入失敗，請稍後再試"})
     return summary
 # === END: quant_engine.py (30D 自動結算) ===
 
 
 # === START: quant_engine.py (第 4 段 - 收市覆盤：8小時突發新聞、判定[新聞催化]/[技術面]與L3驗證次數累加) ===
-def run_post_market_reflection(q_gas_get, q_gas_post, ticker, asset_category="STOCK"):
-    today_et = get_et_date_str()
-    tk = str(ticker or "").strip().upper()
+def _post_fetch_context(q_gas_get, tk, today_et):
+    """Fetch everything post needs. Returns (ctx, early_result)."""
+    # Idempotency first: a POST_DONE row means reflection already ran;
+    # a cron retry must not re-verify L3 or append another new L3 rule.
+    target_row = _find_log_row(q_gas_get("Stock_Logs") or [], today_et, tk)
+    if _is_post_done(target_row):
+        return None, _skip_result(tk, today_et, "already_done")
+    today = datetime.strptime(today_et, "%Y-%m-%d").date()
+    if today.weekday() >= 5:
+        return None, _skip_result(tk, today_et, "weekend_et")
     cfg, _ = load_quant_config(q_gas_get)
     all_rules = load_quant_rules(q_gas_get)
-
     quote = fetch_quote_and_technicals(tk)
     if not quote.get("ok"):
-        return {"ok": False, "ticker": tk, "error": quote.get("error") or "收市報價失敗"}
+        return None, {"ok": False, "ticker": tk, "error": quote.get("error") or "收市報價失敗"}
+    guard = _trading_day_guard("post", quote, today)
+    if guard:
+        return None, _skip_result(tk, today_et, guard)
+    ctx = {
+        "today_et": today_et, "ticker": tk, "cfg": cfg,
+        "all_rules": all_rules, "quote": quote, "target_row": target_row,
+        "intraday_news": get_news_bundle(cfg, ticker=tk, intraday=True),
+        "l3_candidates": [r for r in all_rules if r["layer"] == "L3" and r["target"] == tk],
+    }
+    return ctx, None
 
-    logs = q_gas_get("Stock_Logs") or []
-    target_row = next((r for r in reversed(logs) if str(r.get("Date", ""))[:10] == today_et and str(r.get("Ticker", "")).upper() == tk), None)
+def _build_post_prompt(ctx):
+    tk, target_row, quote = ctx["ticker"], ctx["target_row"], ctx["quote"]
     pre_pct_clean = fmt_pct_str(target_row.get("Pre_Pred_Pct", "")) if target_row else ""
     pre_b_pct_clean = fmt_pct_str(target_row.get("Pred_B_Pct", "")) if target_row else ""
     pre_info = (
         f"A版(L1+L2) 方向:{target_row.get('Pre_Pred_Dir','無')} | 幅度:{pre_pct_clean} | 依據:{target_row.get('Pre_Analysis','無')}\n"
         f"B版(L1+L2+L3) 方向:{target_row.get('Pred_B_Dir','無')} | 幅度:{pre_b_pct_clean} | 依據:{target_row.get('Pred_B_Analysis','無')}"
     ) if target_row else "今日無開市前紀錄"
-
-    intraday_news = get_news_bundle(cfg, ticker=tk, intraday=True)
-    l3_candidates = [r for r in all_rules if r["layer"] == "L3" and r["target"] == tk]
-    l3_list_txt = "\n".join([f"- {r['id']}: {r['content']} (目前驗證:{r['verify_count']}次)" for r in l3_candidates]) or "目前無第三層候選規則"
-    hours = cfg.get("news_lookback_hours") or "8"
-
-    prompt = (
-        f"今日美東：{today_et} | 標的：{tk} | 收市價：${quote['price']} | 實際收市漲跌：{quote['change_pct_str']}\n"
+    l3_list_txt = "\n".join([f"- {r['id']}: {r['content']} (目前驗證:{r['verify_count']}次)" for r in ctx["l3_candidates"]]) or "目前無第三層候選規則"
+    hours = ctx["cfg"].get("news_lookback_hours") or "8"
+    return (
+        f"今日美東：{ctx['today_et']} | 標的：{tk} | 收市價：${quote['price']} | 實際收市漲跌：{quote['change_pct_str']}\n"
         f"【1. 開市前基準價格與預期】\n{pre_info}\n"
-        f"【2. 盤中過去 {hours} 小時突發新聞頭條】\n{intraday_news}\n"
+        f"【2. 盤中過去 {hours} 小時突發新聞頭條】\n{ctx['intraday_news']}\n"
         f"【3. 目前 {tk} 第三層(L3)待驗證規律清單】\n{l3_list_txt}\n"
         "請執行收市三維覆盤：\n"
         "A. 比對開市前預期與實際收市表現，分析差異原因，並嚴格判定主導原因為「新聞催化」或「技術面」。\n"
@@ -851,38 +977,22 @@ def run_post_market_reflection(q_gas_get, q_gas_post, ticker, asset_category="ST
         "同時輸出 failed_rule_ids（今日走勢明確違反/推翻的 L3 RuleID 陣列，無明確違反就留空陣列，唔好估）。\n"
         "C. 若今日出現可複用的價格/技術規律（非一次性突發新聞），提煉成一條精簡規則放入 new_l3_rule（否則留空字串）。\n"
         '只輸出純 JSON：{"driver":"新聞催化 或 技術面","post_analysis":"比對預期與實際收市的差異原因(含收市價參考)","lesson":"一句核心覆盤結論","verified_rule_ids":["R123"],"failed_rule_ids":[],"new_l3_rule":""}'
-
     )
+
+def _call_post_reflection(prompt):
+    """Returns (ai_res_or_None, engine, error_or_None)."""
     ai_call = ask_ai(prompt, system_prompt="你是量化三維覆盤引擎，只輸出合法JSON物件，全部使用繁體中文。", json_mode=True)
     ai_err = _ask_ai_error(ai_call)
     if ai_err:
-        return {"ok": False, "ticker": tk, "error": f"AI覆盤失敗: {ai_err}"}
+        return None, "", f"AI覆盤失敗: {ai_err}"
     ai_res = safe_json_extract(ai_call.get("text", ""))
     if not isinstance(ai_res, dict):
-        return {"ok": False, "ticker": tk, "error": "覆盤JSON解析失敗"}
+        return None, "", "覆盤JSON解析失敗"
+    return ai_res, str(ai_call.get("engine") or ""), None
 
-    driver_tag = "新聞催化" if "新聞" in str(ai_res.get("driver") or "") else "技術面"
-    actual_str = quote["change_pct_str"]
-    engine = str(ai_call.get("engine") or "")
-    upd_data = {
-        "Post_Actual_Pct": f"'{actual_str}",
-        "Post_Analysis": f"[收市 ${quote['price']}] [{driver_tag}] {ai_res.get('post_analysis','')}",
-        "Reflection_Lesson": ai_res.get("lesson", ""),
-        "Updated_At": get_hkt_time_str(),
-        "Status": "POST_DONE",
-        "Engine": engine
-    }
-    log_id = str(target_row.get("Log_ID") or "").strip() if target_row else ""
-    try:
-        if target_row and int(target_row.get("_row") or 0) >= 2:
-            _gas_post_checked(q_gas_post, {"sheet": "Stock_Logs", "action": "update", "row": int(target_row["_row"]), "data": upd_data})
-        else:
-            log_id = str(uuid.uuid4())
-            upd_data.update({"Date": today_et, "Ticker": tk, "Log_ID": log_id})
-            _gas_post_checked(q_gas_post, {"sheet": "Stock_Logs", "action": "append", "data": upd_data})
-    except RuntimeError as e:
-        return {"ok": False, "ticker": tk, "error": str(e)}
-
+def _apply_l3_updates(q_gas_get, q_gas_post, ctx, ai_res):
+    """Verify/failed count updates + optional new L3. Returns error list."""
+    tk = ctx["ticker"]
     write_errors = []
     raw_verified = ai_res.get("verified_rule_ids")
     verified_ids = set(raw_verified) if isinstance(raw_verified, (list, tuple, set)) else set()
@@ -890,7 +1000,7 @@ def run_post_market_reflection(q_gas_get, q_gas_post, ticker, asset_category="ST
     # Only candidate ids count; a rule listed as both verified and failed
     # is treated as verified (no deduction).
     failed_ids = (set(raw_failed) if isinstance(raw_failed, (list, tuple, set)) else set()) - verified_ids
-    for r in l3_candidates:
+    for r in ctx["l3_candidates"]:
         if r["id"] in verified_ids:
             save_res = save_quant_rule(
                 q_gas_get, q_gas_post,
@@ -898,7 +1008,7 @@ def run_post_market_reflection(q_gas_get, q_gas_post, ticker, asset_category="ST
                 content=r["content"], verify_count=r["verify_count"] + 1, status="active"
             )
             if not save_res.get("ok"):
-                write_errors.append(f"L3驗證次數更新失敗({r['id']}): {save_res.get('error', '')}")
+                write_errors.append(f"L3驗證次數更新失敗({r['id']})")
         elif r["id"] in failed_ids:
             save_res = save_quant_rule(
                 q_gas_get, q_gas_post,
@@ -906,9 +1016,8 @@ def run_post_market_reflection(q_gas_get, q_gas_post, ticker, asset_category="ST
                 content=r["content"], verify_count=max(0, r["verify_count"] - 1), status="active"
             )
             if not save_res.get("ok"):
-                write_errors.append(f"L3扣分更新失敗({r['id']}): {save_res.get('error', '')}")
-
-    new_l3 = str(ai_res.get("new_l3_rule") or "").strip()
+                write_errors.append(f"L3扣分更新失敗({r['id']})")
+    new_l3 = str(ai_res.get("new_l3_rule") or "").strip()[:2000]
     if new_l3:
         save_res = save_quant_rule(
             q_gas_get, q_gas_post,
@@ -916,22 +1025,66 @@ def run_post_market_reflection(q_gas_get, q_gas_post, ticker, asset_category="ST
             content=new_l3, verify_count=0, status="active"
         )
         if not save_res.get("ok"):
-            write_errors.append(f"新增L3規則失敗: {save_res.get('error', '')}")
+            write_errors.append("新增L3規則失敗")
+    return write_errors
+
+def _persist_post_reflection(q_gas_get, q_gas_post, ctx, ai_res, engine):
+    tk, today_et, quote, target_row = ctx["ticker"], ctx["today_et"], ctx["quote"], ctx["target_row"]
+    driver_tag = "新聞催化" if "新聞" in str(ai_res.get("driver") or "") else "技術面"
+    actual_str = quote["change_pct_str"]
+    upd_data = {
+        "Post_Actual_Pct": f"'{actual_str}",
+        "Post_Analysis": f"[收市 ${quote['price']}] [{driver_tag}] {ai_res.get('post_analysis','')}",
+        "Reflection_Lesson": ai_res.get("lesson", ""),
+        "Updated_At": get_hkt_time_str(),
+        "Status": "POST_DONE",
+        # Tail column: post engine never overwrites Engine (A) / Engine_B.
+        "Engine_Post": engine,
+    }
+    log_id = str(target_row.get("Log_ID") or "").strip() if target_row else ""
+    if not log_id:
+        log_id = str(uuid.uuid4())
+        upd_data["Log_ID"] = log_id
+    try:
+        if target_row and int(target_row.get("_row") or 0) >= 2:
+            _gas_post_checked(q_gas_post, {"sheet": "Stock_Logs", "action": "update", "row": int(target_row["_row"]), "data": upd_data})
+        else:
+            upd_data.update({"Date": today_et, "Ticker": tk, "Log_ID": log_id})
+            _gas_post_checked(q_gas_post, {"sheet": "Stock_Logs", "action": "append", "data": upd_data})
+    except RuntimeError as e:
+        return {"ok": False, "ticker": tk, "error": str(e)}
+
+    write_errors = _apply_l3_updates(q_gas_get, q_gas_post, ctx, ai_res)
 
     # 30D auto-settlement for this ticker; failure must not fail reflection.
     try:
         settlement = settle_due_30d(q_gas_get, q_gas_post, ticker=tk)
     except Exception as e:
-        settlement = {"settled": [], "skipped": [], "errors": [{"ticker": tk, "error": str(e)[:120]}]}
+        print(f"[quant] post settle failed {tk}: {type(e).__name__}", flush=True)
+        settlement = {"settled": [], "skipped": [], "errors": [{"ticker": tk, "error": "結算失敗，請稍後再試"}]}
 
     result = {
         "ok": not write_errors, "ticker": tk, "close_price": quote["price"],
         "actual_pct": actual_str, "driver": driver_tag, "reflection": ai_res,
-        "log_id": log_id, "engine": engine, "settlement_30d": settlement
+        "log_id": log_id, "engine": engine, "engine_post": engine,
+        "settlement_30d": settlement
     }
     if write_errors:
         result["error"] = "; ".join(write_errors)
     return result
+
+def run_post_market_reflection(q_gas_get, q_gas_post, ticker, asset_category="STOCK"):
+    today_et = get_et_date_str()
+    tk = str(ticker or "").strip().upper()
+    if not tk:
+        return {"ok": False, "ticker": tk, "error": "Empty ticker"}
+    ctx, early = _post_fetch_context(q_gas_get, tk, today_et)
+    if early is not None:
+        return early
+    ai_res, engine, err = _call_post_reflection(_build_post_prompt(ctx))
+    if err:
+        return {"ok": False, "ticker": tk, "error": err}
+    return _persist_post_reflection(q_gas_get, q_gas_post, ctx, ai_res, engine)
 
 def run_quant_cron(q_gas_get, q_gas_post, mode="pre"):
     if mode not in ("pre", "post", "settle"):
@@ -941,14 +1094,22 @@ def run_quant_cron(q_gas_get, q_gas_post, mode="pre"):
         try:
             results.append({"settlement_30d": settle_due_30d(q_gas_get, q_gas_post)})
         except Exception as e:
+            print(f"[quant] cron settle failed: {type(e).__name__}: {e}", flush=True)
             results.append({"settlement_30d": {"settled": [], "skipped": [],
-                                               "errors": [{"error": str(e)[:120]}]}})
+                                               "errors": [{"error": "結算失敗，請稍後再試"}]}})
         return {"ok": True, "mode": mode, "count": len(results), "details": results}
+    # Weekend (ET): scheduled pre/post do nothing at all (incl. calendar
+    # sync). Per-ticker guards in pre/post also cover weekday holidays.
+    today_et = get_et_date_str()
+    if datetime.strptime(today_et, "%Y-%m-%d").date().weekday() >= 5:
+        return {"ok": True, "mode": mode, "skipped": True, "reason": "weekend_et",
+                "date": today_et, "count": 0, "details": []}
     if mode == "pre":
         try:
             results.append({"calendar_sync": sync_online_calendar_engine(q_gas_get, q_gas_post, trigger_label="開市前自動排程")})
         except Exception as e:
-            results.append({"calendar_sync": {"ok": False, "error": str(e)}})
+            print(f"[quant] cron calendar sync failed: {type(e).__name__}: {e}", flush=True)
+            results.append({"calendar_sync": {"ok": False, "error": "日曆同步失敗，請稍後再試"}})
     for w in (q_gas_get("Watchlist") or []):
         tk = str(w.get("Ticker") or "").strip().upper()
         if tk:
@@ -957,13 +1118,15 @@ def run_quant_cron(q_gas_get, q_gas_post, mode="pre"):
             try:
                 results.append(fn(q_gas_get, q_gas_post, tk, asset_category=cat))
             except Exception as e:
-                results.append({"ok": False, "ticker": tk, "error": str(e)})
+                print(f"[quant] cron {mode} failed {tk}: {type(e).__name__}: {e}", flush=True)
+                results.append({"ok": False, "ticker": tk, "error": "執行失敗，請稍後再試"})
     if mode == "post":
         # Settle all due 30D rows (incl. tickers no longer on watchlist).
         try:
             results.append({"settlement_30d": settle_due_30d(q_gas_get, q_gas_post)})
         except Exception as e:
+            print(f"[quant] cron post settle failed: {type(e).__name__}: {e}", flush=True)
             results.append({"settlement_30d": {"settled": [], "skipped": [],
-                                               "errors": [{"error": str(e)[:120]}]}})
+                                               "errors": [{"error": "結算失敗，請稍後再試"}]}})
     return {"ok": True, "mode": mode, "count": len(results), "details": results}
 # === END: quant_engine.py (第 4 段 - 收市覆盤：8小時突發新聞、判定[新聞催化]/[技術面]與L3驗證次數累加) ===

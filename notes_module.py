@@ -1,530 +1,682 @@
-# === START: notes_module.py (第 1 段 - 共用主題筆記後端讀取、同名去重、改名、編輯與刪除引擎) ===
-import time
+# notes_module.py — conversation收藏 (saved conversations) + legacy notes.
+#
+# Sheet layout (legacy positional columns, never moved):
+#   [id, title, pinned, gemini_url/link, content(lines)]
+# New收藏 entries reuse those columns: id=NOTE-xxxx record_id, title,
+# pinned (optional), link (https only), summary (stored in content column).
+# Extra fields are tail token cells so old sheets / extra columns survive:
+#   "hub:note:tags=<urlencoded,comma,list>", "hub:note:date=YYYY-MM-DD",
+#   "hub:note:kind=entry"
+# Old rows surface as entries too: title=topic, summary=lines joined,
+# link=gemini_url when https. Entries are individual — same-title rows are
+# NEVER merged (that merge was the source of cross-row delete data loss).
+# Patch-only writes preserve every untouched cell.
+import datetime
+import re
+from urllib.parse import quote, unquote, urlsplit, parse_qsl, urlencode
+
 from shared_core import get_hk_date_str
+from hub_common import new_record_id, validate_delete, gas_ok
+
+_ACTIONS = (
+    "add_entry", "edit_entry", "delete_entry", "search",
+    # legacy topic actions, kept working on individual rows:
+    "create_topic", "rename_topic", "delete_topic", "save_meta",
+    "add_line", "edit_line", "delete_line",
+)
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_LINE_DATE_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2})\]")
+
+
+def _err(msg, status=400):
+    return {"ok": False, "error": msg, "status": status}
+
 
 def _split_lines(raw_text):
     if not raw_text:
         return []
     return [line.strip() for line in str(raw_text).splitlines() if line.strip()]
 
+
+def _cell(row, idx):
+    if not isinstance(row, (list, tuple)) or idx >= len(row):
+        return ""
+    return str(row[idx] if row[idx] is not None else "").strip()
+
+
+def _token(row, key):
+    prefix = f"hub:note:{key}="
+    for cell in row or []:
+        s = str(cell).strip()
+        if s.startswith(prefix):
+            return unquote(s[len(prefix):].strip())
+    return ""
+
+
+def _set_token(row, key, value):
+    prefix = f"hub:note:{key}="
+    for i, cell in enumerate(row):
+        if str(cell).strip().startswith(prefix):
+            row[i] = prefix + quote(str(value), safe="")
+            return row
+    row.append(prefix + quote(str(value), safe=""))
+    return row
+
+
+def _safe_https(url):
+    s = str(url or "").strip()
+    return s if s.lower().startswith("https://") and len(s) > 8 else ""
+
+
+def _normalize_url(url):
+    """For dedupe: lower scheme/host, drop fragment + tracking params,
+    sort query, strip trailing slash."""
+    s = _safe_https(url)
+    if not s:
+        return ""
+    try:
+        parts = urlsplit(s)
+    except ValueError:
+        return s.lower()
+    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+             if not k.lower().startswith("utm_") and k.lower() not in ("fbclid", "gclid")]
+    query.sort()
+    path = parts.path.rstrip("/") or "/"
+    return (f"{parts.scheme.lower()}://{parts.netloc.lower()}{path}"
+            + (f"?{urlencode(query)}" if query else ""))
+
+
+def _clean_tags(value):
+    if isinstance(value, list):
+        raw = value
+    else:
+        raw = re.split(r"[,，、]", str(value or ""))
+    tags = []
+    for t in raw:
+        t = str(t).strip()[:50]
+        if t and t not in tags:
+            tags.append(t)
+    return tags[:20]
+
+
+def _entry_from_row(row, idx, sheet_name):
+    nid = _cell(row, 0)
+    title = _cell(row, 1)
+    pinned = _cell(row, 2)
+    link = _safe_https(_cell(row, 3))
+    lines = _split_lines(_cell(row, 4))
+    tags = _clean_tags(_token(row, "tags"))
+    date = _token(row, "date")
+    if not _DATE_RE.match(date or ""):
+        date = ""
+        for line in lines:
+            m = _LINE_DATE_RE.match(line)
+            if m:
+                date = m.group(1)
+                break
+    return {
+        "row_id": f"{sheet_name}:{idx}",
+        "id": nid or f"note_{idx}",
+        "raw_id": nid,
+        "record_id": nid,
+        "title": title or "未命名主題",
+        "link": link,
+        "gemini_url": link,
+        "summary": "\n".join(lines),
+        "lines": lines,
+        "pinned": pinned,
+        "tags": tags,
+        "date": date,
+        "is_entry": _token(row, "kind") == "entry",
+    }
+
+
 def parse_notes_sheet(values, sheet_name="notes"):
+    """Every row is its own entry; no same-title merge. Handles sheets
+    with only the old 5 columns and rows with tail token cells."""
     notes = []
-    seen_titles = {}
     if not values or not isinstance(values, list) or len(values) < 2:
         return notes
-
     for idx, row in enumerate(values[1:], start=2):
-        if not isinstance(row, list):
+        if not isinstance(row, (list, tuple)):
             continue
-        nid = str(row[0]).strip() if len(row) > 0 else ""
-        title = str(row[1]).strip() if len(row) > 1 else ""
-        pinned = str(row[2]).strip() if len(row) > 2 else ""
-        gem_url = str(row[3]).strip() if len(row) > 3 else ""
-        raw_content = str(row[4]).strip() if len(row) > 4 else ""
-
-        if not title and not nid:
+        if not _cell(row, 0) and not _cell(row, 1) and not _cell(row, 4):
             continue
-
-        clean_title = title or "未命名主題"
-        lines = _split_lines(raw_content)
-
-        if clean_title in seen_titles:
-            existing = seen_titles[clean_title]
-            if pinned and not existing["pinned"]:
-                existing["pinned"] = pinned
-            if gem_url and not existing["gemini_url"]:
-                existing["gemini_url"] = gem_url
-            for l in lines:
-                if l not in existing["lines"]:
-                    existing["lines"].append(l)
-            continue
-
-        obj = {
-            "row_id": f"{sheet_name}:{idx}",
-            "id": f"row_{idx}_{nid}" if nid else f"note_{idx}",
-            "raw_id": nid,
-            "title": clean_title,
-            "pinned": pinned,
-            "gemini_url": gem_url,
-            "lines": lines
-        }
-        seen_titles[clean_title] = obj
-        notes.append(obj)
+        notes.append(_entry_from_row(list(row), idx, sheet_name))
     return notes
 
-def _find_note_row(gas_client, sheet_name, row_id, note_id):
-    values = gas_client.read_sheet(sheet_name, use_cache=False)
-    if not values or len(values) < 2:
-        return None, None, values
-    target_idx = None
-    if row_id and ":" in str(row_id):
+
+def filter_entries(entries, query="", tag=""):
+    """Keyword (title/summary/tags/link) + exact tag filter. Mirrored by
+    the client-side filter in NOTES_JS_LOGIC."""
+    q = str(query or "").strip().lower()
+    tag = str(tag or "").strip()
+    out = []
+    for e in entries or []:
+        if tag and tag not in (e.get("tags") or []):
+            continue
+        if q:
+            hay = " ".join([
+                str(e.get("title") or ""), str(e.get("summary") or ""),
+                str(e.get("pinned") or ""), str(e.get("link") or ""),
+                " ".join(e.get("tags") or []),
+            ]).lower()
+            if q not in hay:
+                continue
+        out.append(e)
+    return out
+
+
+# ------------------------------------------------------------------ actions
+def _read_values(gas_client, sheet_name):
+    try:
+        result = gas_client.read_sheet_result(sheet_name, use_cache=False)
+    except Exception:
+        return None, "讀取收藏失敗，請稍後再試"
+    if not isinstance(result, dict) or not result.get("ok"):
+        return None, "讀取收藏失敗，請稍後再試"
+    rows = result.get("rows") or []
+    return [list(r) if isinstance(r, (list, tuple)) else r for r in rows], None
+
+
+def _post(gas_client, payload, fail_msg="儲存失敗，請稍後再試"):
+    try:
+        res = gas_client.post_json(payload)
+    except Exception:
+        return None, fail_msg
+    if not gas_ok(res):
+        return None, fail_msg
+    return res, None
+
+
+def _resolve_row(values, sheet_name, body):
+    """(row_index, error). record_id/id (col 0) first; supplied-but-unknown
+    ID is an error, never a row fallback. row_id must name this sheet."""
+    record_id = str(body.get("record_id") or "").strip()
+    legacy_id = str(body.get("id") or "").strip()
+    row_id = str(body.get("row_id") or "").strip()
+    wanted = record_id or legacy_id
+    if wanted.startswith("temp:") or row_id.startswith("temp:"):
+        return None, "紀錄尚未同步完成，請稍候再試"
+    if wanted:
+        for idx, row in enumerate(values[1:], start=2):
+            if isinstance(row, list) and _cell(row, 0) == wanted:
+                return idx, None
+        # Legacy frontend id form "row_<idx>_<nid>".
+        for idx, row in enumerate(values[1:], start=2):
+            if isinstance(row, list):
+                nid = _cell(row, 0)
+                if nid and wanted.endswith(f"_{nid}"):
+                    return idx, None
+        return None, "找不到該紀錄"
+    if ":" in row_id:
+        sheet, _, idx_str = row_id.partition(":")
+        if sheet.strip() != sheet_name:
+            return None, "找不到該紀錄"
         try:
-            target_idx = int(str(row_id).split(":", 1)[1])
-        except Exception:
-            target_idx = None
-    if target_idx and 2 <= target_idx <= len(values):
-        return target_idx, list(values[target_idx - 1]), values
-    clean_nid = str(note_id or "").strip()
-    for idx, row in enumerate(values[1:], start=2):
-        if row:
-            r0 = str(row[0]).strip()
-            if r0 and (r0 == clean_nid or clean_nid.endswith(f"_{r0}")):
-                return idx, list(row), values
-    return None, None, values
+            idx = int(idx_str)
+        except ValueError:
+            return None, "找不到該紀錄"
+        if 2 <= idx <= len(values):
+            return idx, None
+    return None, "找不到該紀錄"
 
-def _clear_sheet_cache(gas_client, sheet_name):
-    if hasattr(gas_client, "cache") and isinstance(gas_client.cache, dict):
-        gas_client.cache.pop(sheet_name, None)
 
-def handle_notes_action(gas_client, sheet_name, body):
-    sub = str(body.get("sub_action") or "").strip()
-
-    if sub == "create_topic":
+def _validate_entry_fields(body, require_title=False):
+    out = {}
+    if require_title or "title" in body:
         title = str(body.get("title") or "").strip()
         if not title:
-            return {"ok": False, "error": "主題名稱不能為空"}
-        nid = f"note_{int(time.time() * 1000)}"
-        row = [nid, title, "", "", ""]
-        res = gas_client.post_json({"sheet": sheet_name, "action": "append", "rows": [row]})
-        _clear_sheet_cache(gas_client, sheet_name)
-        return {"ok": True, "id": nid, "res": res}
+            return None, "標題不能為空"
+        if len(title) > 200:
+            return None, "標題太長"
+        out["title"] = title
+    if "link" in body or "gemini_url" in body or "url" in body:
+        link = str(body.get("link") or body.get("gemini_url")
+                   or body.get("url") or "").strip()
+        if link and not _safe_https(link):
+            return None, "連結必須為 https:// 開頭"
+        if len(link) > 2000:
+            return None, "連結太長"
+        out["link"] = link
+    if "summary" in body:
+        summary = str(body.get("summary") or "").strip()
+        if len(summary) > 5000:
+            return None, "摘要太長"
+        out["summary"] = summary
+    if "pinned" in body:
+        pinned = str(body.get("pinned") or "").strip()
+        if len(pinned) > 5000:
+            return None, "置頂內容太長"
+        out["pinned"] = pinned
+    if "tags" in body:
+        out["tags"] = _clean_tags(body.get("tags"))
+    if "date" in body:
+        date = str(body.get("date") or "").strip()
+        if date and not _DATE_RE.match(date):
+            return None, "日期格式應為 YYYY-MM-DD"
+        out["date"] = date
+    return out, None
 
-    row_index, cur, all_values = _find_note_row(gas_client, sheet_name, body.get("row_id"), body.get("id"))
-    if not row_index or cur is None:
-        return {"ok": False, "error": "找不到該主題筆記"}
 
-    while len(cur) < 5:
-        cur.append("")
-    topic_title = str(cur[1]).strip()
+def _find_duplicate(values, link, exclude_idx=None):
+    norm = _normalize_url(link)
+    if not norm:
+        return None
+    for idx, row in enumerate(values[1:], start=2):
+        if idx == exclude_idx or not isinstance(row, list):
+            continue
+        if _normalize_url(_cell(row, 3)) == norm:
+            return idx, row
+    return None
 
-    if sub == "delete_topic":
-        res = gas_client.post_json({
-            "sheet": sheet_name,
-            "action": "delete",
-            "row_index": row_index
-        })
-        _clear_sheet_cache(gas_client, sheet_name)
-        if isinstance(res, dict) and res.get("ok") is False:
-            return {"ok": False, "error": res.get("error", "刪除主題失敗")}
-        return {"ok": True, "res": res}
 
-    if sub == "delete_line":
-        line_idx = int(body.get("line_index", -1))
-        target_text = str(body.get("line_text") or "").strip()
-        lines = _split_lines(cur[4])
+def _apply_entry_fields(row, clean):
+    while len(row) < 5:
+        row.append("")
+    if "title" in clean:
+        row[1] = clean["title"]
+    if "pinned" in clean:
+        row[2] = clean["pinned"]
+    if "link" in clean:
+        row[3] = clean["link"]
+    if "summary" in clean:
+        row[4] = clean["summary"]
+    if "tags" in clean:
+        _set_token(row, "tags", ",".join(clean["tags"]))
+    if "date" in clean:
+        _set_token(row, "date", clean["date"])
+    return row
 
-        # 1. 優先在主列比對內容或索引
-        if target_text and target_text in lines:
-            lines.remove(target_text)
-            cur[4] = "\n".join(lines)
-        elif 0 <= line_idx < len(lines) and not target_text:
-            lines.pop(line_idx)
-            cur[4] = "\n".join(lines)
-        else:
-            # 2. 若因同名主題合併而不在主列，跨列搜尋所有同標題的列並刪除
-            found_other = False
-            if all_values and topic_title:
-                for idx, r in enumerate(all_values[1:], start=2):
-                    if idx == row_index or not isinstance(r, list):
-                        continue
-                    r_title = str(r[1]).strip() if len(r) > 1 else ""
-                    if r_title == topic_title:
-                        r_copy = list(r)
-                        while len(r_copy) < 5:
-                            r_copy.append("")
-                        r_lines = _split_lines(r_copy[4])
-                        if target_text and target_text in r_lines:
-                            r_lines.remove(target_text)
-                            r_copy[4] = "\n".join(r_lines)
-                            res = gas_client.post_json({
-                                "sheet": sheet_name,
-                                "action": "update",
-                                "row_index": idx,
-                                "row": r_copy[:5]
-                            })
-                            _clear_sheet_cache(gas_client, sheet_name)
-                            return {"ok": True, "res": res}
-            # 3. 最後保底：若內容有空白差異，改用模糊比對或直接按索引刪除
-            norm_target = "".join(target_text.split())
-            matched_i = next((i for i, l in enumerate(lines) if "".join(l.split()) == norm_target), -1)
-            if matched_i >= 0:
-                lines.pop(matched_i)
-                cur[4] = "\n".join(lines)
-            elif 0 <= line_idx < len(lines):
-                lines.pop(line_idx)
-                cur[4] = "\n".join(lines)
-            else:
-                return {"ok": False, "error": "找不到要刪除的筆記紀錄"}
 
-    elif sub == "rename_topic":
-        new_title = str(body.get("title") or "").strip()
-        if not new_title:
-            return {"ok": False, "error": "主題名稱不能為空"}
-        cur[1] = new_title
-    elif sub == "save_meta":
-        cur[2] = str(body.get("pinned") or "").strip()
-        cur[3] = str(body.get("gemini_url") or "").strip()
-    elif sub == "add_line":
+def _action_add_entry(gas_client, sheet_name, values, body):
+    clean, err = _validate_entry_fields(body, require_title=True)
+    if err:
+        return _err(err)
+    dup = _find_duplicate(values, clean.get("link", ""))
+    if dup:
+        idx, row = dup
+        return {"ok": False, "duplicate": True, "status": 409,
+                "error": "呢條連結已經收藏咗",
+                "existing": {"record_id": _cell(row, 0),
+                             "title": _cell(row, 1),
+                             "row_id": f"{sheet_name}:{idx}"}}
+    rid = new_record_id("NOTE")
+    width = max(len(values[0]) if values else 0, 5)
+    row = [""] * width
+    row[0] = rid
+    clean.setdefault("date", get_hk_date_str())
+    _apply_entry_fields(row, clean)
+    _set_token(row, "kind", "entry")
+    _res, perr = _post(gas_client, {
+        "sheet": sheet_name, "action": "append", "rows": [row],
+    }, "收藏失敗，請稍後再試")
+    if perr:
+        return _err(perr, 502)
+    return {"ok": True, "record_id": rid, "id": rid}
+
+
+def _action_edit_entry(gas_client, sheet_name, values, body):
+    clean, err = _validate_entry_fields(body)
+    if err:
+        return _err(err)
+    if not clean:
+        return _err("沒有要更新的內容")
+    idx, rerr = _resolve_row(values, sheet_name, body)
+    if rerr:
+        return _err(rerr, 404)
+    if clean.get("link"):
+        dup = _find_duplicate(values, clean["link"], exclude_idx=idx)
+        if dup:
+            return {"ok": False, "duplicate": True, "status": 409,
+                    "error": "呢條連結已經收藏咗"}
+    row = _apply_entry_fields(list(values[idx - 1]), clean)
+    _res, perr = _post(gas_client, {
+        "sheet": sheet_name, "action": "update", "row_index": idx, "row": row,
+    }, "更新失敗，請稍後再試")
+    if perr:
+        return _err(perr, 502)
+    return {"ok": True, "record_id": _cell(row, 0)}
+
+
+def _action_delete_entry(gas_client, sheet_name, values, body):
+    idx, err = _resolve_row(values, sheet_name, body)
+    if err:
+        return _err(err, 404)
+    verr = validate_delete(sheet_name, idx, {sheet_name}, len(values))
+    if verr:
+        return _err(verr)
+    _res, perr = _post(gas_client, {
+        "sheet": sheet_name, "action": "delete", "row_index": idx,
+    }, "刪除失敗，請稍後再試")
+    if perr:
+        return _err(perr, 502)
+    return {"ok": True}
+
+
+def _action_legacy_line(gas_client, sheet_name, values, body, sub):
+    """add_line / edit_line / delete_line on ONE row only. delete_line
+    with line_text requires an exact match in that row — no index
+    fallback, no cross-row search, so nothing else can be deleted."""
+    idx, err = _resolve_row(values, sheet_name, body)
+    if err:
+        return _err(err, 404)
+    row = list(values[idx - 1])
+    while len(row) < 5:
+        row.append("")
+    lines = _split_lines(row[4])
+    if sub == "add_line":
         text = str(body.get("text") or "").strip().replace("\n", " ")
-        if not text:
-            return {"ok": False, "error": "筆記內容不能為空"}
+        if not text or len(text) > 1000:
+            return _err("筆記內容不能為空或太長")
         date_prefix = str(body.get("client_date") or get_hk_date_str()).strip()
-        new_entry = f"[{date_prefix}] {text}"
-        lines = _split_lines(cur[4])
-        lines.insert(0, new_entry)
-        cur[4] = "\n".join(lines)
+        if not _DATE_RE.match(date_prefix):
+            date_prefix = get_hk_date_str()
+        lines.insert(0, f"[{date_prefix}] {text}")
     elif sub == "edit_line":
-        line_idx = int(body.get("line_index", -1))
         new_line = str(body.get("new_line") or "").strip().replace("\n", " ")
-        if not new_line:
-            return {"ok": False, "error": "筆記內容不能為空"}
-        lines = _split_lines(cur[4])
-        if 0 <= line_idx < len(lines):
-            lines[line_idx] = new_line
-            cur[4] = "\n".join(lines)
+        if not new_line or len(new_line) > 1000:
+            return _err("筆記內容不能為空或太長")
+        try:
+            line_idx = int(body.get("line_index", -1))
+        except (TypeError, ValueError):
+            return _err("找不到該條筆記", 404)
+        if not (0 <= line_idx < len(lines)):
+            return _err("找不到該條筆記", 404)
+        lines[line_idx] = new_line
+    else:  # delete_line
+        target_text = str(body.get("line_text") or "").strip()
+        if target_text:
+            if target_text not in lines:
+                return _err("找不到要刪除的筆記紀錄", 404)
+            lines.remove(target_text)
         else:
-            return {"ok": False, "error": "找不到該條筆記"}
-    else:
-        return {"ok": False, "error": "未知操作"}
-
-    res = gas_client.post_json({
-        "sheet": sheet_name,
-        "action": "update",
-        "row_index": row_index,
-        "row": cur[:5]
-    })
-    _clear_sheet_cache(gas_client, sheet_name)
-    if isinstance(res, dict) and res.get("ok") is False:
-        return {"ok": False, "error": res.get("error", "GAS 更新失敗")}
-    return {"ok": True, "res": res}
-# === END: notes_module.py (第 1 段 - 共用主題筆記後端讀取、同名去重、改名、編輯與刪除引擎) ===
-
+            try:
+                line_idx = int(body.get("line_index", -1))
+            except (TypeError, ValueError):
+                return _err("找不到要刪除的筆記紀錄", 404)
+            if not (0 <= line_idx < len(lines)):
+                return _err("找不到要刪除的筆記紀錄", 404)
+            lines.pop(line_idx)
+    row[4] = "\n".join(lines)
+    _res, perr = _post(gas_client, {
+        "sheet": sheet_name, "action": "update", "row_index": idx, "row": row,
+    }, "更新失敗，請稍後再試")
+    if perr:
+        return _err(perr, 502)
+    return {"ok": True}
 
 
+def handle_notes_action(gas_client, sheet_name, body):
+    if not isinstance(body, dict):
+        return _err("請求格式無效")
+    sub = str(body.get("sub_action") or "").strip()
+    if sub not in _ACTIONS:
+        return _err("未知操作")
+    values, rerr = _read_values(gas_client, sheet_name)
+    if rerr:
+        return _err(rerr, 502)
+    if not values:
+        values = [["id", "title", "pinned", "gemini_url", "content"]]
 
-# === START: notes_module.py (第 2 段 - 共用主題筆記分頁膠囊版 HTML 與編輯彈窗) ===
-NOTES_HTML_CARD = r'''<div id="editNoteLineMask" class="modal-mask hidden">
-  <div class="modal-box" style="max-width:440px;">
-    <div style="font-size:16px;font-weight:800;margin-bottom:10px;">✏️ 修改筆記紀錄</div>
-    <input type="hidden" id="editNoteLineIdx">
+    if sub == "search":
+        entries = filter_entries(parse_notes_sheet(values, sheet_name),
+                                 body.get("q") or body.get("query") or "",
+                                 body.get("tag") or "")
+        return {"ok": True, "entries": entries, "count": len(entries)}
+    if sub == "add_entry":
+        return _action_add_entry(gas_client, sheet_name, values, body)
+    if sub == "edit_entry":
+        return _action_edit_entry(gas_client, sheet_name, values, body)
+    if sub in ("delete_entry", "delete_topic"):
+        return _action_delete_entry(gas_client, sheet_name, values, body)
+    if sub == "create_topic":
+        title = str(body.get("title") or "").strip()
+        if not title or len(title) > 200:
+            return _err("主題名稱不能為空或太長")
+        return _action_add_entry(gas_client, sheet_name, values,
+                                 {"title": title})
+    if sub == "rename_topic":
+        title = str(body.get("title") or "").strip()
+        if not title or len(title) > 200:
+            return _err("主題名稱不能為空或太長")
+        return _action_edit_entry(gas_client, sheet_name, values,
+                                  {**body, "title": title})
+    if sub == "save_meta":
+        clean_body = {**body}
+        # Legacy save_meta sent gemini_url; validate https when non-empty.
+        return _action_edit_entry(gas_client, sheet_name, values, clean_body)
+    return _action_legacy_line(gas_client, sheet_name, values, body, sub)
+
+
+# ------------------------------------------------------------------ HTML
+NOTES_HTML_CARD = r'''<div id="editNoteMask" class="modal-mask hidden">
+  <div class="modal-box" style="max-width:460px;">
+    <div style="font-size:16px;font-weight:800;margin-bottom:10px;">✏️ 修改收藏</div>
+    <input type="hidden" id="editNoteRecordId">
+    <input type="hidden" id="editNoteRowId">
     <div style="margin-bottom:8px;">
-      <div class="muted" style="font-size:11px;margin-bottom:3px;font-weight:600;">筆記內容（含日期標籤）</div>
-      <textarea id="editNoteLineInput" oninput="autoGrowNoteBox(this)" style="min-height:80px;overflow-y:hidden;line-height:1.55;"></textarea>
+      <div class="muted" style="font-size:11px;margin-bottom:3px;font-weight:600;">標題</div>
+      <input type="text" id="editNoteTitle" maxlength="200" placeholder="對話標題">
+    </div>
+    <div style="margin-bottom:8px;">
+      <div class="muted" style="font-size:11px;margin-bottom:3px;font-weight:600;">連結（https）</div>
+      <input type="text" id="editNoteLink" placeholder="https://...">
+    </div>
+    <div style="margin-bottom:8px;">
+      <div class="muted" style="font-size:11px;margin-bottom:3px;font-weight:600;">摘要</div>
+      <textarea id="editNoteSummary" style="min-height:80px;line-height:1.55;" placeholder="呢段對話講咩、結論係咩"></textarea>
+    </div>
+    <div style="margin-bottom:8px;">
+      <div class="muted" style="font-size:11px;margin-bottom:3px;font-weight:600;">標籤（逗號分隔）</div>
+      <input type="text" id="editNoteTags" placeholder="例如：投資, Gemini">
     </div>
     <div class="row" style="margin-top:12px;margin-bottom:0;justify-content:flex-end;gap:8px;">
-      <button class="btn btn-sub btn-sm" onclick="closeEditNoteLineModal()">取消</button>
-      <button class="btn btn-sm" style="background:var(--success);" onclick="saveEditedNoteLine()">儲存修改</button>
+      <button class="btn btn-sub btn-sm" onclick="closeEditNoteModal()">取消</button>
+      <button class="btn btn-sm" style="background:var(--success);" onclick="saveEditedNote()">儲存修改</button>
     </div>
   </div>
 </div>
 
 <div class="card">
   <div class="card-title">
-    <span>📂 主題筆記</span>
-    <button class="btn btn-sub btn-sm" style="padding:3px 8px;font-size:11px;" onclick="createNoteTopic()">+ 新主題</button>
+    <span>🔖 對話收藏</span>
+    <span class="muted" id="noteCount"></span>
   </div>
-  <div class="pill-group" id="noteTopicTabs" style="margin-bottom:10px;"></div>
-  <div id="noteActiveBody"><div class="muted">載入中...</div></div>
+  <div class="row">
+    <input type="text" id="noteSearch" placeholder="搜尋標題 / 摘要 / 標籤..." oninput="renderNotes()">
+    <select id="noteTagFilter" style="max-width:150px;" onchange="renderNotes()"><option value="">全部標籤</option></select>
+  </div>
+  <div style="border:1px dashed var(--border);border-radius:10px;padding:10px;margin:10px 0;">
+    <div class="row">
+      <input type="text" id="noteNewTitle" maxlength="200" placeholder="新收藏標題">
+      <input type="text" id="noteNewLink" placeholder="https:// 對話連結">
+    </div>
+    <div class="row">
+      <input type="text" id="noteNewSummary" placeholder="摘要（選填）">
+      <input type="text" id="noteNewTags" style="max-width:180px;" placeholder="標籤，逗號分隔">
+      <button class="btn" id="noteAddBtn" style="width:auto;white-space:nowrap;" onclick="addNoteEntry()">收藏</button>
+    </div>
+  </div>
+  <div id="noteList"><div class="muted">載入中...</div></div>
 </div>'''
-# === END: notes_module.py (第 2 段 - 共用主題筆記分頁膠囊版 HTML 與編輯彈窗) ===
 
+# ------------------------------------------------------------------ JS
+_ESCAPE_GUARD_JS = r'''
+if (typeof escapeHtml === "undefined") {
+  var escapeHtml = function (v) { return String(v == null ? "" : v).replace(/[&<>"']/g, function (c) { return {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]; }); };
+}
+if (typeof escapeAttr === "undefined") { var escapeAttr = function (v) { return escapeHtml(v); }; }
+if (typeof safeUrl === "undefined") { var safeUrl = function (v) { var s = String(v || "").trim(); return /^https:\/\//i.test(s) ? s : ""; }; }
+function _jsArg(v) { return escapeAttr(JSON.stringify(String(v == null ? "" : v))); }
+'''
 
-# === START: notes_module.py (第 3 段 - 主題改名、刪除主題、複製與筆記增刪改前端 JS) ===
-NOTES_JS_LOGIC = r'''
-let ACTIVE_NOTE_ID = "";
+NOTES_JS_LOGIC = _ESCAPE_GUARD_JS + r'''
+let NOTE_BUSY = false;
 
-function autoGrowNoteBox(el) {
-  if (!el) return;
-  el.style.height = "auto";
-  el.style.height = (el.scrollHeight + 2) + "px";
+function filterNoteEntries(entries, query, tag) {
+  const q = String(query || "").trim().toLowerCase();
+  const wantedTag = String(tag || "").trim();
+  return (entries || []).filter(e => {
+    if (wantedTag && !(e.tags || []).includes(wantedTag)) return false;
+    if (!q) return true;
+    const hay = [e.title || "", e.summary || "", e.pinned || "", e.link || e.gemini_url || "", (e.tags || []).join(" ")].join(" ").toLowerCase();
+    return hay.includes(q);
+  });
 }
 
-function selectNoteTopic(nid) {
-  ACTIVE_NOTE_ID = nid;
-  renderNotes();
-}
-
-function _copyTextSafe(txt, msg) {
-  if (!txt) return alert("目前沒有可複製的內容");
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(txt).then(() => setSync(msg || "已複製")).catch(() => {
-      prompt("請手動複製以下內容：", txt);
-    });
-  } else {
-    prompt("請手動複製以下內容：", txt);
+async function _notePost(payload) {
+  const res = await fetch(BASE_PATH + "/api/notes", {
+    method: "POST", headers: apiHeaders(), body: JSON.stringify(payload)
+  });
+  const out = await res.json().catch(() => ({ ok: false, error: "伺服器回應無效" }));
+  if (!res.ok || !out.ok) {
+    const err = new Error(out.error || "操作失敗");
+    err.duplicate = Boolean(out.duplicate);
+    err.existing = out.existing || null;
+    throw err;
   }
+  return out;
 }
 
-async function createNoteTopic() {
-  const title = prompt("請輸入新筆記主題名稱（例如：投資策略、公司制度、旅遊）：");
-  if (!title || !title.trim()) return;
-  setSync("建立主題...");
-  const res = await fetch(BASE_PATH + "/api/notes", {
-    method: "POST",
-    headers: apiHeaders(),
-    body: JSON.stringify({ sub_action: "create_topic", title: title.trim() })
-  });
-  const out = await res.json();
-  if (out.id) ACTIVE_NOTE_ID = out.id;
-  await loadDash(true);
+function _noteFind(recordId, rowId) {
+  return (DASH_DATA.notes || []).find(x =>
+    (recordId && x.record_id === recordId) || (rowId && x.row_id === rowId));
 }
 
-async function renameCurrentTopic() {
-  const n = (DASH_DATA.notes || []).find(x => x.id === ACTIVE_NOTE_ID);
-  if (!n) return;
-  const nextTitle = prompt("請輸入新的主題名稱：", n.title || "");
-  if (!nextTitle || !nextTitle.trim() || nextTitle.trim() === n.title) return;
-  n.title = nextTitle.trim();
-  renderNotes();
-  setSync("更新主題名...");
-  const res = await fetch(BASE_PATH + "/api/notes", {
-    method: "POST",
-    headers: apiHeaders(),
-    body: JSON.stringify({ sub_action: "rename_topic", row_id: n.row_id, id: n.id, title: nextTitle.trim() })
-  });
-  const out = await res.json();
-  if (!out.ok) return alert("改名失敗：" + (out.error || "未知錯誤"));
-  setSync("已同步");
-}
-
-async function deleteCurrentTopic() {
-  const n = (DASH_DATA.notes || []).find(x => x.id === ACTIVE_NOTE_ID);
-  if (!n) return;
-  if (!confirm("確定要永久刪除整個「" + (n.title || "未命名") + "」主題及其所有筆記嗎？")) return;
-  setSync("刪除主題...");
+async function addNoteEntry() {
+  if (NOTE_BUSY) return;
+  const titleEl = document.getElementById("noteNewTitle");
+  const linkEl = document.getElementById("noteNewLink");
+  const summaryEl = document.getElementById("noteNewSummary");
+  const tagsEl = document.getElementById("noteNewTags");
+  const title = titleEl.value.trim();
+  const link = linkEl.value.trim();
+  if (!title) return alert("請輸入標題");
+  if (link && !safeUrl(link)) return alert("連結必須為 https:// 開頭");
+  NOTE_BUSY = true;
+  setSync("收藏中...");
   try {
-    const res = await fetch(BASE_PATH + "/api/notes", {
-      method: "POST",
-      headers: apiHeaders(),
-      body: JSON.stringify({ sub_action: "delete_topic", row_id: n.row_id, id: n.id })
-    });
-    const out = await res.json();
-    if (!out.ok) {
-      setSync("刪除失敗", false);
-      return alert("刪除主題失敗：" + (out.error || "未知錯誤"));
-    }
-    ACTIVE_NOTE_ID = "";
+    await _notePost({ sub_action: "add_entry", title, link, summary: summaryEl.value.trim(), tags: tagsEl.value.trim() });
+    titleEl.value = ""; linkEl.value = ""; summaryEl.value = ""; tagsEl.value = "";
+    setSync("已同步");
     await loadDash(true);
   } catch (e) {
-    setSync("連線失敗", false);
-    alert("連線失敗，請重試");
-  }
+    setSync("收藏失敗", false);
+    alert(e.duplicate ? ("呢條連結已經收藏咗" + (e.existing && e.existing.title ? "：「" + e.existing.title + "」" : "")) : ("收藏失敗：" + e.message));
+  } finally { NOTE_BUSY = false; }
 }
 
-function copyPinnedOnly() {
-  const el = document.getElementById("notePinnedBox");
-  _copyTextSafe(el ? el.value.trim() : "", "已複製置頂重點");
-}
-
-function copySingleNoteLine(lineIdx) {
-  const n = (DASH_DATA.notes || []).find(x => x.id === ACTIVE_NOTE_ID);
-  if (!n || !n.lines || !n.lines[lineIdx]) return;
-  _copyTextSafe(n.lines[lineIdx], "已複製該條筆記");
-}
-
-function copyFullTopicForAI() {
-  const n = (DASH_DATA.notes || []).find(x => x.id === ACTIVE_NOTE_ID);
+function openEditNoteModal(recordId, rowId) {
+  const n = _noteFind(recordId, rowId);
   if (!n) return;
-  const pinnedEl = document.getElementById("notePinnedBox");
-  const pinnedTxt = pinnedEl ? pinnedEl.value.trim() : (n.pinned || "");
-  const parts = ["# 主題：" + (n.title || "未命名主題")];
-  if (pinnedTxt) {
-    parts.push("\n## 📌 置頂重點 / 長期備忘\n" + pinnedTxt);
-  }
-  if (n.lines && n.lines.length) {
-    parts.push("\n## 📝 近期筆記紀錄\n" + n.lines.map(l => "- " + l).join("\n"));
-  }
-  _copyTextSafe(parts.join("\n"), "已複製 AI 整理格式");
+  document.getElementById("editNoteRecordId").value = n.record_id || "";
+  document.getElementById("editNoteRowId").value = n.row_id || "";
+  document.getElementById("editNoteTitle").value = n.title || "";
+  document.getElementById("editNoteLink").value = n.link || n.gemini_url || "";
+  document.getElementById("editNoteSummary").value = n.summary || "";
+  document.getElementById("editNoteTags").value = (n.tags || []).join(", ");
+  document.getElementById("editNoteMask").classList.remove("hidden");
 }
 
-async function saveNoteMeta() {
-  const n = (DASH_DATA.notes || []).find(x => x.id === ACTIVE_NOTE_ID);
-  if (!n) return;
-  const pinned = document.getElementById("notePinnedBox").value.trim();
-  const gemini_url = document.getElementById("noteUrlBox").value.trim();
-  n.pinned = pinned;
-  n.gemini_url = gemini_url;
-  setSync("儲存設定...");
-  await fetch(BASE_PATH + "/api/notes", {
-    method: "POST",
-    headers: apiHeaders(),
-    body: JSON.stringify({ sub_action: "save_meta", row_id: n.row_id, id: n.id, pinned, gemini_url })
-  });
-  setSync("已儲存");
-}
-
-async function addNoteLine() {
-  const n = (DASH_DATA.notes || []).find(x => x.id === ACTIVE_NOTE_ID);
-  if (!n) return;
-  const inp = document.getElementById("noteNewLineInput");
-  const text = inp.value.trim();
-  if (!text) return alert("請輸入筆記內容");
-  const d = new Date();
-  const client_date = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
-  inp.value = "";
-  n.lines = ["[" + client_date + "] " + text, ...(n.lines || [])];
-  renderNotes();
-  setSync("寫入筆記...");
-  await fetch(BASE_PATH + "/api/notes", {
-    method: "POST",
-    headers: apiHeaders(),
-    body: JSON.stringify({ sub_action: "add_line", row_id: n.row_id, id: n.id, text, client_date })
-  });
-  await loadDash(true);
-}
-'''
-# === END: notes_module.py (第 3 段 - 主題改名、刪除主題、複製與筆記增刪改前端 JS) ===
-
-
-
-# === START: notes_module.py (第 4 段 - 編輯彈窗、左右分欄日期拍齊與頁面渲染 JS) ===
-NOTES_JS_LOGIC += r'''
-function openEditNoteLineModal(lineIdx) {
-  const n = (DASH_DATA.notes || []).find(x => x.id === ACTIVE_NOTE_ID);
-  if (!n || !n.lines || n.lines[lineIdx] === undefined) return;
-  document.getElementById("editNoteLineIdx").value = lineIdx;
-  const inp = document.getElementById("editNoteLineInput");
-  inp.value = n.lines[lineIdx];
-  document.getElementById("editNoteLineMask").classList.remove("hidden");
-  setTimeout(() => autoGrowNoteBox(inp), 10);
-}
-
-function closeEditNoteLineModal() {
-  const m = document.getElementById("editNoteLineMask");
+function closeEditNoteModal() {
+  const m = document.getElementById("editNoteMask");
   if (m) m.classList.add("hidden");
 }
 
-async function saveEditedNoteLine() {
-  const n = (DASH_DATA.notes || []).find(x => x.id === ACTIVE_NOTE_ID);
-  if (!n) return;
-  const lineIdx = Number(document.getElementById("editNoteLineIdx").value);
-  const newLine = document.getElementById("editNoteLineInput").value.trim();
-  if (!newLine) return alert("筆記內容不能為空");
-  n.lines[lineIdx] = newLine;
-  closeEditNoteLineModal();
-  renderNotes();
-  setSync("更新筆記...");
-  const res = await fetch(BASE_PATH + "/api/notes", {
-    method: "POST",
-    headers: apiHeaders(),
-    body: JSON.stringify({ sub_action: "edit_line", row_id: n.row_id, id: n.id, line_index: lineIdx, new_line: newLine })
-  });
-  const out = await res.json();
-  if (!out.ok) return alert("修改失敗：" + (out.error || "未知錯誤"));
-  setSync("已同步");
+async function saveEditedNote() {
+  if (NOTE_BUSY) return;
+  const recordId = document.getElementById("editNoteRecordId").value;
+  const rowId = document.getElementById("editNoteRowId").value;
+  const title = document.getElementById("editNoteTitle").value.trim();
+  const link = document.getElementById("editNoteLink").value.trim();
+  if (!title) return alert("標題不能為空");
+  if (link && !safeUrl(link)) return alert("連結必須為 https:// 開頭");
+  NOTE_BUSY = true;
+  setSync("更新收藏...");
+  try {
+    await _notePost({
+      sub_action: "edit_entry", record_id: recordId, row_id: rowId, title, link,
+      summary: document.getElementById("editNoteSummary").value.trim(),
+      tags: document.getElementById("editNoteTags").value.trim()
+    });
+    closeEditNoteModal();
+    setSync("已同步");
+    await loadDash(true);
+  } catch (e) {
+    setSync("更新失敗", false);
+    alert("更新失敗：" + e.message);
+  } finally { NOTE_BUSY = false; }
 }
 
-async function deleteNoteLine(lineIdx) {
-  if (!confirm("確定刪除此條筆記？")) return;
-  const n = (DASH_DATA.notes || []).find(x => x.id === ACTIVE_NOTE_ID);
-  if (!n || !n.lines) return;
-  const targetText = n.lines[lineIdx] || "";
-  const backup = [...n.lines];
-  n.lines.splice(lineIdx, 1);
+async function deleteNoteEntry(recordId, rowId) {
+  if (NOTE_BUSY) return;
+  const n = _noteFind(recordId, rowId);
+  if (!confirm("確定刪除收藏「" + ((n && n.title) || "未命名") + "」？")) return;
+  const backup = [...(DASH_DATA.notes || [])];
+  DASH_DATA.notes = backup.filter(x => x !== n);
   renderNotes();
-  setSync("刪除筆記...");
+  NOTE_BUSY = true;
+  setSync("刪除收藏...");
   try {
-    const res = await fetch(BASE_PATH + "/api/notes", {
-      method: "POST",
-      headers: apiHeaders(),
-      body: JSON.stringify({
-        sub_action: "delete_line",
-        row_id: n.row_id,
-        id: n.id,
-        line_index: lineIdx,
-        line_text: targetText
-      })
-    });
-    const out = await res.json();
-    if (!out.ok) {
-      n.lines = backup;
-      renderNotes();
-      setSync("刪除失敗", false);
-      return alert("刪除筆記失敗：" + (out.error || "未知錯誤"));
-    }
+    await _notePost({ sub_action: "delete_entry", record_id: recordId, row_id: rowId });
     setSync("已同步");
+    await loadDash(true);
   } catch (e) {
-    n.lines = backup;
+    DASH_DATA.notes = backup;
     renderNotes();
-    setSync("連線失敗", false);
-    alert("連線失敗，請重試");
-  }
+    setSync("刪除失敗", false);
+    alert("刪除失敗：" + e.message);
+  } finally { NOTE_BUSY = false; }
+}
+
+function setNoteTagFilter(tag) {
+  const sel = document.getElementById("noteTagFilter");
+  if (sel) sel.value = tag;
+  renderNotes();
 }
 
 function renderNotes() {
-  const tabEl = document.getElementById("noteTopicTabs");
-  const bodyEl = document.getElementById("noteActiveBody");
-  if (!tabEl || !bodyEl) return;
-
-  const list = DASH_DATA.notes || [];
-  if (!list.length) {
-    tabEl.innerHTML = "";
-    bodyEl.innerHTML = '<div class="muted">暫無主題筆記，按右上「+ 新主題」建立</div>';
+  const listEl = document.getElementById("noteList");
+  if (!listEl) return;
+  const entries = DASH_DATA.notes || [];
+  const tagSel = document.getElementById("noteTagFilter");
+  const allTags = [...new Set(entries.flatMap(e => e.tags || []))].sort();
+  if (tagSel) {
+    const current = tagSel.value;
+    tagSel.innerHTML = '<option value="">全部標籤</option>'
+      + allTags.map(t => '<option value="' + escapeAttr(t) + '">' + escapeHtml(t) + '</option>').join("");
+    tagSel.value = allTags.includes(current) ? current : "";
+  }
+  const query = document.getElementById("noteSearch") ? document.getElementById("noteSearch").value : "";
+  const filtered = filterNoteEntries(entries, query, tagSel ? tagSel.value : "");
+  const countEl = document.getElementById("noteCount");
+  if (countEl) countEl.textContent = filtered.length + " / " + entries.length + " 項";
+  if (!filtered.length) {
+    listEl.innerHTML = '<div class="muted">' + (entries.length ? "搜尋唔到符合嘅收藏" : "暫無收藏，喺上面貼上對話連結加入") + '</div>';
     return;
   }
-  if (!list.some(x => x.id === ACTIVE_NOTE_ID)) {
-    ACTIVE_NOTE_ID = list[0].id;
-  }
-
-  tabEl.innerHTML = list.map(n => {
-    const act = n.id === ACTIVE_NOTE_ID ? " active" : "";
-    return '<button type="button" class="pill' + act + '" onclick="selectNoteTopic(\'' + n.id.replace(/'/g, "\\'") + '\')">' + (n.title || "未命名") + '</button>';
+  listEl.innerHTML = filtered.map(n => {
+    const url = safeUrl(n.link || n.gemini_url || "");
+    const titleHtml = url
+      ? '<a href="' + escapeAttr(url) + '" target="_blank" rel="noopener noreferrer" style="font-weight:700;font-size:14px;">' + escapeHtml(n.title || "未命名") + '</a>'
+      : '<span style="font-weight:700;font-size:14px;">' + escapeHtml(n.title || "未命名") + '</span>';
+    const tagsHtml = (n.tags || []).map(t =>
+      '<button type="button" class="pill" style="padding:2px 8px;font-size:11px;" onclick="setNoteTagFilter(' + _jsArg(t) + ')">' + escapeHtml(t) + '</button>'
+    ).join(" ");
+    return '<div class="list-item" style="align-items:flex-start;gap:8px;">'
+      + '<div style="flex:1;min-width:0;">'
+      + '<div>' + titleHtml
+      + (n.date ? ' <span class="muted" style="font-size:11px;">' + escapeHtml(n.date) + '</span>' : "")
+      + '</div>'
+      + (n.summary ? '<div style="font-size:13px;line-height:1.5;word-break:break-word;white-space:pre-wrap;margin-top:2px;">' + escapeHtml(n.summary) + '</div>' : "")
+      + (n.pinned ? '<div class="muted" style="font-size:12.5px;white-space:pre-wrap;margin-top:2px;">📌 ' + escapeHtml(n.pinned) + '</div>' : "")
+      + (tagsHtml ? '<div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap;">' + tagsHtml + '</div>' : "")
+      + '</div>'
+      + '<div style="display:flex;gap:4px;flex-shrink:0;">'
+      + '<button type="button" class="icon-btn" style="padding:3px 6px;font-size:11px;" onclick="openEditNoteModal(' + _jsArg(n.record_id) + ',' + _jsArg(n.row_id) + ')">✏️</button>'
+      + '<button type="button" class="icon-btn" style="padding:3px 6px;font-size:11px;color:var(--danger);" onclick="deleteNoteEntry(' + _jsArg(n.record_id) + ',' + _jsArg(n.row_id) + ')">🗑️</button>'
+      + '</div></div>';
   }).join("");
-
-  const cur = list.find(x => x.id === ACTIVE_NOTE_ID) || list[0];
-  const lines = cur.lines || [];
-  const gemBtn = cur.gemini_url
-    ? '<a href="' + cur.gemini_url.replace(/"/g, "&quot;") + '" target="_blank" class="btn btn-sub btn-sm" style="text-decoration:none;">✨ Gemini</a>'
-    : '<button type="button" class="btn btn-sub btn-sm" onclick="alert(\'請先在下方貼上此主題的專屬 Gemini 對話連結並儲存\')">✨ Gemini</button>';
-
-  const linesHtml = lines.length
-    ? lines.map((line, i) => {
-        const m = line.match(/^\[([^\]]+)\]\s*(.*)$/);
-        const dtPart = m ? m[1] : "";
-        const txtPart = m ? m[2] : line;
-        return '<div class="list-item" style="align-items:flex-start;gap:8px;">'
-          + (dtPart ? '<span class="badge" style="flex-shrink:0;margin-top:2px;font-family:monospace;">' + dtPart + '</span>' : '')
-          + '<div style="flex:1;min-width:0;font-size:13.5px;line-height:1.5;word-break:break-word;">' + txtPart + '</div>'
-          + '<div style="display:flex;gap:4px;flex-shrink:0;">'
-          + '<button type="button" class="icon-btn" style="padding:3px 6px;font-size:11px;" title="複製" onclick="copySingleNoteLine(' + i + ')">📋</button>'
-          + '<button type="button" class="icon-btn" style="padding:3px 6px;font-size:11px;" title="修改" onclick="openEditNoteLineModal(' + i + ')">✏️</button>'
-          + '<button type="button" class="icon-btn" style="padding:3px 6px;font-size:11px;color:var(--danger);" title="刪除" onclick="deleteNoteLine(' + i + ')">🗑️</button>'
-          + '</div></div>';
-      }).join("")
-    : '<div class="muted" style="padding:6px 0;">尚無條列筆記</div>';
-
-  bodyEl.innerHTML =
-    '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid var(--border);">'
-    + '<div style="display:flex;align-items:center;gap:6px;"><span style="font-size:16px;font-weight:800;">' + (cur.title || "") + '</span>'
-    + '<button type="button" class="icon-btn" style="padding:2px 7px;font-size:11px;" onclick="renameCurrentTopic()">✏️ 改名</button>'
-    + '<button type="button" class="icon-btn" style="padding:2px 7px;font-size:11px;color:var(--danger);" onclick="deleteCurrentTopic()">🗑️ 刪主題</button></div>'
-    + '<div style="display:flex;gap:6px;">' + gemBtn
-    + '<button type="button" class="btn btn-sm" onclick="copyFullTopicForAI()">📋 複製全部 (AI)</button></div>'
-    + '</div>'
-    + '<div style="margin-bottom:10px;">'
-    + '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">'
-    + '<span class="muted" style="font-weight:700;">📌 置頂重點 / 長期備忘</span>'
-    + '<div style="display:flex;gap:6px;">'
-    + '<button type="button" class="btn btn-sub btn-sm" style="padding:2px 8px;font-size:11px;" onclick="copyPinnedOnly()">📋 複製</button>'
-    + '<button type="button" class="btn btn-sm" style="padding:2px 8px;font-size:11px;background:var(--success);" onclick="saveNoteMeta()">💾 儲存</button>'
-    + '</div></div>'
-    + '<textarea id="notePinnedBox" oninput="autoGrowNoteBox(this)" placeholder="輸入此主題的長期重點、規則或常用資料..." style="min-height:60px;overflow-y:hidden;font-size:13px;line-height:1.55;">' + (cur.pinned || "") + '</textarea>'
-    + '</div>'
-    + '<div class="row" style="margin-bottom:12px;">'
-    + '<input type="text" id="noteUrlBox" value="' + (cur.gemini_url || "").replace(/"/g, "&quot;") + '" placeholder="貼上專屬 Gemini 對話連結 (https://...)">'
-    + '<button type="button" class="btn btn-sub btn-sm" style="white-space:nowrap;" onclick="saveNoteMeta()">儲存連結</button>'
-    + '</div>'
-    + '<div style="border-top:1px dashed var(--border);padding-top:10px;">'
-    + '<div class="muted" style="font-weight:700;margin-bottom:6px;">📝 條列筆記紀錄（' + lines.length + ' 條）</div>'
-    + '<div class="row">'
-    + '<input type="text" id="noteNewLineInput" placeholder="新增一條筆記..." onkeydown="if(event.key===\'Enter\')addNoteLine()">'
-    + '<button type="button" class="btn" style="width:auto;white-space:nowrap;" onclick="addNoteLine()">加入</button>'
-    + '</div>'
-    + '<div>' + linesHtml + '</div>'
-    + '</div>';
-
-  setTimeout(() => autoGrowNoteBox(document.getElementById("notePinnedBox")), 10);
 }
 '''
-# === END: notes_module.py (第 4 段 - 編輯彈窗、左右分欄日期拍齊與頁面渲染 JS) ===
-

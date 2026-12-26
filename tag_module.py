@@ -1,78 +1,174 @@
-# === START: tag_module.py (第 1 段 - 共用 Tag 後端讀取、新增、編輯與刪除引擎) ===
+# tag_module.py — shared quick-phrase Tag engine (Genie + Ops).
+#
+# Sheet layout (legacy positional): [id, name, template, created, category]
+# Unknown actions are errors (never silently treated as add); empty IDs
+# are rejected; deletes/updates only ever touch this module's own sheet
+# and a validated in-bounds row; every GAS result is checked.
 import time
+
 from shared_core import get_hk_iso_str
+from hub_common import validate_delete, gas_ok
+
+_ACTIONS = ("add", "update", "delete")
+_HEADER_IDS = {"tagid", "id", "編號"}
+
+
+def _err(msg, status=400):
+    return {"ok": False, "error": msg, "status": status}
+
+
+def _cell(row, idx):
+    if not isinstance(row, (list, tuple)) or idx >= len(row):
+        return ""
+    return str(row[idx] if row[idx] is not None else "").strip()
+
 
 def parse_tags_sheet(values):
     tags = []
     if not values or not isinstance(values, list) or len(values) < 2:
         return tags
-    for row in values[1:]:
-        if not isinstance(row, list) or not row:
+    for idx, row in enumerate(values[1:], start=2):
+        if not isinstance(row, (list, tuple)) or not row:
             continue
-        tid = str(row[0]).strip() if len(row) > 0 else ""
-        name = str(row[1]).strip() if len(row) > 1 else ""
-        tpl = str(row[2]).strip() if len(row) > 2 else ""
-        created = str(row[3]).strip() if len(row) > 3 else ""
-        cat = str(row[4]).strip() if len(row) > 4 else ""
-        if not name or tid.startswith("TagID"):
+        tid = _cell(row, 0)
+        name = _cell(row, 1)
+        if not name or tid.lower() in _HEADER_IDS or tid.startswith("TagID"):
             continue
         tags.append({
             "id": tid,
+            "record_id": tid,
+            "row_index": idx,
             "name": name,
-            "template": tpl or name,
-            "created": created,
-            "category": cat
+            "template": _cell(row, 2) or name,
+            "created": _cell(row, 3),
+            "category": _cell(row, 4),
         })
     return tags
 
-def handle_tag_action(gas_client, sheet_name, body):
-    sub = str(body.get("sub_action") or "add").strip()
-    values = gas_client.read_sheet(sheet_name, use_cache=False) or []
 
-    if sub == "delete":
-        tag_id = str(body.get("id") or "").strip()
-        for idx, row in enumerate(values[1:], start=2):
-            if row and str(row[0]).strip() == tag_id:
-                res = gas_client.post_json({"sheet": sheet_name, "action": "delete", "row_index": idx})
-                return {"ok": True, "res": res}
-        return {"ok": False, "error": "Tag not found"}
+def _read_values(gas_client, sheet_name):
+    try:
+        result = gas_client.read_sheet_result(sheet_name, use_cache=False)
+    except Exception:
+        return None, "讀取 Tag 失敗，請稍後再試"
+    if not isinstance(result, dict) or not result.get("ok"):
+        return None, "讀取 Tag 失敗，請稍後再試"
+    rows = result.get("rows") or []
+    return [list(r) if isinstance(r, (list, tuple)) else r for r in rows], None
 
+
+def _post(gas_client, payload, fail_msg="儲存失敗，請稍後再試"):
+    try:
+        res = gas_client.post_json(payload)
+    except Exception:
+        return None, fail_msg
+    if not gas_ok(res):
+        return None, fail_msg
+    return res, None
+
+
+def _find_tag_row(values, tag_id):
+    for idx, row in enumerate(values[1:], start=2):
+        if isinstance(row, list) and _cell(row, 0) == tag_id:
+            return idx
+    return None
+
+
+def _validate_tag_fields(body):
     name = str(body.get("name") or "").strip()
     template = str(body.get("template") or "").strip() or name
     category = str(body.get("category") or "").strip()
     if not name:
-        return {"ok": False, "error": "請輸入按鈕名稱"}
+        return None, "請輸入按鈕名稱"
+    if len(name) > 100 or len(template) > 1000 or len(category) > 50:
+        return None, "Tag 內容太長"
+    return {"name": name, "template": template, "category": category}, None
+
+
+def handle_tag_action(gas_client, sheet_name, body):
+    if not isinstance(body, dict):
+        return _err("請求格式無效")
+    sub = str(body.get("sub_action") or "").strip()
+    if sub not in _ACTIONS:
+        return _err("未知操作")
+
+    values, rerr = _read_values(gas_client, sheet_name)
+    if rerr:
+        return _err(rerr, 502)
+    if not values:
+        values = [["id", "name", "template", "created", "category"]]
+
+    if sub == "delete":
+        tag_id = str(body.get("id") or body.get("record_id") or "").strip()
+        if not tag_id:
+            return _err("缺少 Tag ID")
+        idx = _find_tag_row(values, tag_id)
+        if idx is None:
+            return _err("Tag 不存在", 404)
+        verr = validate_delete(sheet_name, idx, {sheet_name}, len(values))
+        if verr:
+            return _err(verr)
+        _res, perr = _post(gas_client, {
+            "sheet": sheet_name, "action": "delete", "row_index": idx,
+        }, "刪除 Tag 失敗，請稍後再試")
+        if perr:
+            return _err(perr, 502)
+        return {"ok": True}
+
+    clean, verr = _validate_tag_fields(body)
+    if verr:
+        return _err(verr)
 
     if sub == "update":
-        tag_id = str(body.get("id") or "").strip()
-        for idx, row in enumerate(values[1:], start=2):
-            if row and str(row[0]).strip() == tag_id:
-                created = row[3] if len(row) > 3 else get_hk_iso_str()[:16]
-                res = gas_client.post_json({
-                    "sheet": sheet_name,
-                    "action": "update",
-                    "row_index": idx,
-                    "row": [tag_id, name, template, created, category]
-                })
-                return {"ok": True, "res": res}
-        return {"ok": False, "error": "Tag not found"}
+        tag_id = str(body.get("id") or body.get("record_id") or "").strip()
+        if not tag_id:
+            return _err("缺少 Tag ID")
+        idx = _find_tag_row(values, tag_id)
+        if idx is None:
+            return _err("Tag 不存在", 404)
+        row = list(values[idx - 1])  # preserve extra columns
+        while len(row) < 5:
+            row.append("")
+        row[0] = tag_id
+        row[1] = clean["name"]
+        row[2] = clean["template"]
+        if not str(row[3]).strip():
+            row[3] = get_hk_iso_str()[:16]
+        row[4] = clean["category"]
+        _res, perr = _post(gas_client, {
+            "sheet": sheet_name, "action": "update",
+            "row_index": idx, "row": row,
+        }, "更新 Tag 失敗，請稍後再試")
+        if perr:
+            return _err(perr, 502)
+        return {"ok": True, "id": tag_id}
 
     new_id = f"tag_{int(time.time() * 1000)}"
-    created_at = str(body.get("client_time") or get_hk_iso_str()[:16]).strip()
-    row = [new_id, name, template, created_at, category]
-    res = gas_client.post_json({"sheet": sheet_name, "action": "append", "rows": [row]})
-    return {"ok": True, "res": res}
-# === END: tag_module.py (第 1 段 - 共用 Tag 後端讀取、新增、編輯與刪除引擎) ===
+    created_at = str(body.get("client_time") or get_hk_iso_str()[:16]).strip()[:32]
+    width = max(len(values[0]) if values else 0, 5)
+    row = [""] * width
+    row[0] = new_id
+    row[1] = clean["name"]
+    row[2] = clean["template"]
+    row[3] = created_at
+    row[4] = clean["category"]
+    _res, perr = _post(gas_client, {
+        "sheet": sheet_name, "action": "append", "rows": [row],
+    }, "新增 Tag 失敗，請稍後再試")
+    if perr:
+        return _err(perr, 502)
+    return {"ok": True, "id": new_id}
 
-# === START: tag_module.py (第 2 段 - 共用 Tag 管理彈窗 HTML) ===
+
+# ------------------------------------------------------------------ HTML
 TAG_MODAL_HTML = r'''
 <div id="tagMask" class="modal-mask hidden">
   <div class="modal-box" style="max-width:460px;">
     <div style="font-size:16px;font-weight:800;margin-bottom:8px;">🏷️ 常用字眼 Tag 管理</div>
     <input type="hidden" id="editTagId" value="">
     <div class="row">
-      <input type="text" id="newTagName" placeholder="按鈕名稱（如：早餐 / 水吧發熱線）">
-      <input type="text" id="newTagCat" placeholder="分類（如：食 / 維修）" style="max-width:140px;">
+      <input type="text" id="newTagName" maxlength="100" placeholder="按鈕名稱（如：早餐 / 水吧發熱線）">
+      <input type="text" id="newTagCat" maxlength="50" placeholder="分類（如：食 / 維修）" style="max-width:140px;">
     </div>
     <div class="row">
       <input type="text" id="newTagTpl" placeholder="填入模板（如：早餐 乳酪：g ）">
@@ -86,12 +182,21 @@ TAG_MODAL_HTML = r'''
   </div>
 </div>
 '''
-# === END: tag_module.py (第 2 段 - 共用 Tag 管理彈窗 HTML) ===
 
-# === START: tag_module.py (第 3 段 - 共用 Tag 前端分類展開、光標定位與增刪改 JS) ===
-TAG_JS_LOGIC = r'''
+# ------------------------------------------------------------------ JS
+_ESCAPE_GUARD_JS = r'''
+if (typeof escapeHtml === "undefined") {
+  var escapeHtml = function (v) { return String(v == null ? "" : v).replace(/[&<>"']/g, function (c) { return {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]; }); };
+}
+if (typeof escapeAttr === "undefined") { var escapeAttr = function (v) { return escapeHtml(v); }; }
+if (typeof safeUrl === "undefined") { var safeUrl = function (v) { var s = String(v || "").trim(); return /^https:\/\//i.test(s) ? s : ""; }; }
+function _jsArg(v) { return escapeAttr(JSON.stringify(String(v == null ? "" : v))); }
+'''
+
+TAG_JS_LOGIC = _ESCAPE_GUARD_JS + r'''
 let ACTIVE_TAG_CAT = "";
 let ACTIVE_CAL_TAG_CAT = "";
+let TAG_BUSY = false;
 
 function toggleTagModal(show) {
   const m = document.getElementById("tagMask");
@@ -124,6 +229,13 @@ function _fillTargetInput(box, tpl) {
   }
 }
 
+function _tagChipsHtml(cat, applyFn) {
+  return (DASH_DATA.tags || []).map((t, i) => ({ ...t, _idx: i }))
+    .filter(t => (t.category || "未分類") === cat)
+    .map(t => '<button type="button" class="pill" style="padding:4px 10px;" onclick="' + applyFn + '(' + t._idx + ')">' + escapeHtml(t.name || "") + '</button>')
+    .join("");
+}
+
 function toggleTagCategory(cat) {
   const chipEl = document.getElementById("tagChipList");
   if (!chipEl) return;
@@ -135,12 +247,7 @@ function toggleTagCategory(cat) {
   }
   ACTIVE_TAG_CAT = cat;
   renderTags();
-  const tags = DASH_DATA.tags || [];
-  const matched = tags.map((t, i) => ({ ...t, _idx: i }))
-    .filter(t => (t.category || "未分類") === cat);
-  chipEl.innerHTML = matched.map(t =>
-    '<button type="button" class="pill" style="padding:4px 10px;" onclick="applyTagTemplate(' + t._idx + ')">' + t.name + '</button>'
-  ).join("");
+  chipEl.innerHTML = _tagChipsHtml(cat, "applyTagTemplate");
   chipEl.classList.remove("hidden");
 }
 
@@ -165,19 +272,17 @@ function toggleCalTagCategory(cat) {
   }
   ACTIVE_CAL_TAG_CAT = cat;
   renderTags();
-  const tags = DASH_DATA.tags || [];
-  const matched = tags.map((t, i) => ({ ...t, _idx: i }))
-    .filter(t => (t.category || "未分類") === cat);
-  chipEl.innerHTML = matched.map(t =>
-    '<button type="button" class="pill" style="padding:4px 10px;" onclick="applyCalTagTemplate(' + t._idx + ')">' + t.name + '</button>'
-  ).join("");
+  chipEl.innerHTML = _tagChipsHtml(cat, "applyCalTagTemplate");
   chipEl.classList.remove("hidden");
 }
 
 function applyCalTagTemplate(idx) {
   const tg = (DASH_DATA.tags || [])[idx];
   if (!tg) return;
-  const calInp = document.getElementById("calTitleInput") || document.getElementById("newEventTitle") || document.querySelector("#page-cal input[type='text']");
+  const calInp = document.getElementById("calTitle")
+    || document.getElementById("calTitleInput")
+    || document.getElementById("newEventTitle")
+    || document.querySelector("#page-cal input[type='text']");
   _fillTargetInput(calInp, tg.template || tg.name || "");
   ACTIVE_CAL_TAG_CAT = "";
   const chipEl = document.getElementById("calTagChipList");
@@ -188,29 +293,23 @@ function applyCalTagTemplate(idx) {
 function renderTags() {
   const tags = DASH_DATA.tags || [];
   const cats = [...new Set(tags.map(t => t.category || "未分類"))];
-
   const catEl = document.getElementById("tagCatList");
   if (catEl) {
-    if (!tags.length) {
-      catEl.innerHTML = '<span class="muted">暫無常用字眼，按右上「+ 管理 Tag」新增</span>';
-    } else {
-      catEl.innerHTML = cats.map(c => {
-        const isAct = ACTIVE_TAG_CAT === c ? " active" : "";
-        return '<button type="button" class="pill' + isAct + '" style="padding:4px 12px;" onclick="toggleTagCategory(\'' + c.replace(/'/g, "\\'") + '\')">' + c + '</button>';
-      }).join("");
-    }
+    catEl.innerHTML = !tags.length
+      ? '<span class="muted">暫無常用字眼，按右上「+ 管理 Tag」新增</span>'
+      : cats.map(c => {
+          const isAct = ACTIVE_TAG_CAT === c ? " active" : "";
+          return '<button type="button" class="pill' + isAct + '" style="padding:4px 12px;" onclick="toggleTagCategory(' + _jsArg(c) + ')">' + escapeHtml(c) + '</button>';
+        }).join("");
   }
-
   const calCatEl = document.getElementById("calTagCatList");
   if (calCatEl) {
-    if (!tags.length) {
-      calCatEl.innerHTML = '<span class="muted">暫無常用字眼，按右上「+ 管理 Tag」新增</span>';
-    } else {
-      calCatEl.innerHTML = cats.map(c => {
-        const isAct = ACTIVE_CAL_TAG_CAT === c ? " active" : "";
-        return '<button type="button" class="pill' + isAct + '" style="padding:4px 12px;" onclick="toggleCalTagCategory(\'' + c.replace(/'/g, "\\'") + '\')">' + c + '</button>';
-      }).join("");
-    }
+    calCatEl.innerHTML = !tags.length
+      ? '<span class="muted">暫無常用字眼，按右上「+ 管理 Tag」新增</span>'
+      : cats.map(c => {
+          const isAct = ACTIVE_CAL_TAG_CAT === c ? " active" : "";
+          return '<button type="button" class="pill' + isAct + '" style="padding:4px 12px;" onclick="toggleCalTagCategory(' + _jsArg(c) + ')">' + escapeHtml(c) + '</button>';
+        }).join("");
   }
 }
 
@@ -229,14 +328,10 @@ function startEditTag(tagId) {
 }
 
 function cancelEditTag() {
-  const idEl = document.getElementById("editTagId");
-  if (idEl) idEl.value = "";
-  const nEl = document.getElementById("newTagName");
-  if (nEl) nEl.value = "";
-  const cEl = document.getElementById("newTagCat");
-  if (cEl) cEl.value = "";
-  const tEl = document.getElementById("newTagTpl");
-  if (tEl) tEl.value = "";
+  ["editTagId", "newTagName", "newTagCat", "newTagTpl"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.value = "";
+  });
   const btn = document.getElementById("tagSubmitBtn");
   if (btn) btn.textContent = "新增";
   const cBtn = document.getElementById("tagCancelEditBtn");
@@ -251,53 +346,62 @@ function renderTagManageList() {
     listEl.innerHTML = '<div class="muted">暫無 Tag 模板</div>';
     return;
   }
-  listEl.innerHTML = tags.map(t => {
-    const safeId = (t.id || "").replace(/'/g, "\\'");
-    return '<div class="list-item"><div style="flex:1;min-width:0;"><div style="font-weight:700;font-size:13px;">' + t.name + ' <span class="badge">' + (t.category || "未分類") + '</span></div><div class="muted" style="margin-top:2px;word-break:break-all;">' + (t.template || "") + '</div></div><div style="display:flex;gap:4px;flex-shrink:0;"><button type="button" class="btn btn-sub btn-sm" onclick="startEditTag(\'' + safeId + '\')">編輯</button><button type="button" class="btn btn-danger btn-sm" onclick="deleteTag(\'' + safeId + '\')">刪除</button></div></div>';
-  }).join("");
+  listEl.innerHTML = tags.map(t =>
+    '<div class="list-item"><div style="flex:1;min-width:0;"><div style="font-weight:700;font-size:13px;">'
+    + escapeHtml(t.name || "") + ' <span class="badge">' + escapeHtml(t.category || "未分類") + '</span></div>'
+    + '<div class="muted" style="margin-top:2px;word-break:break-all;">' + escapeHtml(t.template || "") + '</div></div>'
+    + '<div style="display:flex;gap:4px;flex-shrink:0;">'
+    + '<button type="button" class="btn btn-sub btn-sm" onclick="startEditTag(' + _jsArg(t.id) + ')">編輯</button>'
+    + '<button type="button" class="btn btn-danger btn-sm" onclick="deleteTag(' + _jsArg(t.id) + ')">刪除</button>'
+    + '</div></div>'
+  ).join("");
+}
+
+async function _tagPost(payload) {
+  const res = await fetch(BASE_PATH + "/api/tags", {
+    method: "POST", headers: apiHeaders(), body: JSON.stringify(payload)
+  });
+  const out = await res.json().catch(() => ({ ok: false, error: "伺服器回應無效" }));
+  if (!res.ok || !out.ok) throw new Error(out.error || "操作失敗");
+  return out;
 }
 
 async function addNewTag() {
+  if (TAG_BUSY) return;
   const editId = document.getElementById("editTagId").value.trim();
   const name = document.getElementById("newTagName").value.trim();
   const template = document.getElementById("newTagTpl").value.trim();
   const category = document.getElementById("newTagCat").value.trim();
   if (!name) return alert("請輸入按鈕名稱");
+  TAG_BUSY = true;
   setSync(editId ? "更新 Tag..." : "新增 Tag...");
-  const payload = editId
-    ? { sub_action: "update", id: editId, name, template: template || name, category }
-    : { sub_action: "add", name, template: template || name, category };
-  const res = await fetch(BASE_PATH + "/api/tags", {
-    method: "POST",
-    headers: apiHeaders(),
-    body: JSON.stringify(payload)
-  });
-  const out = await res.json();
-  if (!out.ok) {
+  try {
+    await _tagPost(editId
+      ? { sub_action: "update", id: editId, name, template: template || name, category }
+      : { sub_action: "add", name, template: template || name, category });
+    cancelEditTag();
+    setSync("已同步");
+    await loadDash(true);
+    renderTagManageList();
+  } catch (e) {
     setSync("操作失敗", false);
-    return alert(out.error || "儲存失敗");
-  }
-  cancelEditTag();
-  await loadDash(true);
-  renderTagManageList();
+    alert("儲存 Tag 失敗：" + e.message);
+  } finally { TAG_BUSY = false; }
 }
 
 async function deleteTag(tagId) {
+  if (TAG_BUSY || !tagId) return;
   if (!confirm("確定刪除此 Tag？")) return;
+  TAG_BUSY = true;
   setSync("刪除 Tag...");
-  const res = await fetch(BASE_PATH + "/api/tags", {
-    method: "POST",
-    headers: apiHeaders(),
-    body: JSON.stringify({ sub_action: "delete", id: tagId })
-  });
-  const out = await res.json();
-  if (!out.ok) {
+  try {
+    await _tagPost({ sub_action: "delete", id: tagId });
+    setSync("已同步");
+    await loadDash(true);
+    renderTagManageList();
+  } catch (e) {
     setSync("刪除失敗", false);
-    return alert(out.error || "刪除失敗");
-  }
-  await loadDash(true);
-  renderTagManageList();
+    alert("刪除 Tag 失敗：" + e.message);
+  } finally { TAG_BUSY = false; }
 }
 '''
-# === END: tag_module.py (第 3 段 - 共用 Tag 前端分類展開、光標定位與增刪改 JS) ===
-

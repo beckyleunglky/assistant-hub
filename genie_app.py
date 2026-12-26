@@ -1,17 +1,9 @@
 # === START: genie_app.py (第 1A 段 - 藍圖設定、PIN 驗證與引入庫存模組) ===
-import os
-import re
 import json
 import zlib
 import struct
 from flask import Blueprint, request, jsonify, redirect, Response
-from shared_core import (
-    genie_gas,
-    safe_json_extract,
-    get_hk_date_str,
-    get_hk_time_str,
-    get_hk_iso_str,
-)
+from shared_core import genie_gas, ops_gas
 from todo_module import (
     parse_todo_sheet,
     handle_todo_action,
@@ -25,7 +17,6 @@ from notes_module import (
     NOTES_JS_LOGIC,
 )
 from record_module import (
-    calc_qty_unit_total,
     smart_parse_or_query,
     build_records_context,
     EDIT_MODAL_HTML,
@@ -34,8 +25,18 @@ from record_module import (
 from inventory_module import (
     get_latest_inventory_summary,
     build_inventory_prompt_block,
-    calc_next_inventory_rows,
     INVENTORY_JS_HELPER,
+)
+from hub_common import ESCAPE_JS
+from records_common import (
+    GENIE_SPECS,
+    backfill_record_ids,
+    build_records,
+    flag_crosspost_status,
+    handle_record_action,
+    make_system_config,
+    require_pin,
+    validate_parse_body,
 )
 from tag_module import (
     parse_tags_sheet,
@@ -63,163 +64,18 @@ def _make_star_png_192():
     ihdr = struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0)
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b"")
 
-def _check_genie_pin(req):
-    expected_pin = os.environ.get("GENIE_PIN", "").strip()
-    if not expected_pin:
-        return True
-    provided_pin = req.headers.get("X-App-Pin", "").strip()
-    if not provided_pin and req.is_json:
-        body = req.get_json(silent=True) or {}
-        provided_pin = str(body.get("pin", "")).strip()
-    if not provided_pin:
-        provided_pin = req.args.get("pin", "").strip()
-    return provided_pin == expected_pin
+# Separate PIN, GAS client and sheets from Ops; shared record logic lives
+# in records_common. Cross-post target is Ops Purchasing via ops_gas.
+_genie_cfg = make_system_config(
+    "genie", genie_gas, GENIE_SPECS, "GENIE_PIN",
+    inventory_sub_col="牌子", crosspost_gas=ops_gas)
+_pin_guard = _genie_cfg["pin_guard"]
 
-def _clean_time_str(val):
-    s = str(val or "").strip()
-    m_utc = re.search(r"T(\d{2}):(\d{2})(?::\d{2}(?:\.\d+)?)?Z$", s)
-    if m_utc:
-        hh = (int(m_utc.group(1)) + 8) % 24
-        mm = int(m_utc.group(2))
-        return f"{hh:02d}:{mm:02d}"
-    m = re.search(r"T(\d{2}:\d{2})", s)
-    if m:
-        return m.group(1)
-    m2 = re.search(r"(\d{1,2}:\d{2})", s)
-    if m2:
-        return m2.group(1).zfill(5)
-    return ""
-
-def _rows_to_dicts(values, sheet_name):
-    if not values or len(values) < 2:
-        return []
-    headers = [str(h).strip() for h in values[0]]
-    items = []
-    for idx, row in enumerate(values[1:], start=2):
-        row_obj = {"row_id": f"{sheet_name}:{idx}", "_row_index": idx, "_sheet": sheet_name}
-        for col_i, h in enumerate(headers):
-            val = row[col_i] if col_i < len(row) else ""
-            row_obj[h] = val
-        items.append(row_obj)
-    return items
 
 def _build_genie_records(sheets):
-    records = []
+    return build_records(sheets, _genie_cfg)
 
-    for r in reversed(_rows_to_dicts(sheets.get("accounting", []), "accounting")):
-        if not r.get("項目") and not r.get("日期"):
-            continue
-        d_str = str(r.get("日期") or "")[:10]
-        cat_s = str(r.get("消費類別") or "")
-        item_s = str(r.get("項目") or "")
-        qty_s = r.get("數量") if r.get("數量") != "" else 1
-        unit_p = r.get("單價") if r.get("單價") != "" else 0
-        tot_a = r.get("總金額") if r.get("總金額") != "" else unit_p
-        pay_s = str(r.get("付款方式") or "")
-        records.append({
-            "row_id": r["row_id"],
-            "category": "accounting",
-            "cat_label": "💰 記帳",
-            "date": d_str,
-            "item": item_s,
-            "amount": tot_a,
-            "sub_cat": cat_s,
-            "note": f"數量:{qty_s}" + (f" · {pay_s}" if pay_s else ""),
-            "fields": {
-                "date": d_str, "sub_cat": cat_s, "item": item_s,
-                "qty": qty_s, "unit_price": unit_p, "amount": tot_a, "payment": pay_s
-            }
-        })
 
-    for r in reversed(_rows_to_dicts(sheets.get("intake", []), "intake")):
-        if not r.get("進食物"):
-            continue
-        d_str = str(r.get("日期") or "")[:10]
-        t_str = _clean_time_str(r.get("時間"))
-        food_s = str(r.get("進食物") or "")
-        qty_s = str(r.get("份量") or "").strip()
-        unit_s = str(r.get("單位") or "").strip()
-        portion_disp = f"{qty_s}{unit_s}".strip()
-        records.append({
-            "row_id": r["row_id"],
-            "category": "intake",
-            "cat_label": "🍽️ 飲食",
-            "date": d_str,
-            "item": food_s,
-            "amount": 0,
-            "sub_cat": t_str,
-            "note": portion_disp,
-            "fields": {
-                "date": d_str, "time": t_str, "item": food_s,
-                "qty": qty_s, "unit": unit_s
-            }
-        })
-
-    for r in reversed(_rows_to_dicts(sheets.get("Inventory", []), "Inventory")):
-        if not r.get("項目"):
-            continue
-        d_str = str(r.get("日期") or "")[:10]
-        item_s = str(r.get("項目") or "")
-        brand_s = str(r.get("牌子") or "")
-        delta_s = r.get("出入庫數量") if r.get("出入庫數量") != "" else 0
-        unit_s = str(r.get("單位") or "")
-        rem_s = r.get("剩餘") if r.get("剩餘") != "" else ""
-        records.append({
-            "row_id": r["row_id"],
-            "category": "inventory",
-            "cat_label": "📦 庫存",
-            "date": d_str,
-            "item": item_s,
-            "amount": 0,
-            "sub_cat": brand_s or "庫存",
-            "note": f"{delta_s}{unit_s}" + (f" (剩:{rem_s}{unit_s})" if rem_s != "" else ""),
-            "fields": {
-                "date": d_str, "item": item_s, "brand": brand_s,
-                "qty": delta_s, "unit": unit_s, "remain": rem_s
-            }
-        })
-
-    for r in reversed(_rows_to_dicts(sheets.get("medical record", []), "medical record")):
-        if not r.get("項目"):
-            continue
-        d_str = str(r.get("日期") or "")[:10]
-        cat_s = str(r.get("類別") or "")
-        item_s = str(r.get("項目") or "")
-        val_s = str(r.get("數值") or "")
-        records.append({
-            "row_id": r["row_id"],
-            "category": "health",
-            "cat_label": "❤️ 健康",
-            "date": d_str,
-            "item": f"{item_s}: {val_s}",
-            "amount": 0,
-            "sub_cat": cat_s,
-            "note": "",
-            "fields": {"date": d_str, "sub_cat": cat_s, "item": item_s, "value": val_s}
-        })
-
-    for r in reversed(_rows_to_dicts(sheets.get("skincare", []), "skincare")):
-        if not r.get("使用產品") and not r.get("使用儀器mode"):
-            continue
-        d_str = str(r.get("日期") or "")[:10]
-        ampm_s = str(r.get("早/晚") or "")
-        prod_s = str(r.get("使用產品") or "")
-        mode_s = str(r.get("使用儀器mode") or "")
-        cond_s = str(r.get("皮膚狀況") or "")
-        records.append({
-            "row_id": r["row_id"],
-            "category": "skincare",
-            "cat_label": "✨ 護膚",
-            "date": d_str,
-            "item": prod_s or mode_s,
-            "amount": 0,
-            "sub_cat": ampm_s,
-            "note": cond_s,
-            "fields": {"date": d_str, "ampm": ampm_s, "product": prod_s, "mode": mode_s, "condition": cond_s}
-        })
-
-    records.sort(key=lambda x: x.get("date") or "", reverse=True)
-    return records
 # === END: genie_app.py (第 1A 段 - 藍圖設定、PIN 驗證與引入庫存模組) ===
 
 
@@ -257,230 +113,125 @@ def genie_manifest():
 
 @genie_bp.route("/api/auth", methods=["POST"])
 def genie_auth():
-    if _check_genie_pin(request):
-        return jsonify({"ok": True})
-    return jsonify({"ok": False, "error": "PIN 碼錯誤"}), 401
+    err_resp = require_pin(_pin_guard)
+    if err_resp:
+        return err_resp
+    return jsonify({"ok": True})
 
 @genie_bp.route("/api/dash", methods=["GET"])
 def genie_dash():
-    if not _check_genie_pin(request):
-        return jsonify({"ok": False, "error": "Unauthorized"}), 401
-
-    force = request.args.get("force") == "1"
-    if force:
-        genie_gas.clear_cache()
-
-    if not genie_gas.url:
-        return jsonify({"ok": False, "error": "Missing GENIE_GAS_URL"}), 500
-
-    target_sheets = [
-        "accounting",
-        "intake",
-        "Inventory",
-        "medical record",
-        "skincare",
-        "to-do",
-        "notes",
-        "tags"
-    ]
-    sheets = genie_gas.read_multi_sheets(target_sheets, use_cache=not force)
-
-    records = _build_genie_records(sheets)
-    inv_summary = get_latest_inventory_summary(sheets.get("Inventory", []), sub_col_name="牌子")
-    todos, todo_lists = parse_todo_sheet(sheets.get("to-do", []), "to-do")
-    notes = parse_notes_sheet(sheets.get("notes", []), "notes")
-    tags = parse_tags_sheet(sheets.get("tags", []))
-
-    return jsonify({
-        "ok": True,
-        "records": records,
-        "inventory_summary": inv_summary,
-        "todos": todos,
-        "todo_lists": todo_lists,
-        "notes": notes,
-        "tags": tags
-    })
+    err_resp = require_pin(_pin_guard)
+    if err_resp:
+        return err_resp
+    try:
+        force = request.args.get("force") == "1"
+        if force:
+            genie_gas.clear_cache()
+        if not genie_gas.url:
+            return jsonify({"ok": False, "error": "資料服務未設定"}), 500
+        target_sheets = [
+            "accounting", "intake", "Inventory", "medical record",
+            "skincare", "to-do", "notes", "tags",
+        ]
+        sheets = genie_gas.read_multi_sheets(target_sheets, use_cache=not force)
+        backfill_record_ids(sheets, _genie_cfg)
+        records = flag_crosspost_status(_build_genie_records(sheets), _genie_cfg)
+        todos, todo_lists = parse_todo_sheet(sheets.get("to-do", []), "to-do")
+        return jsonify({
+            "ok": True,
+            "records": records,
+            "inventory_summary": get_latest_inventory_summary(
+                sheets.get("Inventory", []), sub_col_name="牌子"),
+            "todos": todos,
+            "todo_lists": todo_lists,
+            "notes": parse_notes_sheet(sheets.get("notes", []), "notes"),
+            "tags": parse_tags_sheet(sheets.get("tags", [])),
+        })
+    except Exception:
+        return jsonify({"ok": False, "error": "讀取失敗，請稍後再試"}), 500
 # === END: genie_app.py (第 1B 段 - SW、PNG 圖示、純粹 Genie Manifest 與 /api/dash 路由) ===
 
 
 
-# === START: genie_app.py (第 2A 段 - 接上雙向金額計算、單據圖片識別與庫存最新結餘查詢引擎) ===
-def _update_row_by_id(row_id, new_cells):
-    if not row_id or ":" not in str(row_id):
-        return {"ok": False, "error": "Invalid row_id"}
-    sheet_name, idx_str = str(row_id).split(":", 1)
-    row_index = int(idx_str)
-    values = genie_gas.read_sheet(sheet_name, use_cache=False)
-    if not values or len(values) < row_index:
-        return {"ok": False, "error": "Row not found"}
-    cur = list(values[row_index - 1])
-    for i, val in enumerate(new_cells):
-        if val is None:
-            continue
-        if i < len(cur):
-            cur[i] = val
-        else:
-            cur.append(val)
-    return genie_gas.post_json({
-        "sheet": sheet_name,
-        "action": "update",
-        "row_index": row_index,
-        "row": cur
-    })
-
+# === START: genie_app.py (第 2A 段 - 解析查詢與紀錄增刪改，邏輯在 records_common) ===
 @genie_bp.route("/api/parse", methods=["POST"])
 def genie_parse():
-    if not _check_genie_pin(request):
-        return jsonify({"ok": False, "error": "Unauthorized"}), 401
-
-    body = request.get_json(silent=True) or {}
+    err_resp = require_pin(_pin_guard)
+    if err_resp:
+        return err_resp
+    body = request.get_json(silent=True)
+    err, status = validate_parse_body(body)
+    if err:
+        return jsonify(err), status
     text = str(body.get("text", "")).strip()
     prefer = str(body.get("engine", "gemini")).strip().lower()
     if not text and not body.get("image_b64"):
         return jsonify({"ok": False, "error": "請輸入內容、問題或上傳圖片"}), 400
-
     schema_hint = (
         "5 類新增紀錄格式：\n"
-        "1) accounting（記帳，支援數量/單價/總金額任填兩項）：{\"category\":\"accounting\",\"date\":\"YYYY-MM-DD\",\"sub_cat\":\"食|行|住|Kids|通訊|醫療|購物\",\"item\":\"項目\",\"qty\":1,\"unit_price\":0,\"amount\":0,\"note\":\"付款方式\"}\n"
+        "1) accounting（記帳，支援數量/單價/總金額任填兩項；公司預付 sub_cat 用「公司預付」）：{\"category\":\"accounting\",\"date\":\"YYYY-MM-DD\",\"sub_cat\":\"食|行|住|Kids|通訊|醫療|購物|公司預付\",\"item\":\"項目\",\"qty\":1,\"unit_price\":0,\"amount\":0,\"note\":\"付款方式\"}\n"
         "2) intake（飲食，無需營養值）：{\"category\":\"intake\",\"date\":\"YYYY-MM-DD\",\"item\":\"食物\",\"qty\":份量數字,\"unit\":\"單位(如g/份/碗)\"}\n"
         "3) inventory（庫存，入庫正數、消耗負數）：{\"category\":\"inventory\",\"date\":\"YYYY-MM-DD\",\"sub_cat\":\"牌子\",\"item\":\"物品\",\"qty\":數量,\"note\":\"單位\"}\n"
         "4) health（健康）：{\"category\":\"health\",\"date\":\"YYYY-MM-DD\",\"sub_cat\":\"Body Measurement\",\"item\":\"指標\",\"note\":\"數值連單位\"}\n"
         "5) skincare（護膚）：{\"category\":\"skincare\",\"date\":\"YYYY-MM-DD\",\"sub_cat\":\"早|晚\",\"item\":\"產品或儀器\",\"note\":\"皮膚狀況\"}"
     )
-
-    sheets = genie_gas.read_multi_sheets(
-        ["accounting", "intake", "Inventory", "medical record", "skincare"],
-        use_cache=False
-    )
-    records = _build_genie_records(sheets)
-    inv_block = build_inventory_prompt_block(sheets.get("Inventory", []), sub_col_name="牌子")
-    rec_summary = build_records_context(records, query_text=text, limit=100)
-    full_summary = (inv_block + "\n\n" + rec_summary).strip()
-
-    out = smart_parse_or_query(
-        text,
-        schema_hint,
-        full_summary,
-        prefer=prefer,
-        client_date=str(body.get("client_date") or ""),
-        client_time=str(body.get("client_time") or ""),
-        client_tz=str(body.get("client_tz") or ""),
-        image_b64=str(body.get("image_b64") or ""),
-        image_mime=str(body.get("image_mime") or "image/jpeg")
-    )
+    try:
+        sheets = genie_gas.read_multi_sheets(
+            ["accounting", "intake", "Inventory", "medical record", "skincare"],
+            use_cache=False)
+        records = _build_genie_records(sheets)
+        inv_block = build_inventory_prompt_block(sheets.get("Inventory", []), sub_col_name="牌子")
+        rec_summary = build_records_context(records, query_text=text, limit=100)
+        out = smart_parse_or_query(
+            text, schema_hint, (inv_block + "\n\n" + rec_summary).strip(),
+            prefer=prefer,
+            client_date=str(body.get("client_date") or ""),
+            client_time=str(body.get("client_time") or ""),
+            client_tz=str(body.get("client_tz") or ""),
+            image_b64=str(body.get("image_b64") or ""),
+            image_mime=str(body.get("image_mime") or "image/jpeg"))
+    except Exception:
+        return jsonify({"ok": False, "error": "處理失敗，請稍後再試"}), 500
     if not out.get("ok"):
-        return jsonify(out), 500
+        return jsonify({"ok": False, "error": "處理失敗，請稍後再試"}), 500
     return jsonify(out)
+
 
 @genie_bp.route("/api/record", methods=["POST"])
 def genie_record():
-    if not _check_genie_pin(request):
-        return jsonify({"ok": False, "error": "Unauthorized"}), 401
-
-    body = request.get_json(silent=True) or {}
-    sub = body.get("sub_action")
-
-    if sub == "delete_record":
-        row_id = str(body.get("row_id") or "")
-        if ":" not in row_id:
-            return jsonify({"ok": False, "error": "Invalid row_id"}), 400
-        sheet, idx_str = row_id.split(":", 1)
-        res = genie_gas.post_json({"sheet": sheet, "action": "delete", "row_index": int(idx_str)})
-        return jsonify({"ok": True, "res": res})
-
-    if sub == "edit_record":
-        row_id = str(body.get("row_id") or "")
-        sheet = row_id.split(":", 1)[0] if ":" in row_id else ""
-        f = body.get("fields") or {}
-        if sheet == "accounting":
-            q_v, u_v, a_v = calc_qty_unit_total(f.get("qty", 1), f.get("unit_price", 0), f.get("amount", 0))
-            res = _update_row_by_id(row_id, [
-                f.get("date", ""), f.get("sub_cat", ""), f.get("item", ""),
-                q_v, u_v, a_v, f.get("payment", "")
-            ])
-        elif sheet == "intake":
-            res = _update_row_by_id(row_id, [
-                f.get("date", ""), f.get("time", ""), f.get("item", ""),
-                f.get("qty", 1), f.get("unit", "份")
-            ])
-        elif sheet == "Inventory":
-            res = _update_row_by_id(row_id, [
-                f.get("date", ""), f.get("item", ""), f.get("brand", ""),
-                f.get("qty", 0), f.get("unit", ""), f.get("remain", "")
-            ])
-        elif sheet == "medical record":
-            res = _update_row_by_id(row_id, [
-                f.get("date", ""), f.get("sub_cat", ""), f.get("item", ""), f.get("value", "")
-            ])
-        elif sheet == "skincare":
-            res = _update_row_by_id(row_id, [
-                f.get("date", ""), f.get("ampm", ""), f.get("product", ""),
-                f.get("mode", ""), f.get("condition", "")
-            ])
-        else:
-            return jsonify({"ok": False, "error": "未知工作表"}), 400
-        return jsonify({"ok": True, "res": res})
-
-    items = body.get("items")
-    if not isinstance(items, list) or not items:
-        items = [body]
-
-    default_date = str(body.get("client_date") or get_hk_date_str()).strip()
-    now_time = str(body.get("client_time") or get_hk_time_str()).strip()
-    grouped = {}
-    pending_inv = []
-
-    for it in items:
-        cat = str(it.get("category") or "accounting").strip().lower()
-        date_str = str(it.get("date") or default_date).strip()
-        item_name = str(it.get("item") or "").strip()
-        if not item_name:
-            continue
-        sub_cat = str(it.get("sub_cat") or "").strip()
-        note = str(it.get("note") or "").strip()
-
-        if cat in ("intake", "diet"):
-            qty_val = it.get("qty") if it.get("qty") not in (None, "") else 1
-            unit_val = str(it.get("unit") or note or "份").strip()
-            grouped.setdefault("intake", []).append([date_str, now_time, item_name, qty_val, unit_val])
-        elif cat == "inventory":
-            qty = it.get("qty") if it.get("qty") is not None else (it.get("amount") or 1)
-            pending_inv.append({"date": date_str, "item": item_name, "sub": sub_cat, "delta": qty, "unit": note or "件"})
-        elif cat in ("health", "medical"):
-            val_str = note if note else str(it.get("amount") or "")
-            grouped.setdefault("medical record", []).append([date_str, sub_cat or "Body Measurement", item_name, val_str])
-        elif cat == "skincare":
-            grouped.setdefault("skincare", []).append([date_str, sub_cat or "晚", item_name, "", note])
-        else:
-            q_v, u_v, a_v = calc_qty_unit_total(it.get("qty", 1), it.get("unit_price", 0), it.get("amount", 0))
-            grouped.setdefault("accounting", []).append([date_str, sub_cat or "食", item_name, q_v, u_v, a_v, note or "八達通", 0])
-
-    if pending_inv:
-        existing_inv = genie_gas.read_sheet("Inventory", use_cache=False)
-        grouped["Inventory"] = calc_next_inventory_rows(existing_inv, pending_inv, sub_col_name="牌子")
-
-    for sheet_name, rows in grouped.items():
-        genie_gas.post_json({"sheet": sheet_name, "action": "append", "rows": rows})
-
-    return jsonify({"ok": True, "saved_count": sum(len(v) for v in grouped.values())})
-# === END: genie_app.py (第 2A 段 - 接上雙向金額計算、單據圖片識別與庫存最新結餘查詢引擎) ===
+    err_resp = require_pin(_pin_guard)
+    if err_resp:
+        return err_resp
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "輸入格式不正確"}), 400
+    out, status = handle_record_action(_genie_cfg, body)
+    return jsonify(out), status
+# === END: genie_app.py (第 2A 段) ===
 
 
 # === START: genie_app.py (第 2B 段 - Tags 增刪改、To-Do 與 Notes 共用呼叫 API) ===
 @genie_bp.route("/api/tags", methods=["POST"])
 def genie_tags():
-    if not _check_genie_pin(request):
-        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+    err_resp = require_pin(_pin_guard)
+    if err_resp:
+        return err_resp
 
-    out = handle_tag_action(genie_gas, "tags", request.get_json(silent=True) or {})
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "輸入格式不正確"}), 400
+    out = handle_tag_action(genie_gas, "tags", body)
     return jsonify(out), (200 if out.get("ok") else 400)
 
 @genie_bp.route("/api/todo", methods=["POST"])
 def genie_todo():
-    if not _check_genie_pin(request):
-        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+    err_resp = require_pin(_pin_guard)
+    if err_resp:
+        return err_resp
 
-    body = request.get_json(silent=True) or {}
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "輸入格式不正確"}), 400
     out = handle_todo_action(genie_gas, "to-do", body)
     if not out.get("ok"):
         return jsonify(out), 400
@@ -488,10 +239,13 @@ def genie_todo():
 
 @genie_bp.route("/api/notes", methods=["POST"])
 def genie_notes():
-    if not _check_genie_pin(request):
-        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+    err_resp = require_pin(_pin_guard)
+    if err_resp:
+        return err_resp
 
-    body = request.get_json(silent=True) or {}
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "輸入格式不正確"}), 400
     out = handle_notes_action(genie_gas, "notes", body)
     if not out.get("ok"):
         return jsonify(out), 400
@@ -661,9 +415,12 @@ GENIE_HTML_TABS = r'''  <div id="page-todo" class="page">
 # === END: genie_app.py (第 6 段 - 共用 To-Do 與 Notes 分頁及底部 3 分頁導航列 HTML) ===
 
 # === START: genie_app.py (第 7 段 - 前端 JS 核心狀態、PIN 驗證、Tag 快捷與儀表板載入) ===
-GENIE_JS_CORE = r'''<script>
+GENIE_JS_CORE = "<script>\n" + ESCAPE_JS + r'''
 const BASE_PATH = "/genie";
-let APP_PIN = localStorage.getItem("genie_pin") || "";
+// PIN lives in sessionStorage only (cleared when the tab/app closes);
+// drop any copy left in localStorage by older versions.
+localStorage.removeItem("genie_pin");
+let APP_PIN = sessionStorage.getItem("genie_pin") || "";
 let DASH_DATA = { records: [], inventory_summary: [], todos: [], todo_lists: [], notes: [], tags: [] };
 let CURRENT_FILTER = "all";
 
@@ -716,10 +473,10 @@ async function submitPin() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ pin: input })
     });
-    const data = await res.json();
-    if (data.ok) {
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.ok) {
       APP_PIN = input;
-      localStorage.setItem("genie_pin", APP_PIN);
+      sessionStorage.setItem("genie_pin", APP_PIN);
       document.getElementById("pinMask").classList.add("hidden");
       loadDash(false);
     } else {
@@ -736,13 +493,13 @@ async function loadDash(force = false) {
     const res = await fetch(BASE_PATH + "/api/dash" + (force ? "?force=1" : ""), {
       headers: { "X-App-Pin": APP_PIN }
     });
-    if (res.status === 401) {
+    if (res.status === 401 || res.status === 429 || res.status === 503) {
       document.getElementById("pinMask").classList.remove("hidden");
       setSync("未解鎖", false);
       return;
     }
-    const data = await res.json();
-    if (!data.ok) {
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
       setSync("讀取失敗", false);
       return;
     }
@@ -879,6 +636,7 @@ function openEditModal(idx) {
   const f = r.fields || {};
   const cat = r.category || "accounting";
   document.getElementById("editRowId").value = r.row_id || "";
+  document.getElementById("editRecordId").value = r.record_id || "";
   document.getElementById("editCategory").value = cat;
   document.getElementById("editModalTitle").textContent = "✏️ 修改紀錄（" + (r.cat_label || cat) + "）";
   const schema = GENIE_EDIT_SCHEMAS[cat] || GENIE_EDIT_SCHEMAS.accounting;
@@ -897,9 +655,12 @@ async function saveEditedRecord() {
   else fields = { date: g("ef_date"), ampm: g("ef_ampm"), product: g("ef_product"), mode: g("ef_mode"), condition: g("ef_condition") };
 
   setSync("更新中...");
-  const res = await fetch(BASE_PATH + "/api/record", { method: "POST", headers: apiHeaders(), body: JSON.stringify({ sub_action: "edit_record", row_id: document.getElementById("editRowId").value, fields }) });
-  const out = await res.json();
-  if (!out.ok) return alert(out.error || "更新失敗");
+  try {
+    const res = await fetch(BASE_PATH + "/api/record", { method: "POST", headers: apiHeaders(), body: JSON.stringify({ sub_action: "edit_record", row_id: document.getElementById("editRowId").value, record_id: document.getElementById("editRecordId").value, fields }) });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok || !out.ok) { alert(out.error || "更新失敗"); await loadDash(true); return; }
+    if (out.crosspost && !out.crosspost.ok) alert("已儲存，但同步到 Ops Purchasing 失敗，清單會標示未同步。");
+  } catch (e) { alert("連線失敗，未儲存"); return; }
   closeEditModal();
   await loadDash(true);
 }
@@ -907,9 +668,12 @@ async function saveEditedRecord() {
 async function deleteCurrentRecord() {
   if (!confirm("確定要永久刪除這筆紀錄？")) return;
   setSync("刪除中...");
-  const res = await fetch(BASE_PATH + "/api/record", { method: "POST", headers: apiHeaders(), body: JSON.stringify({ sub_action: "delete_record", row_id: document.getElementById("editRowId").value }) });
-  const out = await res.json();
-  if (!out.ok) return alert(out.error || "刪除失敗");
+  try {
+    const res = await fetch(BASE_PATH + "/api/record", { method: "POST", headers: apiHeaders(), body: JSON.stringify({ sub_action: "delete_record", row_id: document.getElementById("editRowId").value, record_id: document.getElementById("editRecordId").value }) });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok || !out.ok) { alert(out.error || "刪除失敗"); await loadDash(true); return; }
+    if (out.crosspost && !out.crosspost.ok) alert("已刪除，但 Ops 同步刪除失敗。");
+  } catch (e) { alert("連線失敗，未刪除"); return; }
   closeEditModal();
   await loadDash(true);
 }
@@ -924,7 +688,10 @@ function renderRecords() {
   listEl.innerHTML = filtered.slice(0, 45).map(r => {
     const amt = Number(r.amount || 0);
     const amtText = amt ? "$" + amt.toLocaleString() : "";
-    return '<div class="list-item"><div style="flex:1;"><div style="font-weight:700;font-size:14px;"><span class="badge">' + (r.cat_label || r.category) + '</span> ' + (r.item || "") + '</div><div class="muted" style="margin-top:3px;">' + (r.date || "") + (r.sub_cat ? " · " + r.sub_cat : "") + (r.note ? " · " + r.note : "") + '</div></div><div style="display:flex;align-items:center;gap:6px;"><span style="font-weight:700;font-size:14px;">' + amtText + '</span><button class="icon-btn" style="padding:3px 7px;" onclick="openEditModal(' + r._origIdx + ')">編輯</button></div></div>';
+    const warn = r.crosspost_ok === false
+      ? '<div style="margin-top:3px;color:var(--danger);font-size:12px;">⚠️ 未同步到 Ops <button class="btn btn-sub btn-sm" data-record-id="' + escapeAttr(r.record_id || "") + '" onclick="retryCrosspost(this)">重試同步</button></div>'
+      : "";
+    return '<div class="list-item"><div style="flex:1;"><div style="font-weight:700;font-size:14px;"><span class="badge">' + escapeHtml(r.cat_label || r.category) + '</span> ' + escapeHtml(r.item || "") + '</div><div class="muted" style="margin-top:3px;">' + escapeHtml(r.date || "") + (r.sub_cat ? " · " + escapeHtml(r.sub_cat) : "") + (r.note ? " · " + escapeHtml(r.note) : "") + '</div>' + warn + '</div><div style="display:flex;align-items:center;gap:6px;"><span style="font-weight:700;font-size:14px;">' + escapeHtml(amtText) + '</span><button class="icon-btn" style="padding:3px 7px;" data-edit-idx="' + r._origIdx + '" onclick="openEditModal(Number(this.dataset.editIdx))">編輯</button></div></div>';
   }).join("");
 }
 '''

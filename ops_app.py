@@ -1,16 +1,10 @@
 # === START: ops_app.py (第 1A 段 - 藍圖設定、PIN 驗證與引入四大共用模組) ===
-import os
 import json
 import zlib
 import struct
-import traceback
 from concurrent.futures import ThreadPoolExecutor
 from flask import Blueprint, request, jsonify, redirect, Response
-from shared_core import (
-    ops_gas,
-    get_hk_date_str,
-    get_hk_iso_str,
-)
+from shared_core import ops_gas
 from todo_module import (
     parse_todo_sheet,
     handle_todo_action,
@@ -24,14 +18,13 @@ from notes_module import (
     NOTES_JS_LOGIC,
 )
 from record_module import (
-    calc_qty_unit_total,
     smart_parse_or_query,
     build_records_context,
     EDIT_MODAL_HTML,
     RECORD_JS_COMMON,
 )
 from cal_module import (
-    fetch_cal_events,
+    fetch_cal_events_result,
     handle_cal_action,
     CAL_HTML_CARD,
     CAL_JS_LOGIC,
@@ -39,8 +32,17 @@ from cal_module import (
 from inventory_module import (
     get_latest_inventory_summary,
     build_inventory_prompt_block,
-    calc_next_inventory_rows,
     INVENTORY_JS_HELPER,
+)
+from hub_common import ESCAPE_JS
+from records_common import (
+    OPS_SPECS,
+    backfill_record_ids,
+    build_records,
+    handle_record_action,
+    make_system_config,
+    require_pin,
+    validate_parse_body,
 )
 
 from tag_module import (
@@ -68,122 +70,17 @@ def _make_ops_png_192():
     ihdr = struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0)
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b"")
 
-def _check_ops_pin(req):
-    expected_pin = os.environ.get("OPS_PIN", "").strip()
-    if not expected_pin:
-        return True
-    provided_pin = req.headers.get("X-App-Pin", "").strip()
-    if not provided_pin and req.is_json:
-        body = req.get_json(silent=True) or {}
-        provided_pin = str(body.get("pin", "")).strip()
-    if not provided_pin:
-        provided_pin = req.args.get("pin", "").strip()
-    return provided_pin == expected_pin
+# Separate PIN, GAS client and sheets from Genie; shared record logic
+# lives in records_common.
+_ops_cfg = make_system_config(
+    "ops", ops_gas, OPS_SPECS, "OPS_PIN", inventory_sub_col="位置(選填)")
+_pin_guard = _ops_cfg["pin_guard"]
 
-def _safe_num(val, default=0):
-    if val in (None, ""):
-        return default
-    try:
-        s = str(val).replace("$", "").replace(",", "").strip()
-        f = float(s)
-        return int(f) if f.is_integer() else round(f, 2)
-    except Exception:
-        return default
-
-def _rows_to_dicts(values, sheet_name):
-    if not values or not isinstance(values, list) or len(values) < 2:
-        return []
-    headers = [str(h).strip() for h in values[0]]
-    items = []
-    for idx, row in enumerate(values[1:], start=2):
-        if not isinstance(row, list):
-            continue
-        row_obj = {"row_id": f"{sheet_name}:{idx}", "_row_index": idx, "_sheet": sheet_name}
-        for col_i, h in enumerate(headers):
-            val = row[col_i] if col_i < len(row) else ""
-            row_obj[h] = val
-        items.append(row_obj)
-    return items
 
 def _build_ops_records(sheets):
-    records = []
+    return build_records(sheets, _ops_cfg)
 
-    for r in reversed(_rows_to_dicts(sheets.get("Maintenance", []), "Maintenance")):
-        if not r.get("項目") and not r.get("日期"):
-            continue
-        d_str = str(r.get("日期") or "")[:10]
-        dept_s = str(r.get("維修部門") or "")
-        item_s = str(r.get("項目") or "")
-        loc_s = str(r.get("位置") or "")
-        fee_s = _safe_num(r.get("費用"), 0)
-        person_s = str(r.get("維修人") or "")
-        note_parts = [p for p in [loc_s, f"師傅:{person_s}" if person_s else ""] if p]
-        records.append({
-            "row_id": r["row_id"],
-            "category": "maintenance",
-            "cat_label": "🔧 維修",
-            "date": d_str,
-            "item": item_s,
-            "amount": fee_s,
-            "sub_cat": dept_s,
-            "note": " · ".join(note_parts),
-            "fields": {
-                "date": d_str, "dept": dept_s, "item": item_s,
-                "location": loc_s, "amount": fee_s, "person": person_s
-            }
-        })
 
-    for r in reversed(_rows_to_dicts(sheets.get("Purchasing", []), "Purchasing")):
-        if not r.get("項目") and not r.get("日期"):
-            continue
-        d_str = str(r.get("日期") or "")[:10]
-        dept_s = str(r.get("部門") or "")
-        item_s = str(r.get("項目") or "")
-        qty_s = _safe_num(r.get("數量"), 1)
-        unit_p = _safe_num(r.get("單價"), 0)
-        tot_a = _safe_num(r.get("總金額"), unit_p)
-        records.append({
-            "row_id": r["row_id"],
-            "category": "purchasing",
-            "cat_label": "🛒 採購",
-            "date": d_str,
-            "item": item_s,
-            "amount": tot_a,
-            "sub_cat": dept_s,
-            "note": f"數量:{qty_s} · 單價:${unit_p}",
-            "fields": {
-                "date": d_str, "dept": dept_s, "item": item_s,
-                "qty": qty_s, "unit_price": unit_p, "amount": tot_a
-            }
-        })
-
-    for r in reversed(_rows_to_dicts(sheets.get("Inventory", []), "Inventory")):
-        if not r.get("項目"):
-            continue
-        d_str = str(r.get("日期") or "")[:10]
-        item_s = str(r.get("項目") or "")
-        loc_s = str(r.get("位置(選填)") or r.get("位置") or "")
-        qty_s = _safe_num(r.get("數量"), 0)
-        unit_s = str(r.get("單位") or "")
-        tot_s = r.get("總數") if r.get("總數") != "" else ""
-        note_txt = f"{qty_s}{unit_s}" + (f" (總數:{tot_s}{unit_s})" if tot_s != "" else "")
-        records.append({
-            "row_id": r["row_id"],
-            "category": "inventory",
-            "cat_label": "📦 庫存",
-            "date": d_str,
-            "item": item_s,
-            "amount": 0,
-            "sub_cat": loc_s or "庫存",
-            "note": note_txt,
-            "fields": {
-                "date": d_str, "item": item_s, "location": loc_s,
-                "qty": qty_s, "unit": unit_s, "total": tot_s
-            }
-        })
-
-    records.sort(key=lambda x: str(x.get("date") or ""), reverse=True)
-    return records
 # === END: ops_app.py (第 1A 段 - 藍圖設定、PIN 驗證與引入庫存模組) ===
 
 
@@ -221,227 +118,158 @@ def ops_manifest():
 
 @ops_bp.route("/api/auth", methods=["POST"])
 def ops_auth():
-    if _check_ops_pin(request):
-        return jsonify({"ok": True})
-    return jsonify({"ok": False, "error": "PIN 碼錯誤"}), 401
+    err_resp = require_pin(_pin_guard)
+    if err_resp:
+        return err_resp
+    return jsonify({"ok": True})
 
 @ops_bp.route("/api/dash", methods=["GET"])
 def ops_dash():
-    if not _check_ops_pin(request):
-        return jsonify({"ok": False, "error": "Unauthorized"}), 401
-
+    err_resp = require_pin(_pin_guard)
+    if err_resp:
+        return err_resp
     try:
         force = request.args.get("force") == "1"
         if force:
             ops_gas.clear_cache()
-
         if not ops_gas.url:
-            return jsonify({"ok": False, "error": "Missing OPS_GAS_URL"}), 500
-
+            return jsonify({"ok": False, "error": "資料服務未設定"}), 500
         target_sheets = ["Maintenance", "Purchasing", "Inventory", "to-do", "Tags", "notes"]
         with ThreadPoolExecutor(max_workers=2) as pool:
             f_sheets = pool.submit(ops_gas.read_multi_sheets, target_sheets, not force)
-            f_events = pool.submit(fetch_cal_events, ops_gas, 30, not force)
+            f_events = pool.submit(fetch_cal_events_result, ops_gas, 30, not force)
             sheets = f_sheets.result()
-            events = f_events.result()
-
-        records = _build_ops_records(sheets)
-        inv_summary = get_latest_inventory_summary(sheets.get("Inventory", []), sub_col_name="位置(選填)")
+            cal_result = f_events.result()
+            events = cal_result.get("events", []) if isinstance(cal_result, dict) else []
+            events_error = None if (isinstance(cal_result, dict) and cal_result.get("ok")) else "日曆讀取失敗"
+        backfill_record_ids(sheets, _ops_cfg)
         todos, todo_lists = parse_todo_sheet(sheets.get("to-do", []), "to-do")
-        notes = parse_notes_sheet(sheets.get("notes", []), "notes")
-
-        tags = parse_tags_sheet(sheets.get("Tags", []))
-
-
-
         return jsonify({
             "ok": True,
-            "records": records,
-            "inventory_summary": inv_summary,
+            "records": _build_ops_records(sheets),
+            "inventory_summary": get_latest_inventory_summary(
+                sheets.get("Inventory", []), sub_col_name="位置(選填)"),
             "todos": todos,
             "todo_lists": todo_lists,
-            "notes": notes,
+            "notes": parse_notes_sheet(sheets.get("notes", []), "notes"),
             "events": events,
-            "tags": tags
+            "events_error": events_error,
+            "tags": parse_tags_sheet(sheets.get("Tags", [])),
         })
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e), "trace": traceback.format_exc()[-400:]}), 500
+    except Exception:
+        # Generic message only — never leak exception text or tracebacks.
+        return jsonify({"ok": False, "error": "讀取失敗，請稍後再試"}), 500
 # === END: ops_app.py (第 1B 段 - SW、綠色 PNG 圖示、純粹 Ops Manifest 與 /api/dash 並行讀取路由) ===
 
 
 
-# === START: ops_app.py (第 2 段 - Ops 維修採購庫存解析寫入查詢、編輯刪除、Tags、To-Do、Notes 與 Calendar API) ===
-def _update_ops_row_by_id(row_id, new_cells):
-    if not row_id or ":" not in str(row_id):
-        return {"ok": False, "error": "Invalid row_id"}
-    sheet_name, idx_str = str(row_id).split(":", 1)
-    row_index = int(idx_str)
-    values = ops_gas.read_sheet(sheet_name, use_cache=False)
-    if not values or len(values) < row_index:
-        return {"ok": False, "error": "Row not found"}
-    cur = list(values[row_index - 1])
-    for i, val in enumerate(new_cells):
-        if val is None:
-            continue
-        if i < len(cur):
-            cur[i] = val
-        else:
-            cur.append(val)
-    return ops_gas.post_json({
-        "sheet": sheet_name,
-        "action": "update",
-        "row_index": row_index,
-        "row": cur
-    })
-
+# === START: ops_app.py (第 2 段 - 解析查詢與紀錄增刪改，邏輯在 records_common) ===
 @ops_bp.route("/api/parse", methods=["POST"])
 def ops_parse():
-    if not _check_ops_pin(request):
-        return jsonify({"ok": False, "error": "Unauthorized"}), 401
-
-    body = request.get_json(silent=True) or {}
+    err_resp = require_pin(_pin_guard)
+    if err_resp:
+        return err_resp
+    body = request.get_json(silent=True)
+    err, status = validate_parse_body(body)
+    if err:
+        return jsonify(err), status
     text = str(body.get("text", "")).strip()
     prefer = str(body.get("engine", "gemini")).strip().lower()
     if not text and not body.get("image_b64"):
         return jsonify({"ok": False, "error": "請輸入內容、問題或上傳圖片"}), 400
-
     schema_hint = (
         "3 類 Ops 新增紀錄格式：\n"
         "1) maintenance（維修紀錄）：{\"category\":\"maintenance\",\"date\":\"YYYY-MM-DD\",\"dept\":\"水吧|廚房|樓面|廳面|公司\",\"item\":\"維修項目\",\"location\":\"位置\",\"amount\":費用數字,\"person\":\"維修人\"}\n"
         "2) purchasing（採購紀錄，支援數量/單價/總金額任填兩項）：{\"category\":\"purchasing\",\"date\":\"YYYY-MM-DD\",\"dept\":\"水吧|廚房|樓面|公司\",\"item\":\"採購項目\",\"qty\":1,\"unit_price\":0,\"amount\":0}\n"
         "3) inventory（庫存紀錄，入庫正數、消耗負數）：{\"category\":\"inventory\",\"date\":\"YYYY-MM-DD\",\"item\":\"物品名稱\",\"location\":\"位置(選填)\",\"qty\":數量,\"unit\":\"單位(如條/個/盞/盒)\"}"
     )
-
-    sheets = ops_gas.read_multi_sheets(["Maintenance", "Purchasing", "Inventory"], use_cache=False)
-    records = _build_ops_records(sheets)
-    inv_block = build_inventory_prompt_block(sheets.get("Inventory", []), sub_col_name="位置(選填)")
-    rec_summary = build_records_context(records, query_text=text, limit=100)
-    full_summary = (inv_block + "\n\n" + rec_summary).strip()
-
-    out = smart_parse_or_query(
-        text,
-        schema_hint,
-        full_summary,
-        prefer=prefer,
-        client_date=str(body.get("client_date") or ""),
-        client_time=str(body.get("client_time") or ""),
-        client_tz=str(body.get("client_tz") or ""),
-        image_b64=str(body.get("image_b64") or ""),
-        image_mime=str(body.get("image_mime") or "image/jpeg")
-    )
+    try:
+        sheets = ops_gas.read_multi_sheets(
+            ["Maintenance", "Purchasing", "Inventory"], use_cache=False)
+        records = _build_ops_records(sheets)
+        inv_block = build_inventory_prompt_block(
+            sheets.get("Inventory", []), sub_col_name="位置(選填)")
+        rec_summary = build_records_context(records, query_text=text, limit=100)
+        out = smart_parse_or_query(
+            text, schema_hint, (inv_block + "\n\n" + rec_summary).strip(),
+            prefer=prefer,
+            client_date=str(body.get("client_date") or ""),
+            client_time=str(body.get("client_time") or ""),
+            client_tz=str(body.get("client_tz") or ""),
+            image_b64=str(body.get("image_b64") or ""),
+            image_mime=str(body.get("image_mime") or "image/jpeg"))
+    except Exception:
+        return jsonify({"ok": False, "error": "處理失敗，請稍後再試"}), 500
     if not out.get("ok"):
-        return jsonify(out), 500
+        return jsonify({"ok": False, "error": "處理失敗，請稍後再試"}), 500
     return jsonify(out)
+
 
 @ops_bp.route("/api/record", methods=["POST"])
 def ops_record():
-    if not _check_ops_pin(request):
-        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+    err_resp = require_pin(_pin_guard)
+    if err_resp:
+        return err_resp
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "輸入格式不正確"}), 400
+    out, status = handle_record_action(_ops_cfg, body)
+    return jsonify(out), status
 
-    body = request.get_json(silent=True) or {}
-    sub = body.get("sub_action")
 
-    if sub == "delete_record":
-        row_id = str(body.get("row_id") or "")
-        if ":" not in row_id:
-            return jsonify({"ok": False, "error": "Invalid row_id"}), 400
-        sheet, idx_str = row_id.split(":", 1)
-        res = ops_gas.post_json({"sheet": sheet, "action": "delete", "row_index": int(idx_str)})
-        return jsonify({"ok": True, "res": res})
+def _dict_body_or_400():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return None, (jsonify({"ok": False, "error": "輸入格式不正確"}), 400)
+    return body, None
 
-    if sub == "edit_record":
-        row_id = str(body.get("row_id") or "")
-        sheet = row_id.split(":", 1)[0] if ":" in row_id else ""
-        f = body.get("fields") or {}
-        if sheet == "Maintenance":
-            res = _update_ops_row_by_id(row_id, [
-                f.get("date", ""), f.get("dept", ""), f.get("item", ""),
-                f.get("location", ""), f.get("amount", 0), f.get("person", "")
-            ])
-        elif sheet == "Purchasing":
-            q_v, u_v, a_v = calc_qty_unit_total(f.get("qty", 1), f.get("unit_price", 0), f.get("amount", 0))
-            res = _update_ops_row_by_id(row_id, [
-                f.get("date", ""), f.get("dept", ""), f.get("item", ""), q_v, u_v, a_v
-            ])
-        elif sheet == "Inventory":
-            res = _update_ops_row_by_id(row_id, [
-                f.get("date", ""), f.get("item", ""), f.get("location", ""),
-                f.get("qty", 0), f.get("unit", ""), f.get("total", "")
-            ])
-        else:
-            return jsonify({"ok": False, "error": "未知工作表"}), 400
-        return jsonify({"ok": True, "res": res})
-
-    items = body.get("items")
-    if not isinstance(items, list) or not items:
-        items = [body]
-
-    default_date = str(body.get("client_date") or get_hk_date_str()).strip()
-    grouped = {}
-    pending_inv = []
-
-    for it in items:
-        cat = str(it.get("category") or "maintenance").strip().lower()
-        date_str = str(it.get("date") or default_date).strip()
-        item_name = str(it.get("item") or "").strip()
-        if not item_name:
-            continue
-
-        if cat == "purchasing":
-            dept = str(it.get("dept") or "公司").strip()
-            q_v, u_v, a_v = calc_qty_unit_total(it.get("qty", 1), it.get("unit_price", 0), it.get("amount", 0))
-            grouped.setdefault("Purchasing", []).append([date_str, dept, item_name, q_v, u_v, a_v])
-        elif cat == "inventory":
-            loc = str(it.get("location") or "").strip()
-            qty = it.get("qty") if it.get("qty") not in (None, "") else 1
-            unit = str(it.get("unit") or "個").strip()
-            pending_inv.append({"date": date_str, "item": item_name, "sub": loc, "delta": qty, "unit": unit})
-        else:
-            dept = str(it.get("dept") or "公司").strip()
-            loc = str(it.get("location") or "").strip()
-            amt = it.get("amount") or 0
-            person = str(it.get("person") or "").strip()
-            grouped.setdefault("Maintenance", []).append([date_str, dept, item_name, loc, amt, person])
-
-    if pending_inv:
-        existing_inv = ops_gas.read_sheet("Inventory", use_cache=False)
-        grouped["Inventory"] = calc_next_inventory_rows(existing_inv, pending_inv, sub_col_name="位置(選填)")
-
-    for sheet_name, rows in grouped.items():
-        ops_gas.post_json({"sheet": sheet_name, "action": "append", "rows": rows})
-
-    return jsonify({"ok": True, "saved_count": sum(len(v) for v in grouped.values())})
 
 @ops_bp.route("/api/tags", methods=["POST"])
 def ops_tags():
-    if not _check_ops_pin(request):
-        return jsonify({"ok": False, "error": "Unauthorized"}), 401
-    out = handle_tag_action(ops_gas, "Tags", request.get_json(silent=True) or {})
+    err_resp = require_pin(_pin_guard)
+    if err_resp:
+        return err_resp
+    body, err_resp = _dict_body_or_400()
+    if err_resp:
+        return err_resp
+    out = handle_tag_action(ops_gas, "Tags", body)
     return jsonify(out), (200 if out.get("ok") else 400)
-
 
 
 @ops_bp.route("/api/todo", methods=["POST"])
 def ops_todo():
-    if not _check_ops_pin(request):
-        return jsonify({"ok": False, "error": "Unauthorized"}), 401
-    out = handle_todo_action(ops_gas, "to-do", request.get_json(silent=True) or {})
+    err_resp = require_pin(_pin_guard)
+    if err_resp:
+        return err_resp
+    body, err_resp = _dict_body_or_400()
+    if err_resp:
+        return err_resp
+    out = handle_todo_action(ops_gas, "to-do", body)
     return jsonify(out), (200 if out.get("ok") else 400)
+
 
 @ops_bp.route("/api/notes", methods=["POST"])
 def ops_notes():
-    if not _check_ops_pin(request):
-        return jsonify({"ok": False, "error": "Unauthorized"}), 401
-    out = handle_notes_action(ops_gas, "notes", request.get_json(silent=True) or {})
+    err_resp = require_pin(_pin_guard)
+    if err_resp:
+        return err_resp
+    body, err_resp = _dict_body_or_400()
+    if err_resp:
+        return err_resp
+    out = handle_notes_action(ops_gas, "notes", body)
     return jsonify(out), (200 if out.get("ok") else 400)
+
 
 @ops_bp.route("/api/cal", methods=["POST"])
 def ops_cal():
-    if not _check_ops_pin(request):
-        return jsonify({"ok": False, "error": "Unauthorized"}), 401
-    out = handle_cal_action(ops_gas, request.get_json(silent=True) or {})
+    err_resp = require_pin(_pin_guard)
+    if err_resp:
+        return err_resp
+    body, err_resp = _dict_body_or_400()
+    if err_resp:
+        return err_resp
+    out = handle_cal_action(ops_gas, body)
     return jsonify(out), (200 if out.get("ok") else 400)
-# === END: ops_app.py (第 2 段 - Ops 維修採購庫存解析寫入查詢、編輯刪除、Tags、To-Do、Notes 與 Calendar API) ===
 
 
 # === START: ops_app.py (第 3 段 - HTML 頭部、綠色 Favicon 與雙主題 CSS 4 分頁版) ===
@@ -596,9 +424,12 @@ OPS_HTML_BODY = EDIT_MODAL_HTML + TAG_MODAL_HTML + r'''<body>
 # === END: ops_app.py (第 4 段 - 綠色頂部列、純圖示 📷 拍照 + 🖼️ 選圖與 4 分頁 HTML) ===
 
 # === START: ops_app.py (第 5 段 - 前端 JS 核心狀態、PIN 驗證、Tag 快捷與儀表板載入含 Notes) ===
-OPS_JS_CORE = r'''<script>
+OPS_JS_CORE = "<script>\n" + ESCAPE_JS + r'''
 const BASE_PATH = "/ops";
-let APP_PIN = localStorage.getItem("ops_pin") || "";
+// PIN lives in sessionStorage only; drop any localStorage copy from
+// older versions.
+localStorage.removeItem("ops_pin");
+let APP_PIN = sessionStorage.getItem("ops_pin") || "";
 let DASH_DATA = { records: [], inventory_summary: [], todos: [], todo_lists: [], notes: [], events: [], tags: [] };
 let CURRENT_FILTER = "all";
 
@@ -651,10 +482,10 @@ async function submitPin() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ pin: input })
     });
-    const data = await res.json();
-    if (data.ok) {
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.ok) {
       APP_PIN = input;
-      localStorage.setItem("ops_pin", APP_PIN);
+      sessionStorage.setItem("ops_pin", APP_PIN);
       document.getElementById("pinMask").classList.add("hidden");
       loadDash(false);
     } else {
@@ -671,13 +502,13 @@ async function loadDash(force = false) {
     const res = await fetch(BASE_PATH + "/api/dash" + (force ? "?force=1" : ""), {
       headers: { "X-App-Pin": APP_PIN }
     });
-    if (res.status === 401) {
+    if (res.status === 401 || res.status === 429 || res.status === 503) {
       document.getElementById("pinMask").classList.remove("hidden");
       setSync("未解鎖", false);
       return;
     }
-    const data = await res.json();
-    if (!data.ok) {
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
       setSync("讀取失敗", false);
       return;
     }
@@ -781,6 +612,7 @@ function openEditModal(idx) {
   const f = r.fields || {};
   const cat = r.category || "maintenance";
   document.getElementById("editRowId").value = r.row_id || "";
+  document.getElementById("editRecordId").value = r.record_id || "";
   document.getElementById("editCategory").value = cat;
   document.getElementById("editModalTitle").textContent = "✏️ 修改紀錄（" + (r.cat_label || cat) + "）";
   const schema = OPS_EDIT_SCHEMAS[cat] || OPS_EDIT_SCHEMAS.maintenance;
@@ -797,9 +629,11 @@ async function saveEditedRecord() {
   else fields = { date: g("ef_date"), dept: g("ef_dept"), item: g("ef_item"), location: g("ef_location"), amount: Number(g("ef_amount") || 0), person: g("ef_person") };
 
   setSync("更新中...");
-  const res = await fetch(BASE_PATH + "/api/record", { method: "POST", headers: apiHeaders(), body: JSON.stringify({ sub_action: "edit_record", row_id: document.getElementById("editRowId").value, fields }) });
-  const out = await res.json();
-  if (!out.ok) return alert(out.error || "更新失敗");
+  try {
+    const res = await fetch(BASE_PATH + "/api/record", { method: "POST", headers: apiHeaders(), body: JSON.stringify({ sub_action: "edit_record", row_id: document.getElementById("editRowId").value, record_id: document.getElementById("editRecordId").value, fields }) });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok || !out.ok) { alert(out.error || "更新失敗"); await loadDash(true); return; }
+  } catch (e) { alert("連線失敗，未儲存"); return; }
   closeEditModal();
   await loadDash(true);
 }
@@ -807,9 +641,11 @@ async function saveEditedRecord() {
 async function deleteCurrentRecord() {
   if (!confirm("確定要永久刪除這筆紀錄？")) return;
   setSync("刪除中...");
-  const res = await fetch(BASE_PATH + "/api/record", { method: "POST", headers: apiHeaders(), body: JSON.stringify({ sub_action: "delete_record", row_id: document.getElementById("editRowId").value }) });
-  const out = await res.json();
-  if (!out.ok) return alert(out.error || "刪除失敗");
+  try {
+    const res = await fetch(BASE_PATH + "/api/record", { method: "POST", headers: apiHeaders(), body: JSON.stringify({ sub_action: "delete_record", row_id: document.getElementById("editRowId").value, record_id: document.getElementById("editRecordId").value }) });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok || !out.ok) { alert(out.error || "刪除失敗"); await loadDash(true); return; }
+  } catch (e) { alert("連線失敗，未刪除"); return; }
   closeEditModal();
   await loadDash(true);
 }
@@ -824,7 +660,7 @@ function renderRecords() {
   listEl.innerHTML = filtered.slice(0, 45).map(r => {
     const amt = Number(r.amount || 0);
     const amtText = amt ? "$" + amt.toLocaleString() : "";
-    return '<div class="list-item"><div style="flex:1;"><div style="font-weight:700;font-size:14px;"><span class="badge">' + (r.cat_label || r.category) + '</span> ' + (r.item || "") + '</div><div class="muted" style="margin-top:3px;">' + (r.date || "") + (r.sub_cat ? " · " + r.sub_cat : "") + (r.note ? " · " + r.note : "") + '</div></div><div style="display:flex;align-items:center;gap:6px;"><span style="font-weight:700;font-size:14px;">' + amtText + '</span><button class="icon-btn" style="padding:3px 7px;" onclick="openEditModal(' + r._origIdx + ')">編輯</button></div></div>';
+    return '<div class="list-item"><div style="flex:1;"><div style="font-weight:700;font-size:14px;"><span class="badge">' + escapeHtml(r.cat_label || r.category) + '</span> ' + escapeHtml(r.item || "") + '</div><div class="muted" style="margin-top:3px;">' + escapeHtml(r.date || "") + (r.sub_cat ? " · " + escapeHtml(r.sub_cat) : "") + (r.note ? " · " + escapeHtml(r.note) : "") + '</div></div><div style="display:flex;align-items:center;gap:6px;"><span style="font-weight:700;font-size:14px;">' + escapeHtml(amtText) + '</span><button class="icon-btn" style="padding:3px 7px;" data-edit-idx="' + r._origIdx + '" onclick="openEditModal(Number(this.dataset.editIdx))">編輯</button></div></div>';
   }).join("");
 }
 
