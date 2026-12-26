@@ -10,12 +10,6 @@ from todo_module import (
     TODO_HTML_CARD,
     TODO_JS_LOGIC,
 )
-from notes_module import (
-    parse_notes_sheet,
-    handle_notes_action,
-    NOTES_HTML_CARD,
-    NOTES_JS_LOGIC,
-)
 from record_module import (
     smart_parse_or_query,
     build_records_context,
@@ -131,7 +125,7 @@ def genie_dash():
             return jsonify({"ok": False, "error": "資料服務未設定"}), 500
         target_sheets = [
             "accounting", "intake", "Inventory", "medical record",
-            "skincare", "to-do", "notes", "tags",
+            "skincare", "to-do", "tags",
         ]
         sheets = genie_gas.read_multi_sheets(target_sheets, use_cache=not force)
         backfill_record_ids(sheets, _genie_cfg)
@@ -144,7 +138,6 @@ def genie_dash():
                 sheets.get("Inventory", []), sub_col_name="牌子"),
             "todos": todos,
             "todo_lists": todo_lists,
-            "notes": parse_notes_sheet(sheets.get("notes", []), "notes"),
             "tags": parse_tags_sheet(sheets.get("tags", [])),
         })
     except Exception:
@@ -210,7 +203,7 @@ def genie_record():
 # === END: genie_app.py (第 2A 段) ===
 
 
-# === START: genie_app.py (第 2B 段 - Tags 增刪改、To-Do 與 Notes 共用呼叫 API) ===
+# === START: genie_app.py (第 2B 段 - Tags 增刪改、To-Do 共用呼叫 API) ===
 @genie_bp.route("/api/tags", methods=["POST"])
 def genie_tags():
     err_resp = require_pin(_pin_guard)
@@ -237,20 +230,8 @@ def genie_todo():
         return jsonify(out), 400
     return jsonify(out)
 
-@genie_bp.route("/api/notes", methods=["POST"])
-def genie_notes():
-    err_resp = require_pin(_pin_guard)
-    if err_resp:
-        return err_resp
 
-    body = request.get_json(silent=True)
-    if not isinstance(body, dict):
-        return jsonify({"ok": False, "error": "輸入格式不正確"}), 400
-    out = handle_notes_action(genie_gas, "notes", body)
-    if not out.get("ok"):
-        return jsonify(out), 400
-    return jsonify(out)
-# === END: genie_app.py (第 2B 段 - Tags 增刪改、To-Do 與 Notes 共用呼叫 API) ===
+# === END: genie_app.py (第 2B 段 - Tags 增刪改、To-Do 共用呼叫 API) ===
 
 
 
@@ -396,23 +377,19 @@ GENIE_HTML_RECORD = EDIT_MODAL_HTML + r'''
 
 
 
-# === START: genie_app.py (第 6 段 - 共用 To-Do 與 Notes 分頁及底部 3 分頁導航列 HTML) ===
+# === START: genie_app.py (第 6 段 - 共用 To-Do 分頁及底部 2 分頁導航列 HTML) ===
 GENIE_HTML_TABS = r'''  <div id="page-todo" class="page">
 ''' + TODO_HTML_CARD + r'''
   </div>
 
-  <div id="page-notes" class="page">
-''' + NOTES_HTML_CARD + r'''
-  </div>
 </div>
 
 <nav class="bottom-nav">
   <button class="nav-btn active" onclick="switchTab('record', this)"><span class="ico">📝</span>Record</button>
   <button class="nav-btn" onclick="switchTab('todo', this)"><span class="ico">📌</span>To-Do</button>
-  <button class="nav-btn" onclick="switchTab('notes', this)"><span class="ico">📂</span>Notes</button>
 </nav>
 '''
-# === END: genie_app.py (第 6 段 - 共用 To-Do 與 Notes 分頁及底部 3 分頁導航列 HTML) ===
+# === END: genie_app.py (第 6 段 - 共用 To-Do 分頁及底部 2 分頁導航列 HTML) ===
 
 # === START: genie_app.py (第 7 段 - 前端 JS 核心狀態、PIN 驗證、Tag 快捷與儀表板載入) ===
 GENIE_JS_CORE = "<script>\n" + ESCAPE_JS + r'''
@@ -421,7 +398,7 @@ const BASE_PATH = "/genie";
 // drop any copy left in localStorage by older versions.
 localStorage.removeItem("genie_pin");
 let APP_PIN = sessionStorage.getItem("genie_pin") || "";
-let DASH_DATA = { records: [], inventory_summary: [], todos: [], todo_lists: [], notes: [], tags: [] };
+let DASH_DATA = { records: [], inventory_summary: [], todos: [], todo_lists: [], tags: [] };
 let CURRENT_FILTER = "all";
 
 function apiHeaders() {
@@ -508,13 +485,11 @@ async function loadDash(force = false) {
       inventory_summary: data.inventory_summary || [],
       todos: data.todos || [],
       todo_lists: data.todo_lists || [],
-      notes: data.notes || [],
       tags: data.tags || []
     };
     renderTags();
     renderRecords();
     renderTodos();
-    renderNotes();
     setSync("已同步");
   } catch (e) {
     setSync("離線", false);
@@ -733,7 +708,6 @@ def genie_app_page():
         + GENIE_JS_RECORD
         + GENIE_JS_RECORD_LIST
         + TODO_JS_LOGIC
-        + NOTES_JS_LOGIC
         + GENIE_JS_INIT
     )
     return Response(full_html, mimetype="text/html")
