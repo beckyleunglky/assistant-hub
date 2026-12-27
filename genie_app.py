@@ -10,12 +10,6 @@ from todo_module import (
     TODO_HTML_CARD,
     TODO_JS_LOGIC,
 )
-from notes_module import (
-    parse_notes_sheet,
-    handle_notes_action,
-    NOTES_HTML_CARD,
-    NOTES_JS_LOGIC,
-)
 from record_module import (
     smart_parse_or_query,
     build_records_context,
@@ -131,7 +125,7 @@ def genie_dash():
             return jsonify({"ok": False, "error": "資料服務未設定"}), 500
         target_sheets = [
             "accounting", "intake", "Inventory", "medical record",
-            "skincare", "to-do", "notes", "tags",
+            "skincare", "to-do", "tags",
         ]
         sheets = genie_gas.read_multi_sheets(target_sheets, use_cache=not force)
         backfill_record_ids(sheets, _genie_cfg)
@@ -144,7 +138,6 @@ def genie_dash():
                 sheets.get("Inventory", []), sub_col_name="牌子"),
             "todos": todos,
             "todo_lists": todo_lists,
-            "notes": parse_notes_sheet(sheets.get("notes", []), "notes"),
             "tags": parse_tags_sheet(sheets.get("tags", [])),
         })
     except Exception:
@@ -169,7 +162,7 @@ def genie_parse():
         return jsonify({"ok": False, "error": "請輸入內容、問題或上傳圖片"}), 400
     schema_hint = (
         "5 類新增紀錄格式：\n"
-        "1) accounting（記帳，支援數量/單價/總金額任填兩項；公司預付 sub_cat 用「公司預付」）：{\"category\":\"accounting\",\"date\":\"YYYY-MM-DD\",\"sub_cat\":\"食|行|住|Kids|通訊|醫療|購物|公司預付\",\"item\":\"項目\",\"qty\":1,\"unit_price\":0,\"amount\":0,\"note\":\"付款方式\"}\n"
+        "1) accounting（記帳，支援數量/單價/總金額任填兩項；輸入以 CF 開頭代表公司預付，sub_cat 必須用「CF」（唔好寫公司預付），item 唔好重複 CF）：{\"category\":\"accounting\",\"date\":\"YYYY-MM-DD\",\"sub_cat\":\"食|行|住|Kids|通訊|醫療|購物|CF\",\"item\":\"項目\",\"qty\":1,\"unit_price\":0,\"amount\":0,\"note\":\"付款方式\"}\n"
         "2) intake（飲食，無需營養值）：{\"category\":\"intake\",\"date\":\"YYYY-MM-DD\",\"item\":\"食物\",\"qty\":份量數字,\"unit\":\"單位(如g/份/碗)\"}\n"
         "3) inventory（庫存，入庫正數、消耗負數）：{\"category\":\"inventory\",\"date\":\"YYYY-MM-DD\",\"sub_cat\":\"牌子\",\"item\":\"物品\",\"qty\":數量,\"note\":\"單位\"}\n"
         "4) health（健康）：{\"category\":\"health\",\"date\":\"YYYY-MM-DD\",\"sub_cat\":\"Body Measurement\",\"item\":\"指標\",\"note\":\"數值連單位\"}\n"
@@ -210,7 +203,7 @@ def genie_record():
 # === END: genie_app.py (第 2A 段) ===
 
 
-# === START: genie_app.py (第 2B 段 - Tags 增刪改、To-Do 與 Notes 共用呼叫 API) ===
+# === START: genie_app.py (第 2B 段 - Tags 增刪改、To-Do 共用呼叫 API) ===
 @genie_bp.route("/api/tags", methods=["POST"])
 def genie_tags():
     err_resp = require_pin(_pin_guard)
@@ -237,20 +230,8 @@ def genie_todo():
         return jsonify(out), 400
     return jsonify(out)
 
-@genie_bp.route("/api/notes", methods=["POST"])
-def genie_notes():
-    err_resp = require_pin(_pin_guard)
-    if err_resp:
-        return err_resp
 
-    body = request.get_json(silent=True)
-    if not isinstance(body, dict):
-        return jsonify({"ok": False, "error": "輸入格式不正確"}), 400
-    out = handle_notes_action(genie_gas, "notes", body)
-    if not out.get("ok"):
-        return jsonify(out), 400
-    return jsonify(out)
-# === END: genie_app.py (第 2B 段 - Tags 增刪改、To-Do 與 Notes 共用呼叫 API) ===
+# === END: genie_app.py (第 2B 段 - Tags 增刪改、To-Do 共用呼叫 API) ===
 
 
 
@@ -295,8 +276,19 @@ textarea { resize: vertical; min-height: 76px; }
 .pill.active { background: var(--primary); color: #fff; border-color: var(--primary); }
 .list-item { padding: 10px 0; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
 .list-item:last-child { border-bottom: none; padding-bottom: 0; }
+.day-bubble { background: var(--bg); border: 1px solid var(--border); border-radius: 14px; padding: 10px 12px 4px; margin-bottom: 10px; }
+.day-bubble-head { display: flex; justify-content: space-between; align-items: center; font-weight: 800; font-size: 13px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
+.day-bubble .list-item:last-child { border-bottom: none; }
+.skin-cal { display: grid; grid-template-columns: repeat(7, minmax(0,1fr)); gap: 4px; margin-bottom: 10px; }
+.skin-cal-wk { text-align: center; font-size: 11px; font-weight: 700; color: var(--muted); padding: 2px 0; }
+.skin-cal-cell { min-height: 64px; border: 1px solid var(--border); border-radius: 10px; padding: 4px; background: var(--bg); cursor: pointer; overflow: hidden; }
+.skin-cal-cell.today { border-color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }
+.skin-cal-cell.sel { background: var(--primary-soft); }
+.skin-cal-cell.empty { opacity: .45; }
+.skin-cal-day { font-size: 12px; font-weight: 800; }
+.skin-cal-item { font-size: 10px; line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .badge { display: inline-block; padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 600; background: var(--primary-soft); color: var(--primary); }
-.bottom-nav { position: fixed; bottom: 0; left: 0; right: 0; z-index: 40; background: var(--card); border-top: 1px solid var(--border); display: grid; grid-template-columns: repeat(3, 1fr); height: 62px; }
+.bottom-nav { position: fixed; bottom: 0; left: 0; right: 0; z-index: 40; background: var(--card); border-top: 1px solid var(--border); display: grid; grid-template-columns: repeat(2, 1fr); height: 62px; }
 .nav-btn { border: none; background: transparent; color: var(--muted); display: flex; flex-direction: column; align-items: center; justify-content: center; font-size: 11px; font-weight: 600; gap: 3px; cursor: pointer; }
 .nav-btn span.ico { font-size: 18px; }
 .nav-btn.active { color: var(--primary); }
@@ -383,7 +375,6 @@ GENIE_HTML_RECORD = EDIT_MODAL_HTML + r'''
         <button class="pill" onclick="filterRecords('accounting', this)">💰 記帳</button>
         <button class="pill" onclick="filterRecords('intake', this)">🍽️ 飲食</button>
         <button class="pill" onclick="filterRecords('inventory', this)">📦 庫存</button>
-        <button class="pill" onclick="filterRecords('health', this)">❤️ 健康</button>
         <button class="pill" onclick="filterRecords('skincare', this)">✨ 護膚</button>
       </div>
       <div id="invSummaryBox" class="hidden"></div>
@@ -396,23 +387,19 @@ GENIE_HTML_RECORD = EDIT_MODAL_HTML + r'''
 
 
 
-# === START: genie_app.py (第 6 段 - 共用 To-Do 與 Notes 分頁及底部 3 分頁導航列 HTML) ===
+# === START: genie_app.py (第 6 段 - 共用 To-Do 分頁及底部 2 分頁導航列 HTML) ===
 GENIE_HTML_TABS = r'''  <div id="page-todo" class="page">
 ''' + TODO_HTML_CARD + r'''
   </div>
 
-  <div id="page-notes" class="page">
-''' + NOTES_HTML_CARD + r'''
-  </div>
 </div>
 
 <nav class="bottom-nav">
   <button class="nav-btn active" onclick="switchTab('record', this)"><span class="ico">📝</span>Record</button>
   <button class="nav-btn" onclick="switchTab('todo', this)"><span class="ico">📌</span>To-Do</button>
-  <button class="nav-btn" onclick="switchTab('notes', this)"><span class="ico">📂</span>Notes</button>
 </nav>
 '''
-# === END: genie_app.py (第 6 段 - 共用 To-Do 與 Notes 分頁及底部 3 分頁導航列 HTML) ===
+# === END: genie_app.py (第 6 段 - 共用 To-Do 分頁及底部 2 分頁導航列 HTML) ===
 
 # === START: genie_app.py (第 7 段 - 前端 JS 核心狀態、PIN 驗證、Tag 快捷與儀表板載入) ===
 GENIE_JS_CORE = "<script>\n" + ESCAPE_JS + r'''
@@ -421,7 +408,7 @@ const BASE_PATH = "/genie";
 // drop any copy left in localStorage by older versions.
 localStorage.removeItem("genie_pin");
 let APP_PIN = sessionStorage.getItem("genie_pin") || "";
-let DASH_DATA = { records: [], inventory_summary: [], todos: [], todo_lists: [], notes: [], tags: [] };
+let DASH_DATA = { records: [], inventory_summary: [], todos: [], todo_lists: [], tags: [] };
 let CURRENT_FILTER = "all";
 
 function apiHeaders() {
@@ -508,13 +495,11 @@ async function loadDash(force = false) {
       inventory_summary: data.inventory_summary || [],
       todos: data.todos || [],
       todo_lists: data.todo_lists || [],
-      notes: data.notes || [],
       tags: data.tags || []
     };
     renderTags();
     renderRecords();
     renderTodos();
-    renderNotes();
     setSync("已同步");
   } catch (e) {
     setSync("離線", false);
@@ -527,10 +512,11 @@ async function loadDash(force = false) {
 
 # === START: genie_app.py (第 8A 段 - 前端 JS 多筆純文字預覽格式與解析 支援數量單價總金額) ===
 GENIE_JS_RECORD = r'''
+function _localTodayStr() { const n = new Date(); return n.getFullYear() + "-" + String(n.getMonth()+1).padStart(2,"0") + "-" + String(n.getDate()).padStart(2,"0"); }
 function formatItemsToLines(items) {
   return items.map(it => {
     const c = it.category || "accounting";
-    const d = it.date || new Date().toISOString().slice(0, 10);
+    const d = it.date || _localTodayStr();
     if (c === "intake") {
       return "[intake] " + d + " | " + (it.item || "") + " | " + (it.qty ?? 1) + " | " + (it.unit || "份");
     }
@@ -556,7 +542,7 @@ function parseLinesToItems(rawText) {
   return rawText.split("\n").map(l => l.trim()).filter(Boolean).map(line => {
     const m = line.match(/^\[([a-zA-Z]+)\]\s*([^|]+)\|(.*)$/);
     if (!m) {
-      return { category: "accounting", date: new Date().toISOString().slice(0, 10), item: line, qty: 1, unit_price: 0, amount: 0 };
+      return { category: "accounting", date: _localTodayStr(), item: line, qty: 1, unit_price: 0, amount: 0 };
     }
     const cat = m[1].trim().toLowerCase();
     const date = m[2].trim();
@@ -678,21 +664,127 @@ async function deleteCurrentRecord() {
   await loadDash(true);
 }
 
-function renderRecords() {
-  renderInventorySummaryCard("invSummaryBox");
-  const listEl = document.getElementById("recordList");
-  const all = (DASH_DATA.records || []).map((r, i) => ({ ...r, _origIdx: i }));
-  const filtered = all.filter(r => CURRENT_FILTER === "all" || r.category === CURRENT_FILTER);
-  document.getElementById("recCount").textContent = filtered.length + " 筆";
-  if (!filtered.length) { listEl.innerHTML = '<div class="muted">暫無符合條件的紀錄</div>'; return; }
-  listEl.innerHTML = filtered.slice(0, 45).map(r => {
+// 近期紀錄：全部/記帳/飲食同一日一個 bubble（最近 7 日）；護膚 14 日 calendar；健康唔顯示（Sheet 資料保留）
+const RECENT_DAY_LIMIT = 7;
+const GROUPED_CATS = ["all", "accounting", "intake"];
+function _recordDayKey(r) {
+  const raw = String((r && r.date) || "").trim();
+  // Timezone-bearing instant: convert to Asia/Hong_Kong local date.
+  if (/[T ]\d{2}:\d{2}/.test(raw) && /(Z|[+-]\d{2}:?\d{2})$/i.test(raw)) {
+    const dt = new Date(raw);
+    if (!isNaN(dt.getTime())) {
+      const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Hong_Kong", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(dt);
+      const g = t => (parts.find(x => x.type === t) || {}).value || "";
+      if (g("year")) return g("year") + "-" + g("month") + "-" + g("day");
+    }
+  }
+  // Bare date / naive datetime: stored Y-M-D prefix is the local date.
+  const m = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return "";
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+  const dt = new Date(y, mo - 1, d);
+  if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return "";
+  return m[1] + "-" + m[2] + "-" + m[3];
+}
+function _recordDayLabel(key) {
+  if (!key) return "未標日期";
+  const p = key.split("-").map(Number);
+  const dt = new Date(p[0], p[1] - 1, p[2]);
+  const wk = "日一二三四五六"[dt.getDay()];
+  return key + "（星期" + wk + "）";
+}
+function groupRecentDays(records) {
+  const byDay = new Map();
+  const undated = [];
+  (records || []).forEach(r => {
+    const k = _recordDayKey(r);
+    if (!k) { undated.push(r); return; }
+    if (!byDay.has(k)) byDay.set(k, []);
+    byDay.get(k).push(r);
+  });
+  const keys = Array.from(byDay.keys()).sort().reverse();
+  const days = keys.slice(0, RECENT_DAY_LIMIT).map(k => ({ key: k, items: byDay.get(k) }));
+  if (undated.length) days.push({ key: "", items: undated });
+  return { days, totalDays: keys.length };
+}
+
+let SKIN_CAL_SEL = "";
+function _skinCalDays() {
+  const now = new Date();
+  const days = [];
+  for (let i = 13; i >= 0; i--) {
+    const dt = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+    days.push({ key: dt.getFullYear() + "-" + String(dt.getMonth()+1).padStart(2,"0") + "-" + String(dt.getDate()).padStart(2,"0"), dt });
+  }
+  return days;
+}
+function selectSkinCalDay(key) { SKIN_CAL_SEL = key; renderRecords(); }
+function _renderSkincareCalendar(filtered) {
+  const byDay = new Map();
+  filtered.forEach(r => { const k = _recordDayKey(r); if (!byDay.has(k)) byDay.set(k, []); byDay.get(k).push(r); });
+  const days = _skinCalDays();
+  const todayKey = days[days.length - 1].key;
+  if (!SKIN_CAL_SEL || !days.some(d => d.key === SKIN_CAL_SEL)) SKIN_CAL_SEL = todayKey;
+  const wkHead = "日一二三四五六".split("").map(w => '<div class="skin-cal-wk">' + w + '</div>').join("");
+  // align first cell to its weekday column
+  const lead = days[0].dt.getDay();
+  const blanks = Array.from({length: lead}, () => '<div></div>').join("");
+  const cells = days.map(({key, dt}) => {
+    const items = byDay.get(key) || [];
+    const cls = "skin-cal-cell" + (key === todayKey ? " today" : "") + (key === SKIN_CAL_SEL ? " sel" : "") + (items.length ? "" : " empty");
+    const lines = items.slice(0, 4).map(r => '<div class="skin-cal-item">' + escapeHtml((r.sub_cat ? r.sub_cat + " " : "") + (r.item || "")) + '</div>').join("")
+      + (items.length > 4 ? '<div class="skin-cal-item">+' + (items.length - 4) + '</div>' : "");
+    return '<div class="' + cls + '" onclick="selectSkinCalDay(\'' + key + '\')"><div class="skin-cal-day">' + dt.getDate() + '</div>' + lines + '</div>';
+  }).join("");
+  const selItems = byDay.get(SKIN_CAL_SEL) || [];
+  const detail = '<div class="day-bubble"><div class="day-bubble-head"><span>🗓️ ' + escapeHtml(_recordDayLabel(SKIN_CAL_SEL)) + '</span><span class="muted">' + selItems.length + ' 筆</span></div>'
+    + (selItems.length ? selItems.map(r => _renderRecordItem(r, true)).join("") : '<div class="muted" style="padding:8px 0;">呢日冇護膚紀錄</div>')
+    + '</div>';
+  return '<div class="skin-cal">' + wkHead + blanks + cells + '</div>' + detail;
+}
+
+function _renderRecordItem(r, grouped) {
     const amt = Number(r.amount || 0);
     const amtText = amt ? "$" + amt.toLocaleString() : "";
     const warn = r.crosspost_ok === false
       ? '<div style="margin-top:3px;color:var(--danger);font-size:12px;">⚠️ 未同步到 Ops <button class="btn btn-sub btn-sm" data-record-id="' + escapeAttr(r.record_id || "") + '" onclick="retryCrosspost(this)">重試同步</button></div>'
       : "";
-    return '<div class="list-item"><div style="flex:1;"><div style="font-weight:700;font-size:14px;"><span class="badge">' + escapeHtml(r.cat_label || r.category) + '</span> ' + escapeHtml(r.item || "") + '</div><div class="muted" style="margin-top:3px;">' + escapeHtml(r.date || "") + (r.sub_cat ? " · " + escapeHtml(r.sub_cat) : "") + (r.note ? " · " + escapeHtml(r.note) : "") + '</div>' + warn + '</div><div style="display:flex;align-items:center;gap:6px;"><span style="font-weight:700;font-size:14px;">' + escapeHtml(amtText) + '</span><button class="icon-btn" style="padding:3px 7px;" data-edit-idx="' + r._origIdx + '" onclick="openEditModal(Number(this.dataset.editIdx))">編輯</button></div></div>';
-  }).join("");
+    const meta = [];
+    if ((!grouped || !_recordDayKey(r)) && r.date) meta.push(r.date);
+    if (r.sub_cat) meta.push(r.sub_cat);
+    if (r.note) meta.push(r.note);
+    return '<div class="list-item"><div style="flex:1;"><div style="font-weight:700;font-size:14px;"><span class="badge">' + escapeHtml(r.cat_label || r.category) + '</span> ' + escapeHtml(r.item || "") + '</div>'
+      + (meta.length ? '<div class="muted" style="margin-top:3px;">' + escapeHtml(meta.join(" · ")) + '</div>' : "")
+      + warn + '</div><div style="display:flex;align-items:center;gap:6px;"><span style="font-weight:700;font-size:14px;">' + escapeHtml(amtText) + '</span><button class="icon-btn" style="padding:3px 7px;" data-edit-idx="' + r._origIdx + '" onclick="openEditModal(Number(this.dataset.editIdx))">編輯</button></div></div>';
+}
+
+function renderRecords() {
+  renderInventorySummaryCard("invSummaryBox");
+  const listEl = document.getElementById("recordList");
+  const all = (DASH_DATA.records || []).map((r, i) => ({ ...r, _origIdx: i }));
+  const filtered = all.filter(r => r.category !== "health" && (CURRENT_FILTER === "all" || r.category === CURRENT_FILTER));
+  if (!filtered.length && CURRENT_FILTER !== "skincare") {
+    document.getElementById("recCount").textContent = "0 筆";
+    listEl.innerHTML = '<div class="muted">暫無符合條件的紀錄</div>';
+    return;
+  }
+  if (CURRENT_FILTER === "skincare") {
+    document.getElementById("recCount").textContent = filtered.length + " 筆 · 最近14日";
+    listEl.innerHTML = _renderSkincareCalendar(filtered);
+    return;
+  }
+  if (GROUPED_CATS.includes(CURRENT_FILTER)) {
+    const grouped = groupRecentDays(filtered);
+    document.getElementById("recCount").textContent = filtered.length + " 筆" + (grouped.totalDays > RECENT_DAY_LIMIT ? " · 最近" + RECENT_DAY_LIMIT + "日" : "");
+    listEl.innerHTML = grouped.days.map(day =>
+      '<div class="day-bubble"><div class="day-bubble-head"><span>🗓️ ' + escapeHtml(_recordDayLabel(day.key)) + '</span><span class="muted">' + day.items.length + ' 筆</span></div>'
+      + day.items.map(r => _renderRecordItem(r, true)).join("")
+      + '</div>'
+    ).join("");
+    return;
+  }
+  document.getElementById("recCount").textContent = filtered.length + " 筆";
+  listEl.innerHTML = filtered.slice(0, 45).map(r => _renderRecordItem(r, false)).join("");
 }
 '''
 # === END: genie_app.py (第 8B 段 - 前端 JS 呼叫共用小標題表單渲染、庫存總覽小卡與近期紀錄列表) ===
@@ -709,7 +801,7 @@ if (savedGenieTab && document.getElementById("page-" + savedGenieTab)) {
 }
 
   const todayInput = document.getElementById("recDate");
-  if (todayInput) todayInput.value = new Date().toISOString().slice(0, 10);
+  if (todayInput) todayInput.value = (typeof _localTodayStr === "function") ? _localTodayStr() : "";
   if (APP_PIN) {
     document.getElementById("pinMask").classList.add("hidden");
     loadDash(false);
@@ -733,7 +825,6 @@ def genie_app_page():
         + GENIE_JS_RECORD
         + GENIE_JS_RECORD_LIST
         + TODO_JS_LOGIC
-        + NOTES_JS_LOGIC
         + GENIE_JS_INIT
     )
     return Response(full_html, mimetype="text/html")

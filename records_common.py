@@ -15,7 +15,11 @@
 # - Appending one extra tail cell (the record_id) beyond the known core
 #   columns is tolerated by the sheets; the ID is found again by scanning
 #   the row for the exact token, so no header change is required.
+import hashlib
+import json
 import re
+import threading
+import time
 
 from flask import jsonify, request
 
@@ -374,14 +378,24 @@ OPS_SPECS = {
 # ------------------------------------------------------------- dash records
 def build_records(sheets, cfg):
     records = []
+    seen_record_ids = set()
     for cat, spec in cfg["specs"].items():
         for r in reversed(rows_to_dicts(sheets.get(spec["sheet"], []), spec["sheet"])):
             built = spec["record"](r)
             if built is None:
                 continue
+            rid = row_record_id(r["_raw"])
+            # Same record_id twice = the same record duplicated in the
+            # sheet (e.g. a double-append); show it once. Rows without
+            # an ID, or with different IDs, are never merged — two
+            # identical purchases stay two records.
+            if rid:
+                if rid in seen_record_ids:
+                    continue
+                seen_record_ids.add(rid)
             built.update({
                 "row_id": r["row_id"],
-                "record_id": row_record_id(r["_raw"]),
+                "record_id": rid,
                 "category": cat,
                 "cat_label": spec["label"],
             })
@@ -643,6 +657,72 @@ def _inventory_key_from_cells(cfg, spec, cells):
     return inventory_key(cells[1], cells[2])
 
 
+# ------------------------------------------------------- add idempotency
+# A double-tap on 確認寫入 (or a retry after a slow/timed-out save that
+# actually landed) used to append the whole batch twice: the button had
+# no lock and every POST minted fresh record_ids. The frontend now sends
+# a client_request_id that is stable for one preview (reused on retry,
+# regenerated when the preview text changes); a repeat of the same ID
+# returns the first result instead of appending again. As a fallback for
+# older cached frontends, an identical items payload from the same system
+# within a few seconds is also treated as the same submission. Only
+# results that saved something are remembered, so a genuine total failure
+# can still be retried immediately. In-process only: with multiple
+# workers the client-side button lock is the primary guard.
+_ADD_LOCK = threading.Lock()
+_ADD_SEEN = {}  # key -> (monotonic_ts, result_dict, status)
+_REQUEST_ID_TTL = 600        # seconds a client_request_id is remembered
+_FINGERPRINT_WINDOW = 20     # seconds for identical-payload fallback
+_ADD_SEEN_CAP = 200
+
+
+def _add_dedupe_keys(cfg, body):
+    keys = []
+    req_id = _s(body.get("client_request_id"))
+    if req_id and len(req_id) <= 80:
+        keys.append(("req", cfg.get("system", ""), req_id))
+    items = body.get("items")
+    if items is None and (body.get("item") or body.get("category")):
+        items = [body]
+    if isinstance(items, list) and items:
+        try:
+            blob = json.dumps(items, sort_keys=True, ensure_ascii=False,
+                              default=str)
+        except Exception:
+            blob = ""
+        if blob:
+            keys.append(("fp", cfg.get("system", ""),
+                         hashlib.sha256(blob.encode("utf-8")).hexdigest()))
+    return keys
+
+
+def _handle_add_idempotent(cfg, body):
+    keys = _add_dedupe_keys(cfg, body)
+    # Serialise adds: low volume, and it closes the concurrent
+    # double-submit race within one worker.
+    with _ADD_LOCK:
+        now = time.monotonic()
+        for key in keys:
+            hit = _ADD_SEEN.get(key)
+            if not hit:
+                continue
+            ts, result, status = hit
+            ttl = _REQUEST_ID_TTL if key[0] == "req" else _FINGERPRINT_WINDOW
+            if now - ts <= ttl:
+                out = dict(result)
+                out["duplicate"] = True
+                return out, status
+            del _ADD_SEEN[key]
+        out, status = _handle_add(cfg, body)
+        if out.get("saved_count"):
+            for key in keys:
+                _ADD_SEEN[key] = (now, dict(out), status)
+            if len(_ADD_SEEN) > _ADD_SEEN_CAP:
+                for old in sorted(_ADD_SEEN, key=lambda k: _ADD_SEEN[k][0])[:50]:
+                    del _ADD_SEEN[old]
+        return out, status
+
+
 def _handle_add(cfg, body):
     items = body.get("items")
     if items is None and (body.get("item") or body.get("category")):
@@ -885,7 +965,7 @@ def handle_record_action(cfg, body):
     sub = body.get("sub_action")
     try:
         if sub in (None, "", "add_record"):
-            return _handle_add(cfg, body)
+            return _handle_add_idempotent(cfg, body)
         if sub == "edit_record":
             return _handle_edit(cfg, body)
         if sub == "delete_record":

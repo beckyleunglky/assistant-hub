@@ -793,25 +793,42 @@ TODO_HTML_CARD = r'''<div id="editTodoMask" class="modal-mask hidden">
     </span>
   </div>
   <div class="pill-group" id="todoListTabs" style="margin-bottom:10px;"></div>
-  <div class="row">
+  <style>
+    .todo-add { display:flex; gap:8px; margin-bottom:8px; }
+    .todo-add #todoText { flex:1 1 auto; min-width:0; }
+    .todo-add #todoDue { flex:0 1 150px; min-width:0; }
+    .todo-add #todoPriority, .todo-add #todoRecur { flex:0 1 96px; min-width:0; }
+    .todo-add #todoAddBtn { flex:0 0 auto; width:auto; white-space:nowrap; }
+    @media (max-width:640px) {
+      .todo-add { display:grid; grid-template-columns:1fr 1fr 1fr; }
+      .todo-add #todoText { grid-column:1 / 3; grid-row:1; }
+      .todo-add #todoAddBtn { grid-column:3; grid-row:1; }
+      .todo-add #todoDue { grid-column:1; grid-row:2; }
+      .todo-add #todoPriority { grid-column:2; grid-row:2; }
+      .todo-add #todoRecur { grid-column:3; grid-row:2; }
+      .todo-add #todoDue, .todo-add #todoPriority, .todo-add #todoRecur { width:100%; max-width:none; }
+    }
+  </style>
+  <div class="todo-add">
     <input type="text" id="todoText" placeholder="在目前分頁新增待辦..." maxlength="500" onkeydown="if(event.key==='Enter')addTodo()">
-    <input type="date" id="todoDue" style="max-width:140px;">
-    <select id="todoPriority" style="max-width:92px;" title="優先級">
+    <input type="date" id="todoDue">
+    <select id="todoPriority" title="優先級">
       <option value="high">🔴 高</option>
       <option value="normal" selected>🟡 一般</option>
       <option value="low">⚪ 低</option>
     </select>
-    <select id="todoRecur" style="max-width:92px;" title="重複">
+    <select id="todoRecur" title="重複">
       <option value="none" selected>不重複</option>
       <option value="daily">每日</option>
       <option value="weekly">每週</option>
       <option value="monthly">每月</option>
     </select>
-    <button class="btn" id="todoAddBtn" style="width:auto;" onclick="addTodo()">新增</button>
+    <button class="btn" id="todoAddBtn" onclick="addTodo()">新增</button>
   </div>
   <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;padding-top:8px;border-top:1px solid var(--border);">
     <span style="font-size:13px;font-weight:700;" id="todoCurrentTitle">📌 一般</span>
     <span style="display:flex;gap:8px;align-items:center;">
+      <label style="font-size:12px;cursor:pointer;"><input type="checkbox" id="todoShowDone" onchange="renderTodos()" style="width:auto;"> 已完成 <span id="todoDoneCount"></span></label>
       <label style="font-size:12px;cursor:pointer;"><input type="checkbox" id="todoShowArchived" onchange="renderTodos()" style="width:auto;"> 已封存 <span id="todoArchivedCount"></span></label>
       <span class="muted" id="todoCount">0 項</span>
     </span>
@@ -1085,8 +1102,10 @@ async function todoDrop(ev, targetRowId) {
 
 function _visibleTodos() {
   const showArchived = document.getElementById("todoShowArchived") && document.getElementById("todoShowArchived").checked;
+  const showDone = document.getElementById("todoShowDone") && document.getElementById("todoShowDone").checked;
   return (DASH_DATA.todos || [])
-    .filter(t => (t.tag || "一般") === CURRENT_TODO_LIST && (showArchived || !t.archived))
+    .filter(t => (t.tag || "一般") === CURRENT_TODO_LIST
+      && (t.archived ? showArchived : (showDone || !t.done)))
     .sort((a, b) => {
       const doneDiff = Number(Boolean(a.done)) - Number(Boolean(b.done));
       if (doneDiff) return doneDiff;
@@ -1115,10 +1134,15 @@ function renderTodos() {
   const archivedCount = allTodos.filter(t => t.archived).length;
   const archEl = document.getElementById("todoArchivedCount");
   if (archEl) archEl.textContent = archivedCount ? "(" + archivedCount + ")" : "";
+  const doneCount = allTodos.filter(t => (t.tag || "一般") === CURRENT_TODO_LIST && t.done && !t.archived).length;
+  const doneEl = document.getElementById("todoDoneCount");
+  if (doneEl) doneEl.textContent = doneCount ? "(" + doneCount + ")" : "";
   const filtered = _visibleTodos();
   document.getElementById("todoCount").textContent = filtered.length + " 項";
   if (!filtered.length) {
-    listEl.innerHTML = '<div class="muted">此分頁暫無待辦事項</div>';
+    listEl.innerHTML = '<div class="muted">' + (doneCount
+      ? "冇未完成事項 🎉（已完成 " + doneCount + " 項，剔「已完成」睇返）"
+      : "此分頁暫無待辦事項") + '</div>';
     return;
   }
   const today = _todayLocalStr();

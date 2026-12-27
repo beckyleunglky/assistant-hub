@@ -11,12 +11,6 @@ from todo_module import (
     TODO_HTML_CARD,
     TODO_JS_LOGIC,
 )
-from notes_module import (
-    parse_notes_sheet,
-    handle_notes_action,
-    NOTES_HTML_CARD,
-    NOTES_JS_LOGIC,
-)
 from record_module import (
     smart_parse_or_query,
     build_records_context,
@@ -134,7 +128,7 @@ def ops_dash():
             ops_gas.clear_cache()
         if not ops_gas.url:
             return jsonify({"ok": False, "error": "資料服務未設定"}), 500
-        target_sheets = ["Maintenance", "Purchasing", "Inventory", "to-do", "Tags", "notes"]
+        target_sheets = ["Maintenance", "Purchasing", "Inventory", "to-do", "Tags"]
         with ThreadPoolExecutor(max_workers=2) as pool:
             f_sheets = pool.submit(ops_gas.read_multi_sheets, target_sheets, not force)
             f_events = pool.submit(fetch_cal_events_result, ops_gas, 30, not force)
@@ -151,7 +145,6 @@ def ops_dash():
                 sheets.get("Inventory", []), sub_col_name="位置(選填)"),
             "todos": todos,
             "todo_lists": todo_lists,
-            "notes": parse_notes_sheet(sheets.get("notes", []), "notes"),
             "events": events,
             "events_error": events_error,
             "tags": parse_tags_sheet(sheets.get("Tags", [])),
@@ -248,16 +241,6 @@ def ops_todo():
     return jsonify(out), (200 if out.get("ok") else 400)
 
 
-@ops_bp.route("/api/notes", methods=["POST"])
-def ops_notes():
-    err_resp = require_pin(_pin_guard)
-    if err_resp:
-        return err_resp
-    body, err_resp = _dict_body_or_400()
-    if err_resp:
-        return err_resp
-    out = handle_notes_action(ops_gas, "notes", body)
-    return jsonify(out), (200 if out.get("ok") else 400)
 
 
 @ops_bp.route("/api/cal", methods=["POST"])
@@ -272,7 +255,7 @@ def ops_cal():
     return jsonify(out), (200 if out.get("ok") else 400)
 
 
-# === START: ops_app.py (第 3 段 - HTML 頭部、綠色 Favicon 與雙主題 CSS 4 分頁版) ===
+# === START: ops_app.py (第 3 段 - HTML 頭部、綠色 Favicon 與雙主題 CSS 3 分頁版) ===
 OPS_HTML_HEAD = r'''<!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
@@ -312,8 +295,11 @@ textarea { resize: vertical; min-height: 76px; }
 .pill.active { background: var(--primary); color: #fff; border-color: var(--primary); }
 .list-item { padding: 10px 0; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
 .list-item:last-child { border-bottom: none; padding-bottom: 0; }
+.day-bubble { background: var(--bg); border: 1px solid var(--border); border-radius: 14px; padding: 10px 12px 4px; margin-bottom: 10px; }
+.day-bubble-head { display: flex; justify-content: space-between; align-items: center; font-weight: 800; font-size: 13px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
+.day-bubble .list-item:last-child { border-bottom: none; }
 .badge { display: inline-block; padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 600; background: var(--primary-soft); color: var(--primary); }
-.bottom-nav { position: fixed; bottom: 0; left: 0; right: 0; z-index: 40; background: var(--card); border-top: 1px solid var(--border); display: grid; grid-template-columns: repeat(4, 1fr); height: 62px; }
+.bottom-nav { position: fixed; bottom: 0; left: 0; right: 0; z-index: 40; background: var(--card); border-top: 1px solid var(--border); display: grid; grid-template-columns: repeat(3, 1fr); height: 62px; }
 .nav-btn { border: none; background: transparent; color: var(--muted); display: flex; flex-direction: column; align-items: center; justify-content: center; font-size: 11px; font-weight: 600; gap: 3px; cursor: pointer; }
 .nav-btn span.ico { font-size: 18px; }
 .nav-btn.active { color: var(--primary); }
@@ -326,11 +312,11 @@ textarea { resize: vertical; min-height: 76px; }
 </style>
 </head>
 '''
-# === END: ops_app.py (第 3 段 - HTML 頭部、綠色 Favicon 與雙主題 CSS 4 分頁版) ===
+# === END: ops_app.py (第 3 段 - HTML 頭部、綠色 Favicon 與雙主題 CSS 3 分頁版) ===
 
 
 
-# === START: ops_app.py (第 4 段 - 綠色頂部列、純圖示 📷 拍照 + 🖼️ 選圖與 4 分頁 HTML) ===
+# === START: ops_app.py (第 4 段 - 綠色頂部列、純圖示 📷 拍照 + 🖼️ 選圖與 3 分頁 HTML) ===
 OPS_HTML_BODY = EDIT_MODAL_HTML + TAG_MODAL_HTML + r'''<body>
 
 <div id="pinMask" class="modal-mask">
@@ -409,28 +395,24 @@ OPS_HTML_BODY = EDIT_MODAL_HTML + TAG_MODAL_HTML + r'''<body>
 ''' + CAL_HTML_CARD + r'''
   </div>
 
-  <div id="page-notes" class="page">
-''' + NOTES_HTML_CARD + r'''
-  </div>
 </div>
 
 <nav class="bottom-nav">
   <button class="nav-btn active" onclick="switchTab('todo', this)"><span class="ico">📌</span>To-Do</button>
   <button class="nav-btn" onclick="switchTab('record', this)"><span class="ico">📝</span>Record</button>
   <button class="nav-btn" onclick="switchTab('cal', this)"><span class="ico">📅</span>Cal</button>
-  <button class="nav-btn" onclick="switchTab('notes', this)"><span class="ico">📂</span>Notes</button>
 </nav>
 '''
-# === END: ops_app.py (第 4 段 - 綠色頂部列、純圖示 📷 拍照 + 🖼️ 選圖與 4 分頁 HTML) ===
+# === END: ops_app.py (第 4 段 - 綠色頂部列、純圖示 📷 拍照 + 🖼️ 選圖與 3 分頁 HTML) ===
 
-# === START: ops_app.py (第 5 段 - 前端 JS 核心狀態、PIN 驗證、Tag 快捷與儀表板載入含 Notes) ===
+# === START: ops_app.py (第 5 段 - 前端 JS 核心狀態、PIN 驗證、Tag 快捷與儀表板載入) ===
 OPS_JS_CORE = "<script>\n" + ESCAPE_JS + r'''
 const BASE_PATH = "/ops";
 // PIN lives in sessionStorage only; drop any localStorage copy from
 // older versions.
 localStorage.removeItem("ops_pin");
 let APP_PIN = sessionStorage.getItem("ops_pin") || "";
-let DASH_DATA = { records: [], inventory_summary: [], todos: [], todo_lists: [], notes: [], events: [], tags: [] };
+let DASH_DATA = { records: [], inventory_summary: [], todos: [], todo_lists: [], events: [], tags: [] };
 let CURRENT_FILTER = "all";
 
 function apiHeaders() {
@@ -517,7 +499,6 @@ async function loadDash(force = false) {
       inventory_summary: data.inventory_summary || [],
       todos: data.todos || [],
       todo_lists: data.todo_lists || [],
-      notes: data.notes || [],
       events: data.events || [],
       tags: data.tags || []
     };
@@ -525,19 +506,18 @@ async function loadDash(force = false) {
     renderRecords();
     renderTodos();
     renderEvents();
-    renderNotes();
     setSync("已同步");
   } catch (e) {
     setSync("離線", false);
   }
 }
 '''
-# === END: ops_app.py (第 5 段 - 前端 JS 核心狀態、PIN 驗證、Tag 快捷與儀表板載入含 Notes) ===
+# === END: ops_app.py (第 5 段 - 前端 JS 核心狀態、PIN 驗證、Tag 快捷與儀表板載入) ===
 
 
 
 
-# === START: ops_app.py (第 6 段 - 前端 JS 維修採購庫存預覽、小標題編輯、庫存總覽小卡與路由組裝含 Notes) ===
+# === START: ops_app.py (第 6 段 - 前端 JS 維修採購庫存預覽、小標題編輯、庫存總覽小卡與路由組裝) ===
 OPS_JS_RECORD = r'''
 const OPS_EDIT_SCHEMAS = {
   maintenance: [
@@ -561,7 +541,7 @@ const OPS_EDIT_SCHEMAS = {
 function formatItemsToLines(items) {
   return items.map(it => {
     const c = it.category || "maintenance";
-    const d = it.date || new Date().toISOString().slice(0, 10);
+    const d = it.date || _localToday();
     if (c === "purchasing") {
       const q = Number(it.qty || 1) || 1;
       let u = Number(it.unit_price || 0) || 0;
@@ -581,7 +561,7 @@ function parseLinesToItems(rawText) {
   return rawText.split("\n").map(l => l.trim()).filter(Boolean).map(line => {
     const m = line.match(/^\[([a-zA-Z]+)\]\s*([^|]+)\|(.*)$/);
     if (!m) {
-      return { category: "maintenance", date: new Date().toISOString().slice(0, 10), item: line, dept: "公司", amount: 0 };
+      return { category: "maintenance", date: _localToday(), item: line, dept: "公司", amount: 0 };
     }
     const cat = m[1].trim().toLowerCase();
     const date = m[2].trim();
@@ -650,18 +630,74 @@ async function deleteCurrentRecord() {
   await loadDash(true);
 }
 
+// 近期行政紀錄：全部/維修/採購/庫存同一日一個 bubble（最近 7 日，純顯示）
+const RECENT_DAY_LIMIT = 7;
+function _localToday() {
+  const n = new Date();
+  return n.getFullYear() + "-" + String(n.getMonth()+1).padStart(2,"0") + "-" + String(n.getDate()).padStart(2,"0");
+}
+function _recordDayKey(r) {
+  const raw = String((r && r.date) || "").trim();
+  if (/[T ]\d{2}:\d{2}/.test(raw) && /(Z|[+-]\d{2}:?\d{2})$/i.test(raw)) {
+    const dt = new Date(raw);
+    if (!isNaN(dt.getTime())) {
+      const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Hong_Kong", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(dt);
+      const g = t => (parts.find(x => x.type === t) || {}).value || "";
+      if (g("year")) return g("year") + "-" + g("month") + "-" + g("day");
+    }
+  }
+  const m = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return "";
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+  const dt = new Date(y, mo - 1, d);
+  if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return "";
+  return m[1] + "-" + m[2] + "-" + m[3];
+}
+function _recordDayLabel(key) {
+  if (!key) return "未標日期";
+  const p = key.split("-").map(Number);
+  const dt = new Date(p[0], p[1] - 1, p[2]);
+  return key + "（星期" + "日一二三四五六"[dt.getDay()] + "）";
+}
+function groupRecentDays(records) {
+  const byDay = new Map(); const undated = [];
+  (records || []).forEach(r => {
+    const k = _recordDayKey(r);
+    if (!k) { undated.push(r); return; }
+    if (!byDay.has(k)) byDay.set(k, []);
+    byDay.get(k).push(r);
+  });
+  const keys = Array.from(byDay.keys()).sort().reverse();
+  const days = keys.slice(0, RECENT_DAY_LIMIT).map(k => ({ key: k, items: byDay.get(k) }));
+  if (undated.length) days.push({ key: "", items: undated });
+  return { days, totalDays: keys.length };
+}
+
+function _renderRecordItem(r) {
+    const amt = Number(r.amount || 0);
+    const amtText = amt ? "$" + amt.toLocaleString() : "";
+    const meta = [];
+    if (r.date && !_recordDayKey(r)) meta.push(r.date);
+    if (r.sub_cat) meta.push(r.sub_cat);
+    if (r.note) meta.push(r.note);
+    return '<div class="list-item"><div style="flex:1;"><div style="font-weight:700;font-size:14px;"><span class="badge">' + escapeHtml(r.cat_label || r.category) + '</span> ' + escapeHtml(r.item || "") + '</div>'
+      + (meta.length ? '<div class="muted" style="margin-top:3px;">' + escapeHtml(meta.join(" · ")) + '</div>' : "")
+      + '</div><div style="display:flex;align-items:center;gap:6px;"><span style="font-weight:700;font-size:14px;">' + escapeHtml(amtText) + '</span><button class="icon-btn" style="padding:3px 7px;" data-edit-idx="' + r._origIdx + '" onclick="openEditModal(Number(this.dataset.editIdx))">編輯</button></div></div>';
+}
+
 function renderRecords() {
   renderInventorySummaryCard("invSummaryBox");
   const listEl = document.getElementById("recordList");
   const all = (DASH_DATA.records || []).map((r, i) => ({ ...r, _origIdx: i }));
   const filtered = all.filter(r => CURRENT_FILTER === "all" || r.category === CURRENT_FILTER);
-  document.getElementById("recCount").textContent = filtered.length + " 筆";
-  if (!filtered.length) { listEl.innerHTML = '<div class="muted">暫無符合條件的紀錄</div>'; return; }
-  listEl.innerHTML = filtered.slice(0, 45).map(r => {
-    const amt = Number(r.amount || 0);
-    const amtText = amt ? "$" + amt.toLocaleString() : "";
-    return '<div class="list-item"><div style="flex:1;"><div style="font-weight:700;font-size:14px;"><span class="badge">' + escapeHtml(r.cat_label || r.category) + '</span> ' + escapeHtml(r.item || "") + '</div><div class="muted" style="margin-top:3px;">' + escapeHtml(r.date || "") + (r.sub_cat ? " · " + escapeHtml(r.sub_cat) : "") + (r.note ? " · " + escapeHtml(r.note) : "") + '</div></div><div style="display:flex;align-items:center;gap:6px;"><span style="font-weight:700;font-size:14px;">' + escapeHtml(amtText) + '</span><button class="icon-btn" style="padding:3px 7px;" data-edit-idx="' + r._origIdx + '" onclick="openEditModal(Number(this.dataset.editIdx))">編輯</button></div></div>';
-  }).join("");
+  if (!filtered.length) { document.getElementById("recCount").textContent = "0 筆"; listEl.innerHTML = '<div class="muted">暫無符合條件的紀錄</div>'; return; }
+  const grouped = groupRecentDays(filtered);
+  document.getElementById("recCount").textContent = filtered.length + " 筆" + (grouped.totalDays > RECENT_DAY_LIMIT ? " · 最近" + RECENT_DAY_LIMIT + "日" : "");
+  listEl.innerHTML = grouped.days.map(day =>
+    '<div class="day-bubble"><div class="day-bubble-head"><span>🗓️ ' + escapeHtml(_recordDayLabel(day.key)) + '</span><span class="muted">' + day.items.length + ' 筆</span></div>'
+    + day.items.map(_renderRecordItem).join("")
+    + '</div>'
+  ).join("");
 }
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -691,10 +727,9 @@ def ops_app_page():
         + INVENTORY_JS_HELPER
         + TODO_JS_LOGIC
         + CAL_JS_LOGIC
-        + NOTES_JS_LOGIC
         + OPS_JS_RECORD
     )
     return Response(full_html, mimetype="text/html")
-# === END: ops_app.py (第 6 段 - 前端 JS 維修採購庫存預覽、小標題編輯、庫存總覽小卡與路由組裝含 Notes) ===
+# === END: ops_app.py (第 6 段 - 前端 JS 維修採購庫存預覽、小標題編輯、庫存總覽小卡與路由組裝) ===
 
 

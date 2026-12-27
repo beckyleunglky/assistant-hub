@@ -372,17 +372,36 @@ async function aiParseInput() {
   }
 }
 
+let SAVE_IN_FLIGHT = false;
+let SAVE_REQUEST_ID = "";
+let SAVE_REQUEST_RAW = "";
+function _saveRequestId(raw) {
+  // Stable for one preview so a retry after a slow/timed-out save is
+  // recognised server-side as the same submission; editing the preview
+  // (or a fresh parse) mints a new ID.
+  if (SAVE_REQUEST_ID && SAVE_REQUEST_RAW === raw) return SAVE_REQUEST_ID;
+  SAVE_REQUEST_RAW = raw;
+  SAVE_REQUEST_ID = (window.crypto && crypto.randomUUID)
+    ? crypto.randomUUID()
+    : "req-" + Date.now() + "-" + Math.random().toString(36).slice(2, 10);
+  return SAVE_REQUEST_ID;
+}
+
 async function confirmSaveRecord() {
+  if (SAVE_IN_FLIGHT) return;
   const raw = document.getElementById("previewTextArea").value.trim();
   const items = parseLinesToItems(raw);
   if (!items.length) return alert("預覽內容不能為空");
+  SAVE_IN_FLIGHT = true;
+  const saveBtn = document.getElementById("confirmSaveBtn");
+  if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = "寫入中..."; }
   setSync("寫入中...");
   try {
     const clk = getDeviceClock();
     const res = await fetch(BASE_PATH + "/api/record", {
       method: "POST",
       headers: apiHeaders(),
-      body: JSON.stringify({ items, ...clk })
+      body: JSON.stringify({ items, client_request_id: _saveRequestId(raw), ...clk })
     });
     const out = await res.json().catch(() => ({}));
     if (!res.ok || !out.ok) {
@@ -396,10 +415,15 @@ async function confirmSaveRecord() {
     if (out.crosspost && !out.crosspost.ok) {
       alert("已儲存，但同步到 Ops Purchasing 失敗，紀錄清單會標示未同步，可按「重試同步」。");
     }
+    SAVE_REQUEST_ID = "";
+    SAVE_REQUEST_RAW = "";
     clearPreviewBox();
     await loadDash(true);
   } catch (e) {
     setSync("連線失敗", false);
+  } finally {
+    SAVE_IN_FLIGHT = false;
+    if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = "確認寫入 Google Sheet"; }
   }
 }
 
