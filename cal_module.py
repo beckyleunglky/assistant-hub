@@ -11,7 +11,7 @@ import urllib.request
 
 from hub_common import gas_ok
 
-_ACTIONS = ("add", "delete")
+_ACTIONS = ("add", "edit", "delete")
 _ISO_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2})?([+-]\d{2}:?\d{2}|Z)?)?$")
 
@@ -129,17 +129,18 @@ def handle_cal_action(gas_client, body):
     if end_iso and end_iso < start_iso:
         return _err("結束時間不能早於開始時間")
 
-    if all_day:
-        # Payload shape unchanged for GAS compatibility; the date the
-        # client picked is the Y-M-D prefix of start_iso.
-        return _post(gas_client, {
-            "action": "cal_add", "title": title, "all_day": True,
-            "start": start_iso, "location": loc,
-        }, "寫入日曆失敗，請稍後再試")
-    return _post(gas_client, {
-        "action": "cal_add", "title": title, "all_day": False,
+    ev_id = str(body.get("id") or "").strip()
+    if sub == "edit" and (not ev_id or len(ev_id) > 500):
+        return _err("缺少日程 ID")
+    payload = {
+        "action": "cal_update" if sub == "edit" else "cal_add",
+        "title": title, "all_day": all_day,
         "start": start_iso, "end": end_iso or start_iso, "location": loc,
-    }, "寫入日曆失敗，請稍後再試")
+    }
+    if sub == "edit":
+        payload["id"] = ev_id
+    return _post(gas_client, payload,
+                 "更新日曆失敗，請稍後再試" if sub == "edit" else "寫入日曆失敗，請稍後再試")
 
 
 # ------------------------------------------------------------------ HTML
@@ -185,6 +186,11 @@ CAL_HTML_CARD = r'''<div class="card" style="overflow:hidden;">
       </label>
       <input type="text" id="calLoc" placeholder="地點 / 備註（選填）">
     </div>
+    <div class="row" style="align-items:center;">
+      <span class="muted" style="white-space:nowrap;">結束日期</span>
+      <input type="date" id="calEndDate">
+      <button type="button" class="btn btn-sub btn-sm hidden" id="calCancelEditBtn" onclick="cancelCalEdit()">取消編輯</button>
+    </div>
     <div class="row hidden" id="calTimeRow">
       <input type="time" id="calStartTime" value="10:00">
       <input type="time" id="calEndTime" value="11:00">
@@ -208,6 +214,7 @@ let CAL_VIEW = "month";
 let CAL_CURSOR = new Date();
 let CAL_SELECTED = "";
 let CAL_BUSY = false;
+let CAL_EDIT_ID = "";
 
 function _fmtYMD(dt) {
   const y = dt.getFullYear();
@@ -329,7 +336,33 @@ function shiftCal(step) {
 
 function selectCalDate(dStr) {
   CAL_SELECTED = dStr;
+  const endEl = document.getElementById("calEndDate");
+  if (endEl && !CAL_EDIT_ID && (!endEl.value || endEl.value < dStr)) endEl.value = dStr;
   renderEvents();
+}
+function cancelCalEdit() {
+  CAL_EDIT_ID = "";
+  document.getElementById("calTitle").value = "";
+  document.getElementById("calLoc").value = "";
+  document.getElementById("calAddBtn").textContent = "寫入 Google 日曆";
+  document.getElementById("calCancelEditBtn").classList.add("hidden");
+}
+function editCalEvent(evId) {
+  const ev = (DASH_DATA.events || []).find(e => e.id === evId);
+  if (!ev) return;
+  const days = _eventCoveredDays(ev);
+  if (!days.length) return;
+  CAL_EDIT_ID = evId;
+  CAL_SELECTED = days[0].date;
+  document.getElementById("calTitle").value = ev.title || "";
+  document.getElementById("calLoc").value = ev.location || "";
+  document.getElementById("calAllDay").checked = !!ev.all_day;
+  document.getElementById("calEndDate").value = days[days.length - 1].date;
+  toggleCalTimeRow();
+  document.getElementById("calAddBtn").textContent = "儲存修改";
+  document.getElementById("calCancelEditBtn").classList.remove("hidden");
+  renderEvents();
+  document.getElementById("calTitle").focus();
 }
 
 function toggleCalTimeRow() {
@@ -356,18 +389,19 @@ async function addCalEvent() {
   const all_day = document.getElementById("calAllDay").checked;
   const st = document.getElementById("calStartTime").value || "09:00";
   const et = document.getElementById("calEndTime").value || "10:00";
-  if (!all_day && et <= st) return alert("結束時間要遲過開始時間");
+  const endDate = document.getElementById("calEndDate").value || targetDate;
+  if (endDate < targetDate) return alert("結束日期不能早於開始日期");
+  if (!all_day && endDate === targetDate && et <= st) return alert("結束時間要遲過開始時間");
   CAL_BUSY = true;
   setSync("寫入日曆...");
   try {
     await _calPost({
-      sub_action: "add", title, all_day,
+      sub_action: CAL_EDIT_ID ? "edit" : "add", id: CAL_EDIT_ID, title, all_day,
       start_iso: _localIsoWithOffset(targetDate, all_day ? "00:00" : st),
-      end_iso: _localIsoWithOffset(targetDate, all_day ? "23:59" : et),
+      end_iso: _localIsoWithOffset(endDate, all_day ? "23:59" : et),
       location: locEl.value.trim()
     });
-    titleEl.value = "";
-    locEl.value = "";
+    cancelCalEdit();
     setSync("已同步");
     await loadDash(true);
   } catch (e) {
@@ -450,7 +484,7 @@ function renderEvents() {
     dayList.innerHTML = selEvs.map(e =>
       '<div class="list-item"><div style="flex:1;min-width:0;"><div style="font-weight:700;font-size:14px;"><span class="badge">' + escapeHtml(e._localTime || "全天") + '</span> ' + escapeHtml(e.title || "") + '</div>'
       + (e.location ? '<div class="muted" style="margin-top:2px;">📍 ' + escapeHtml(e.location) + '</div>' : '')
-      + '</div><button class="icon-btn" style="padding:2px 7px;font-size:11px;color:var(--danger);" onclick="deleteCalEvent(' + _jsArg(e.id) + ')">刪除</button></div>'
+      + '</div><button class="icon-btn" style="padding:2px 7px;font-size:11px;" onclick="editCalEvent(' + _jsArg(e.id) + ')">編輯</button><button class="icon-btn" style="padding:2px 7px;font-size:11px;color:var(--danger);" onclick="deleteCalEvent(' + _jsArg(e.id) + ')">刪除</button></div>'
     ).join("");
   }
 }

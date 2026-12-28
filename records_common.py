@@ -15,6 +15,7 @@
 # - Appending one extra tail cell (the record_id) beyond the known core
 #   columns is tolerated by the sheets; the ID is found again by scanning
 #   the row for the exact token, so no header change is required.
+import datetime
 import hashlib
 import json
 import re
@@ -55,6 +56,26 @@ def require_pin(pin_guard):
 
 def _s(value):
     return str(value or "").strip()
+
+def _date_str(value):
+    """Sheet date -> YYYY-MM-DD in Hong Kong time.
+
+    GAS serialises a date cell as a timezone-bearing instant, e.g. a
+    2026-12-28 cell arrives as 2026-12-27T16:00:00.000Z (midnight HK).
+    Taking the first 10 chars would show the previous day, so instants
+    are converted to Asia/Hong_Kong first; bare dates pass through.
+    """
+    raw = _s(value).strip()
+    if re.search(r"[T ]\d{2}:\d{2}", raw) and re.search(r"(Z|[+-]\d{2}:?\d{2})$", raw, re.I):
+        try:
+            dt = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00").replace("z", "+00:00"))
+            if dt.tzinfo is not None:
+                hk = datetime.timezone(datetime.timedelta(hours=8))
+                return dt.astimezone(hk).strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+    return raw[:10]
+
 
 
 def _safe_num(val, default=0):
@@ -167,7 +188,7 @@ def _spec_for_category(cfg, category):
 def _genie_accounting_record(r):
     if not r.get("項目") and not r.get("日期"):
         return None
-    d, cat, item = _s(r.get("日期"))[:10], _s(r.get("消費類別")), _s(r.get("項目"))
+    d, cat, item = _date_str(r.get("日期")), _s(r.get("消費類別")), _s(r.get("項目"))
     qty = r.get("數量") if r.get("數量") != "" else 1
     unit_p = r.get("單價") if r.get("單價") != "" else 0
     tot = r.get("總金額") if r.get("總金額") != "" else unit_p
@@ -194,7 +215,7 @@ def _genie_accounting_edit(f):
 def _genie_intake_record(r):
     if not r.get("進食物"):
         return None
-    d, t, food = _s(r.get("日期"))[:10], clean_time_str(r.get("時間")), _s(r.get("進食物"))
+    d, t, food = _date_str(r.get("日期")), clean_time_str(r.get("時間")), _s(r.get("進食物"))
     qty, unit = _s(r.get("份量")), _s(r.get("單位"))
     return {"date": d, "item": food, "amount": 0, "sub_cat": t,
             "note": f"{qty}{unit}".strip(),
@@ -216,7 +237,7 @@ def _genie_intake_edit(f):
 def _genie_inventory_record(r):
     if not r.get("項目"):
         return None
-    d, item, brand = _s(r.get("日期"))[:10], _s(r.get("項目")), _s(r.get("牌子"))
+    d, item, brand = _date_str(r.get("日期")), _s(r.get("項目")), _s(r.get("牌子"))
     delta = r.get("出入庫數量") if r.get("出入庫數量") != "" else 0
     unit, rem = _s(r.get("單位")), (r.get("剩餘") if r.get("剩餘") != "" else "")
     return {"date": d, "item": item, "amount": 0, "sub_cat": brand or "庫存",
@@ -239,7 +260,7 @@ def _genie_inventory_edit(f):
 def _genie_health_record(r):
     if not r.get("項目"):
         return None
-    d, cat, item, val = _s(r.get("日期"))[:10], _s(r.get("類別")), _s(r.get("項目")), _s(r.get("數值"))
+    d, cat, item, val = _date_str(r.get("日期")), _s(r.get("類別")), _s(r.get("項目")), _s(r.get("數值"))
     return {"date": d, "item": f"{item}: {val}", "amount": 0, "sub_cat": cat, "note": "",
             "fields": {"date": d, "sub_cat": cat, "item": item, "value": val}}
 
@@ -257,7 +278,7 @@ def _genie_health_edit(f):
 def _genie_skincare_record(r):
     if not r.get("使用產品") and not r.get("使用儀器mode"):
         return None
-    d, ampm = _s(r.get("日期"))[:10], _s(r.get("早/晚"))
+    d, ampm = _date_str(r.get("日期")), _s(r.get("早/晚"))
     prod, mode, cond = _s(r.get("使用產品")), _s(r.get("使用儀器mode")), _s(r.get("皮膚狀況"))
     return {"date": d, "item": prod or mode, "amount": 0, "sub_cat": ampm, "note": cond,
             "fields": {"date": d, "ampm": ampm, "product": prod, "mode": mode,
@@ -296,7 +317,7 @@ GENIE_SPECS = {
 def _ops_maintenance_record(r):
     if not r.get("項目") and not r.get("日期"):
         return None
-    d, dept, item = _s(r.get("日期"))[:10], _s(r.get("維修部門")), _s(r.get("項目"))
+    d, dept, item = _date_str(r.get("日期")), _s(r.get("維修部門")), _s(r.get("項目"))
     loc, fee, person = _s(r.get("位置")), _safe_num(r.get("費用"), 0), _s(r.get("維修人"))
     note = " · ".join(p for p in [loc, f"師傅:{person}" if person else ""] if p)
     return {"date": d, "item": item, "amount": fee, "sub_cat": dept, "note": note,
@@ -318,7 +339,7 @@ def _ops_maintenance_edit(f):
 def _ops_purchasing_record(r):
     if not r.get("項目") and not r.get("日期"):
         return None
-    d, dept, item = _s(r.get("日期"))[:10], _s(r.get("部門")), _s(r.get("項目"))
+    d, dept, item = _date_str(r.get("日期")), _s(r.get("部門")), _s(r.get("項目"))
     qty, unit_p = _safe_num(r.get("數量"), 1), _safe_num(r.get("單價"), 0)
     tot = _safe_num(r.get("總金額"), unit_p)
     return {"date": d, "item": item, "amount": tot, "sub_cat": dept,
@@ -341,7 +362,7 @@ def _ops_purchasing_edit(f):
 def _ops_inventory_record(r):
     if not r.get("項目"):
         return None
-    d, item = _s(r.get("日期"))[:10], _s(r.get("項目"))
+    d, item = _date_str(r.get("日期")), _s(r.get("項目"))
     loc = _s(r.get("位置(選填)") or r.get("位置"))
     qty, unit = _safe_num(r.get("數量"), 0), _s(r.get("單位"))
     tot = r.get("總數") if r.get("總數") != "" else ""
