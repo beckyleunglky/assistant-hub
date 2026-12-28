@@ -187,7 +187,9 @@ CAL_HTML_CARD = r'''<div class="card" style="overflow:hidden;">
       <input type="text" id="calLoc" placeholder="地點 / 備註（選填）">
     </div>
     <div class="row" style="align-items:center;">
-      <span class="muted" style="white-space:nowrap;">結束日期</span>
+      <span class="muted" style="white-space:nowrap;">開始</span>
+      <input type="date" id="calStartDate" onchange="onCalStartDateChange()">
+      <span class="muted" style="white-space:nowrap;">結束</span>
       <input type="date" id="calEndDate">
       <button type="button" class="btn btn-sub btn-sm hidden" id="calCancelEditBtn" onclick="cancelCalEdit()">取消編輯</button>
     </div>
@@ -336,8 +338,20 @@ function shiftCal(step) {
 
 function selectCalDate(dStr) {
   CAL_SELECTED = dStr;
+  if (!CAL_EDIT_ID) {
+    const startEl = document.getElementById("calStartDate");
+    const endEl = document.getElementById("calEndDate");
+    if (startEl) startEl.value = dStr;
+    if (endEl && (!endEl.value || endEl.value < dStr)) endEl.value = dStr;
+  }
+  renderEvents();
+}
+function onCalStartDateChange() {
+  const v = document.getElementById("calStartDate").value;
+  if (!v) return;
+  CAL_SELECTED = v;
   const endEl = document.getElementById("calEndDate");
-  if (endEl && !CAL_EDIT_ID && (!endEl.value || endEl.value < dStr)) endEl.value = dStr;
+  if (endEl && (!endEl.value || endEl.value < v)) endEl.value = v;
   renderEvents();
 }
 function cancelCalEdit() {
@@ -357,6 +371,7 @@ function editCalEvent(evId) {
   document.getElementById("calTitle").value = ev.title || "";
   document.getElementById("calLoc").value = ev.location || "";
   document.getElementById("calAllDay").checked = !!ev.all_day;
+  document.getElementById("calStartDate").value = days[0].date;
   document.getElementById("calEndDate").value = days[days.length - 1].date;
   toggleCalTimeRow();
   document.getElementById("calAddBtn").textContent = "儲存修改";
@@ -385,7 +400,7 @@ async function addCalEvent() {
   const locEl = document.getElementById("calLoc");
   const title = titleEl.value.trim();
   if (!title) return alert("請輸入日程標題");
-  const targetDate = CAL_SELECTED || _fmtYMD(new Date());
+  const targetDate = document.getElementById("calStartDate").value || CAL_SELECTED || _fmtYMD(new Date());
   const all_day = document.getElementById("calAllDay").checked;
   const st = document.getElementById("calStartTime").value || "09:00";
   const et = document.getElementById("calEndTime").value || "10:00";
