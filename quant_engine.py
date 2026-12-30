@@ -1086,6 +1086,277 @@ def run_post_market_reflection(q_gas_get, q_gas_post, ticker, asset_category="ST
         return {"ok": False, "ticker": tk, "error": err}
     return _persist_post_reflection(q_gas_get, q_gas_post, ctx, ai_res, engine)
 
+# === START: quant_engine.py (AI 估值 + 買入區 + 紅隊反證) ===
+# Valuation is generated on the existing pre-market cron only (no manual
+# button), at most VALUATION_MAX_PER_RUN tickers per run so the cron does
+# not balloon: each valuation is two AI calls (freeze the conclusion,
+# then a red-team pass that tries to refute it without changing numbers).
+# Results are stored as Val_* tail columns on that day's Stock_Logs row
+# (same GAS tail-column assumption as Pred_B_* / Engine_Post); the dash
+# shows the latest valuation per ticker. Refresh cadence: weekly.
+VALUATION_REFRESH_DAYS = 7
+VALUATION_MAX_PER_RUN = 2
+_VAL_FIELDS = ("Val_Low", "Val_Base", "Val_High", "Val_Margin_Pct",
+               "Val_Buy_Low", "Val_Buy_High", "Val_Method", "Val_Thesis",
+               "Val_RedTeam", "Val_RedTeam_Verdict", "Val_Date",
+               "Val_Engine", "Val_RedTeam_Engine")
+
+
+def _val_num(value):
+    try:
+        num = float(str(value).strip().lstrip("'").replace(",", ""))
+    except (TypeError, ValueError, AttributeError):
+        return None
+    return num if math.isfinite(num) and num > 0 else None
+
+
+def compute_buy_zone(fair_low, fair_base, margin_pct):
+    """Buy zone = fair value discounted by the safety margin.
+    Returns (buy_low, buy_high) rounded, or (None, None)."""
+    if not fair_low or not fair_base or margin_pct is None:
+        return None, None
+    factor = 1.0 - (margin_pct / 100.0)
+    if factor <= 0:
+        return None, None
+    return round(fair_low * factor, 2), round(fair_base * factor, 2)
+
+
+def distance_to_buy_zone(price, buy_high):
+    """% the price sits above the buy-zone top; <=0 means in the zone.
+    None when either input is missing/invalid (never fabricated)."""
+    p, b = _val_num(price), _val_num(buy_high)
+    if p is None or b is None:
+        return None
+    return round((p / b - 1.0) * 100.0, 2)
+
+
+def validate_valuation(raw, price):
+    """Validate an AI valuation dict against the reference price.
+    Returns (clean_dict_or_None, error_or_None). Sanity bounds keep a
+    hallucinated number (e.g. 10x the price) out of the sheet."""
+    if not isinstance(raw, dict):
+        return None, "估值格式解析失敗"
+    method = str(raw.get("method") or "").strip()[:60]
+    thesis = str(raw.get("thesis") or "").strip()[:1200]
+    if method.upper() == "N/A" or raw.get("applicable") is False:
+        return {"applicable": False, "method": method or "N/A",
+                "thesis": thesis}, None
+    low = _val_num(raw.get("fair_low"))
+    base = _val_num(raw.get("fair_base"))
+    high = _val_num(raw.get("fair_high"))
+    margin = parse_pct_value(raw.get("safety_margin_pct"))
+    if low is None or base is None or high is None:
+        return None, "估值缺少合理價 low/base/high"
+    if not (low <= base <= high):
+        return None, "估值 low/base/high 次序不正確"
+    ref = _val_num(price)
+    if ref is not None and not (0.2 * ref <= base <= 3.0 * ref):
+        return None, "估值合理價偏離現價太遠，已拒絕寫入"
+    if margin is None or not (0 <= margin <= 50):
+        return None, "安全邊際超出範圍（0–50%）"
+    buy_low, buy_high = compute_buy_zone(low, base, margin)
+    return {
+        "applicable": True, "fair_low": round(low, 2),
+        "fair_base": round(base, 2), "fair_high": round(high, 2),
+        "margin_pct": round(margin, 2), "buy_low": buy_low,
+        "buy_high": buy_high, "method": method or "AI估值",
+        "thesis": thesis,
+    }, None
+
+
+def parse_valuation_row(row):
+    """Stock_Logs row dict -> valuation dict or None (no Val_Date)."""
+    if not isinstance(row, dict):
+        return None
+    date = str(row.get("Val_Date") or "").strip()[:10]
+    if not date:
+        return None
+    return {
+        "date": date,
+        "ticker": str(row.get("Ticker") or "").strip().upper(),
+        "fair_low": _val_num(row.get("Val_Low")),
+        "fair_base": _val_num(row.get("Val_Base")),
+        "fair_high": _val_num(row.get("Val_High")),
+        "margin_pct": parse_pct_value(row.get("Val_Margin_Pct")),
+        "buy_low": _val_num(row.get("Val_Buy_Low")),
+        "buy_high": _val_num(row.get("Val_Buy_High")),
+        "method": str(row.get("Val_Method") or ""),
+        "thesis": str(row.get("Val_Thesis") or ""),
+        "redteam": str(row.get("Val_RedTeam") or ""),
+        "redteam_verdict": str(row.get("Val_RedTeam_Verdict") or ""),
+        "engine": str(row.get("Val_Engine") or ""),
+        "redteam_engine": str(row.get("Val_RedTeam_Engine") or ""),
+    }
+
+
+def latest_valuations(logs):
+    """ticker -> newest valuation dict from Stock_Logs rows."""
+    out = {}
+    for row in logs or []:
+        val = parse_valuation_row(row)
+        if not val or not val["ticker"]:
+            continue
+        cur = out.get(val["ticker"])
+        if cur is None or val["date"] >= cur["date"]:
+            out[val["ticker"]] = val
+    return out
+
+
+def _valuation_due(latest, today_et):
+    if not latest:
+        return True
+    try:
+        last = datetime.strptime(latest["date"], "%Y-%m-%d").date()
+        today = datetime.strptime(today_et, "%Y-%m-%d").date()
+    except (ValueError, KeyError):
+        return True
+    return (today - last).days >= VALUATION_REFRESH_DAYS
+
+
+def _call_valuation(tk, asset_category, quote, cfg):
+    """First pass: freeze a valuation conclusion. Returns
+    (clean_or_None, engine, error_or_None)."""
+    cat = str(asset_category or "STOCK").upper()
+    if tk == "GC=F" or cat == "GOLD":
+        # Gold has no cash flows: no DCF, no invented fair value.
+        return ({"applicable": False, "method": "N/A",
+                 "thesis": "黃金無現金流，唔做 DCF 估值；買入判斷睇技術面同宏觀，唔好用估值區間。"},
+                "", None)
+    kind = "指數 ETF（用指數盈利收益率／forward PE 區間估值，唔好當單一公司 DCF）" \
+        if cat == "INDEX" or tk in ("SPY", "QQQ") else "上市公司（DCF／PE 倍數等基本面方法）"
+    prompt = (
+        f"標的：{tk}（{kind}）| 現價 ${quote['price']} | 昨收 ${quote['prev_close']} | "
+        f"MA20:{_fmt_ma(quote.get('ma20'))} | MA50:{_fmt_ma(quote.get('ma50'))} | "
+        f"MA200:{_fmt_ma(quote.get('ma200'))} | RSI14:{quote['rsi14'] if quote.get('rsi14') is not None else '數據不足'}\n"
+        f"【額外分析原則】{cfg.get('custom_prompt_note') or ''}\n"
+        "請俾出未來 12 個月合理價區間 fair_low / fair_base / fair_high（美元，同現價同一單位），"
+        "同安全邊際 safety_margin_pct（0–50，數字，唔好加 % 號）：買入區 = 合理價打呢個折扣。"
+        "method 簡述用咩估值方法；thesis 講明關鍵假設同不確定性，唔好扮有即時財報數據，"
+        "唔肯定就擴闊區間。只輸出純 JSON："
+        '{"fair_low":0,"fair_base":0,"fair_high":0,"safety_margin_pct":15,'
+        '"method":"估值方法","thesis":"假設與不確定性"}'
+    )
+    ai_call = ask_ai(prompt, system_prompt="你是估值分析引擎，只輸出合法JSON物件，全部使用繁體中文。", json_mode=True)
+    ai_err = _ask_ai_error(ai_call)
+    if ai_err:
+        return None, "", f"AI估值失敗: {ai_err}"
+    clean, err = validate_valuation(safe_json_extract(ai_call.get("text", "")),
+                                    quote["price"])
+    if err:
+        return None, str(ai_call.get("engine") or ""), err
+    return clean, str(ai_call.get("engine") or ""), None
+
+
+def _call_red_team(tk, quote, frozen):
+    """Second pass: try to refute the frozen valuation. Numbers are
+    read-only here. Returns (redteam_dict, engine); failure degrades to
+    a stored note instead of losing the frozen valuation."""
+    prompt = (
+        f"標的：{tk} | 現價 ${quote['price']}\n"
+        f"【已凍結估值結論，唔准改數字】合理價 low {frozen.get('fair_low')} / "
+        f"base {frozen.get('fair_base')} / high {frozen.get('fair_high')}，"
+        f"安全邊際 {frozen.get('margin_pct')}%，方法：{frozen.get('method')}，"
+        f"論據：{frozen.get('thesis')}\n"
+        "你係紅隊，專搵相反證據推翻呢個估值：假設邊度最脆弱、咩情況合理價會大幅低過 base、"
+        "安全邊際夠唔夠。只輸出純 JSON："
+        '{"verdict":"企得住/有保留/唔企得住","counter_evidence":"最強反方證據，簡短"}'
+    )
+    ai_call = ask_ai(prompt, system_prompt="你是紅隊驗證引擎，只輸出合法JSON物件，全部使用繁體中文。", json_mode=True)
+    ai_err = _ask_ai_error(ai_call)
+    if ai_err:
+        return {"verdict": "未完成", "counter_evidence": f"紅隊未完成（{ai_err}），估值未經反方驗證。"}, ""
+    res = safe_json_extract(ai_call.get("text", ""))
+    if not isinstance(res, dict):
+        return {"verdict": "未完成", "counter_evidence": "紅隊回覆解析失敗，估值未經反方驗證。"}, str(ai_call.get("engine") or "")
+    verdict = str(res.get("verdict") or "").strip()
+    if verdict not in ("企得住", "有保留", "唔企得住"):
+        verdict = "有保留"
+    return {"verdict": verdict,
+            "counter_evidence": str(res.get("counter_evidence") or "").strip()[:1200]}, \
+        str(ai_call.get("engine") or "")
+
+
+def _persist_valuation(q_gas_get, q_gas_post, tk, today_et, frozen,
+                       engine, redteam, redteam_engine):
+    data = {
+        "Val_Low": frozen.get("fair_low") or "",
+        "Val_Base": frozen.get("fair_base") or "",
+        "Val_High": frozen.get("fair_high") or "",
+        "Val_Margin_Pct": frozen.get("margin_pct") if frozen.get("margin_pct") is not None else "",
+        "Val_Buy_Low": frozen.get("buy_low") or "",
+        "Val_Buy_High": frozen.get("buy_high") or "",
+        "Val_Method": frozen.get("method") or "",
+        "Val_Thesis": frozen.get("thesis") or "",
+        "Val_RedTeam": (redteam or {}).get("counter_evidence") or "",
+        "Val_RedTeam_Verdict": (redteam or {}).get("verdict") or "",
+        "Val_Date": today_et,
+        "Val_Engine": engine or "",
+        "Val_RedTeam_Engine": redteam_engine or "",
+    }
+    existing = _find_log_row(q_gas_get("Stock_Logs") or [], today_et, tk)
+    if existing and int(existing.get("_row") or 0) >= 2:
+        _gas_post_checked(q_gas_post, {"sheet": "Stock_Logs", "action": "update",
+                                       "row": int(existing["_row"]), "data": data})
+    else:
+        data.update({"Date": today_et, "Ticker": tk})
+        _gas_post_checked(q_gas_post, {"sheet": "Stock_Logs", "action": "append",
+                                       "data": data})
+    return data
+
+
+def run_valuation_update(q_gas_get, q_gas_post, watch_rows):
+    """Weekly AI valuation for due tickers, oldest first, capped per run.
+    Per-ticker failures are isolated and reported, never fatal."""
+    today_et = get_et_date_str()
+    cfg, _ = load_quant_config(q_gas_get)
+    latest = latest_valuations(q_gas_get("Stock_Logs") or [])
+    due = []
+    for w in watch_rows or []:
+        tk = str(w.get("Ticker") or "").strip().upper()
+        if not tk:
+            continue
+        last = latest.get(tk)
+        if _valuation_due(last, today_et):
+            due.append((last["date"] if last else "", tk,
+                        str(w.get("Asset_Type") or "STOCK")))
+    due.sort()
+    results = []
+    for _last_date, tk, cat in due[:VALUATION_MAX_PER_RUN]:
+        try:
+            quote = fetch_quote_and_technicals(tk)
+            if not quote.get("ok"):
+                results.append({"ok": False, "ticker": tk,
+                                "error": quote.get("error") or "報價失敗"})
+                continue
+            frozen, engine, err = _call_valuation(tk, cat, quote, cfg)
+            if err or frozen is None:
+                results.append({"ok": False, "ticker": tk, "error": err})
+                continue
+            # Freeze first, then red-team refutation (numbers read-only).
+            if frozen.get("applicable"):
+                redteam, rt_engine = _call_red_team(tk, quote, frozen)
+            else:
+                redteam = {"verdict": "不適用",
+                           "counter_evidence": "估值不適用，無需紅隊反證。"}
+                rt_engine = ""
+            _persist_valuation(q_gas_get, q_gas_post, tk, today_et, frozen,
+                               engine, redteam, rt_engine)
+            results.append({
+                "ok": True, "ticker": tk, "applicable": bool(frozen.get("applicable")),
+                "fair_base": frozen.get("fair_base"),
+                "buy_high": frozen.get("buy_high"),
+                "distance_pct": distance_to_buy_zone(quote["price"],
+                                                     frozen.get("buy_high")),
+                "redteam_verdict": redteam.get("verdict"),
+            })
+        except Exception as e:
+            print(f"[quant] valuation failed {tk}: {type(e).__name__}: {e}", flush=True)
+            results.append({"ok": False, "ticker": tk, "error": "估值更新失敗，請稍後再試"})
+    return {"updated": results,
+            "due_remaining": max(0, len(due) - VALUATION_MAX_PER_RUN)}
+# === END: quant_engine.py (AI 估值 + 買入區 + 紅隊反證) ===
+
+
 def run_quant_cron(q_gas_get, q_gas_post, mode="pre"):
     if mode not in ("pre", "post", "settle"):
         return {"ok": False, "mode": mode, "error": "mode 只接受 pre / post / settle"}
@@ -1110,7 +1381,8 @@ def run_quant_cron(q_gas_get, q_gas_post, mode="pre"):
         except Exception as e:
             print(f"[quant] cron calendar sync failed: {type(e).__name__}: {e}", flush=True)
             results.append({"calendar_sync": {"ok": False, "error": "日曆同步失敗，請稍後再試"}})
-    for w in (q_gas_get("Watchlist") or []):
+    watch_rows = q_gas_get("Watchlist") or []
+    for w in watch_rows:
         tk = str(w.get("Ticker") or "").strip().upper()
         if tk:
             cat = str(w.get("Asset_Type") or "STOCK").upper()
@@ -1120,6 +1392,16 @@ def run_quant_cron(q_gas_get, q_gas_post, mode="pre"):
             except Exception as e:
                 print(f"[quant] cron {mode} failed {tk}: {type(e).__name__}: {e}", flush=True)
                 results.append({"ok": False, "ticker": tk, "error": "執行失敗，請稍後再試"})
+    if mode == "pre":
+        # Weekly AI valuation + red-team, capped per run; failure here
+        # never fails the predictions already written above.
+        try:
+            results.append({"valuation": run_valuation_update(
+                q_gas_get, q_gas_post, watch_rows)})
+        except Exception as e:
+            print(f"[quant] cron valuation failed: {type(e).__name__}: {e}", flush=True)
+            results.append({"valuation": {"updated": [],
+                                          "error": "估值更新失敗，請稍後再試"}})
     if mode == "post":
         # Settle all due 30D rows (incl. tickers no longer on watchlist).
         try:

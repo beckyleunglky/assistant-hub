@@ -17,6 +17,7 @@ from record_module import (
     RECORD_JS_COMMON,
 )
 from inventory_module import (
+    extract_barcode_products,
     get_latest_inventory_summary,
     build_inventory_prompt_block,
     INVENTORY_JS_HELPER,
@@ -135,6 +136,8 @@ def genie_dash():
             "ok": True,
             "records": records,
             "inventory_summary": get_latest_inventory_summary(
+                sheets.get("Inventory", []), sub_col_name="牌子"),
+            "barcode_products": extract_barcode_products(
                 sheets.get("Inventory", []), sub_col_name="牌子"),
             "todos": todos,
             "todo_lists": todo_lists,
@@ -377,8 +380,43 @@ GENIE_HTML_RECORD = EDIT_MODAL_HTML + r'''
         <button class="pill" onclick="filterRecords('inventory', this)">📦 庫存</button>
         <button class="pill" onclick="filterRecords('skincare', this)">✨ 護膚</button>
       </div>
+      <div id="barcodeBar" class="hidden" style="margin-bottom:10px;">
+        <button type="button" class="btn" style="width:100%;" onclick="openBarcodeScanner()">📷 掃 barcode 入庫／出庫</button>
+      </div>
       <div id="invSummaryBox" class="hidden"></div>
       <div id="recordList"><div class="muted">載入中...</div></div>
+    </div>
+  </div>
+
+  <div id="barcodeMask" class="modal-mask hidden">
+    <div class="modal-box" style="max-height:92vh;overflow-y:auto;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <span style="font-size:16px;font-weight:800;">📷 掃 barcode</span>
+        <button type="button" class="btn btn-sub btn-sm" onclick="closeBarcodeScanner()">✕</button>
+      </div>
+      <video id="barcodeVideo" playsinline muted class="hidden" style="width:100%;border-radius:12px;background:#000;aspect-ratio:4/3;object-fit:cover;"></video>
+      <div id="barcodeScanHint" class="muted" style="margin:8px 0;">準備鏡頭中...</div>
+      <div class="row">
+        <input type="text" id="barcodeManual" inputmode="numeric" placeholder="或者手動輸入 barcode 號碼">
+        <button type="button" class="btn btn-sub" style="white-space:nowrap;" onclick="barcodeManualSubmit()">用呢個號碼</button>
+      </div>
+      <div id="barcodeForm" class="hidden" style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--border);">
+        <div id="barcodeKnown" class="muted" style="margin-bottom:8px;"></div>
+        <div class="row">
+          <input type="text" id="bcItem" placeholder="產品名稱（必填）">
+          <input type="text" id="bcCategory" placeholder="分類（如紙巾）">
+        </div>
+        <div class="row">
+          <input type="text" id="bcBrand" placeholder="牌子">
+          <input type="text" id="bcUnit" placeholder="單位（如包）" value="件">
+        </div>
+        <div class="row">
+          <button type="button" id="bcDirIn" class="btn" style="flex:1;" onclick="setBarcodeDir(1)">＋ 入庫</button>
+          <button type="button" id="bcDirOut" class="btn btn-sub" style="flex:1;" onclick="setBarcodeDir(-1)">－ 出庫</button>
+          <input type="number" id="bcQty" min="0" step="any" value="1" style="max-width:96px;text-align:center;">
+        </div>
+        <button type="button" id="bcConfirmBtn" class="btn" style="width:100%;background:var(--success);" onclick="confirmBarcodeSave()">確認寫入庫存</button>
+      </div>
     </div>
   </div>
 '''
@@ -408,7 +446,7 @@ const BASE_PATH = "/genie";
 // drop any copy left in localStorage by older versions.
 localStorage.removeItem("genie_pin");
 let APP_PIN = sessionStorage.getItem("genie_pin") || "";
-let DASH_DATA = { records: [], inventory_summary: [], todos: [], todo_lists: [], tags: [] };
+let DASH_DATA = { records: [], inventory_summary: [], barcode_products: {}, todos: [], todo_lists: [], tags: [] };
 let CURRENT_FILTER = "all";
 
 function apiHeaders() {
@@ -493,6 +531,7 @@ async function loadDash(force = false) {
     DASH_DATA = {
       records: data.records || [],
       inventory_summary: data.inventory_summary || [],
+      barcode_products: data.barcode_products || {},
       todos: data.todos || [],
       todo_lists: data.todo_lists || [],
       tags: data.tags || []
@@ -759,6 +798,8 @@ function _renderRecordItem(r, grouped) {
 }
 
 function renderRecords() {
+  const bcBar = document.getElementById("barcodeBar");
+  if (bcBar) bcBar.classList.toggle("hidden", CURRENT_FILTER !== "inventory");
   renderInventorySummaryCard("invSummaryBox");
   const listEl = document.getElementById("recordList");
   const all = (DASH_DATA.records || []).map((r, i) => ({ ...r, _origIdx: i }));
@@ -789,6 +830,163 @@ function renderRecords() {
 '''
 # === END: genie_app.py (第 8B 段 - 前端 JS 呼叫共用小標題表單渲染、庫存總覽小卡與近期紀錄列表) ===
 
+
+
+# === START: genie_app.py (barcode 掃描入庫：瀏覽器內置 BarcodeDetector) ===
+GENIE_JS_BARCODE = r'''
+// Barcode inventory (Genie only). Native BarcodeDetector (Chrome on
+// Android); manual number input is the fallback everywhere else.
+// First scan of a code: user fills name/category/brand/unit once and
+// the row's tail token remembers it (server side). Known code: product
+// is prefilled, user picks in/out + qty, confirm before any write.
+let BC_STATE = { code: "", dir: 1, stream: null, timer: null, saving: false, reqId: "", reqRaw: "" };
+
+function _bcCleanCode(v) {
+  const s = String(v || "").trim().replace(/\s+/g, "");
+  return (/^[A-Za-z0-9._-]{4,32}$/.test(s)) ? s : "";
+}
+function _bcStopCamera() {
+  if (BC_STATE.timer) { clearInterval(BC_STATE.timer); BC_STATE.timer = null; }
+  if (BC_STATE.stream) {
+    BC_STATE.stream.getTracks().forEach(t => { try { t.stop(); } catch (e) {} });
+    BC_STATE.stream = null;
+  }
+  const v = document.getElementById("barcodeVideo");
+  if (v) { v.srcObject = null; v.classList.add("hidden"); }
+}
+function closeBarcodeScanner() {
+  _bcStopCamera();
+  document.getElementById("barcodeMask").classList.add("hidden");
+}
+function setBarcodeDir(dir) {
+  BC_STATE.dir = dir < 0 ? -1 : 1;
+  document.getElementById("bcDirIn").className = "btn" + (BC_STATE.dir > 0 ? "" : " btn-sub");
+  document.getElementById("bcDirOut").className = "btn" + (BC_STATE.dir < 0 ? "" : " btn-sub");
+}
+function _bcShowProduct(code) {
+  BC_STATE.code = code;
+  BC_STATE.reqId = ""; BC_STATE.reqRaw = "";
+  _bcStopCamera();
+  const known = (DASH_DATA.barcode_products || {})[code];
+  document.getElementById("barcodeScanHint").textContent = "Barcode：" + code;
+  document.getElementById("bcItem").value = known ? (known.item || "") : "";
+  document.getElementById("bcCategory").value = known ? (known.category || "") : "";
+  document.getElementById("bcBrand").value = known ? (known.brand || "") : "";
+  document.getElementById("bcUnit").value = known ? (known.unit || "件") : "件";
+  document.getElementById("bcQty").value = "1";
+  setBarcodeDir(1);
+  document.getElementById("barcodeKnown").textContent = known
+    ? ("認得呢件產品，現有庫存 " + known.remain + (known.unit || "") + "。揀入庫／出庫同數量，確認先寫入。")
+    : "第一次掃呢個 barcode，入一次產品資料，之後系統會記住。";
+  document.getElementById("barcodeForm").classList.remove("hidden");
+}
+function barcodeManualSubmit() {
+  const code = _bcCleanCode(document.getElementById("barcodeManual").value);
+  if (!code) return alert("barcode 號碼格式唔啱，請再檢查");
+  _bcShowProduct(code);
+}
+async function openBarcodeScanner() {
+  document.getElementById("barcodeMask").classList.remove("hidden");
+  document.getElementById("barcodeForm").classList.add("hidden");
+  document.getElementById("barcodeManual").value = "";
+  BC_STATE.code = "";
+  const hint = document.getElementById("barcodeScanHint");
+  if (!("BarcodeDetector" in window) || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    hint.textContent = "呢個瀏覽器唔支援自動掃描，請手動輸入 barcode 號碼。";
+    return;
+  }
+  hint.textContent = "準備鏡頭中...（第一次要俾鏡頭權限）";
+  try {
+    const wanted = ["ean_13", "ean_8", "upc_a", "upc_e", "code_128", "code_39", "itf", "codabar"];
+    let formats = wanted;
+    try {
+      const supported = await BarcodeDetector.getSupportedFormats();
+      const hit = wanted.filter(f => supported.includes(f));
+      if (hit.length) formats = hit;
+    } catch (e) {}
+    const detector = new BarcodeDetector({ formats: formats });
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: "environment" } }, audio: false
+    });
+    BC_STATE.stream = stream;
+    const video = document.getElementById("barcodeVideo");
+    video.srcObject = stream;
+    video.classList.remove("hidden");
+    await video.play();
+    hint.textContent = "將 barcode 對準鏡頭...";
+    BC_STATE.timer = setInterval(async () => {
+      if (!BC_STATE.stream) return;
+      try {
+        const found = await detector.detect(video);
+        if (found && found.length) {
+          const code = _bcCleanCode(found[0].rawValue);
+          if (code) _bcShowProduct(code);
+        }
+      } catch (e) { /* transient frame errors: keep scanning */ }
+    }, 300);
+  } catch (e) {
+    _bcStopCamera();
+    hint.textContent = "開唔到鏡頭（可能未俾權限），請手動輸入 barcode 號碼。";
+  }
+}
+function _bcRequestId(raw) {
+  // Stable per identical payload: retry after a slow save is recognised
+  // server-side as the same submission; editing the form mints a new ID.
+  if (BC_STATE.reqId && BC_STATE.reqRaw === raw) return BC_STATE.reqId;
+  BC_STATE.reqRaw = raw;
+  BC_STATE.reqId = (window.crypto && crypto.randomUUID)
+    ? crypto.randomUUID()
+    : "bc-" + Date.now() + "-" + Math.random().toString(36).slice(2, 10);
+  return BC_STATE.reqId;
+}
+async function confirmBarcodeSave() {
+  if (BC_STATE.saving) return;
+  const item = document.getElementById("bcItem").value.trim();
+  const qtyAbs = Number(document.getElementById("bcQty").value);
+  if (!BC_STATE.code) return alert("未有 barcode 號碼");
+  if (!item) return alert("請入產品名稱");
+  if (!isFinite(qtyAbs) || qtyAbs <= 0) return alert("數量要大過 0");
+  const payloadItem = {
+    category: "inventory",
+    date: (typeof _localTodayStr === "function") ? _localTodayStr() : "",
+    item: item,
+    sub_cat: document.getElementById("bcBrand").value.trim(),
+    qty: BC_STATE.dir * qtyAbs,
+    note: document.getElementById("bcUnit").value.trim() || "件",
+    barcode: BC_STATE.code,
+    barcode_category: document.getElementById("bcCategory").value.trim()
+  };
+  const raw = JSON.stringify(payloadItem);
+  BC_STATE.saving = true;
+  const btn = document.getElementById("bcConfirmBtn");
+  if (btn) { btn.disabled = true; btn.textContent = "寫入中..."; }
+  setSync("寫入中...");
+  try {
+    const res = await fetch(BASE_PATH + "/api/record", {
+      method: "POST",
+      headers: apiHeaders(),
+      body: JSON.stringify({ items: [payloadItem], client_request_id: _bcRequestId(raw), client_date: payloadItem.date })
+    });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok || !out.ok) {
+      setSync("寫入失敗", false);
+      alert(out.error || "寫入失敗，未入庫，請重試");
+      await loadDash(true);
+      return;
+    }
+    BC_STATE.reqId = ""; BC_STATE.reqRaw = "";
+    closeBarcodeScanner();
+    await loadDash(true);
+  } catch (e) {
+    setSync("連線失敗", false);
+    alert("連線失敗，未入庫，請重試");
+  } finally {
+    BC_STATE.saving = false;
+    if (btn) { btn.disabled = false; btn.textContent = "確認寫入庫存"; }
+  }
+}
+'''
+# === END: genie_app.py (barcode 掃描入庫) ===
 
 
 # === START: genie_app.py (第 9 段 - 前端初始化、SW 註冊與 /app 頁面組裝路由) ===
@@ -824,6 +1022,7 @@ def genie_app_page():
         + INVENTORY_JS_HELPER
         + GENIE_JS_RECORD
         + GENIE_JS_RECORD_LIST
+        + GENIE_JS_BARCODE
         + TODO_JS_LOGIC
         + GENIE_JS_INIT
     )

@@ -21,6 +21,7 @@ from quant_engine import (
     run_quant_cron,
     get_et_date_str,
     fetch_quote_and_technicals,
+    latest_valuations,
 )
 
 quant_bp = Blueprint("quant_bp", __name__)
@@ -300,6 +301,7 @@ def quant_dash():
             "rules": rules,
             "watchlist": watchlist,
             "records": records,
+            "valuations": latest_valuations(stk_logs),
             "calendar": calendar
         })
     except QuantGasError as e:
@@ -791,6 +793,11 @@ QUANT_HTML_BODY = r'''<body>
       <div class="muted" style="margin-top:10px;">🌅 開市前推演同 🌃 收市覆盤由排程自動執行，唔使手動㩒。</div>
     </div>
 
+    <div class="card" style="border-left:4px solid var(--gold);">
+      <div class="card-hd"><span class="title">🎯 AI 估值 · 買入區</span><span class="muted" id="valDate"></span></div>
+      <div id="valuationBox"><div class="muted">估值由排程每星期自動更新，未有數據。</div></div>
+    </div>
+
     <div class="card">
       <div class="card-hd"><span class="title">推演週期</span><span class="muted" id="scoreNote"></span></div>
       <div class="period-bar">
@@ -866,7 +873,7 @@ const BASE_PATH = "/quant";
 // never localStorage. Sent as X-App-Pin header, matching backend auth.
 let APP_PIN = "";
 try { APP_PIN = sessionStorage.getItem("quant_pin") || ""; } catch (e) { APP_PIN = ""; }
-let DASH_DATA = { config: {}, rules: [], watchlist: [], records: [], calendar: [] };
+let DASH_DATA = { config: {}, rules: [], watchlist: [], records: [], valuations: {}, calendar: [] };
 let QUOTES = {};           // ticker -> quote object from /api/quotes
 let QUOTES_LOADING = false;
 let VIEW = "watch";        // watch | detail | macro | cal
@@ -985,6 +992,7 @@ async function loadQuotes() {
       QUOTES = out.quotes;
       renderQuoteList();
       renderDetailQuote();
+      renderValuation();
       const el = document.getElementById("quoteUpdated");
       el.textContent = out.updated_at ? ("報價更新：" + out.updated_at + "（紅升綠跌）") : "";
     }
@@ -1037,6 +1045,25 @@ function quoteCells(tk) {
     '<span class="q-num ' + cls + '">' + escHtml(fmtSigned(Number(q.change_amt))) + "</span>" +
     '<span class="q-pct">' + pctTagHtml(Number(q.change_pct)) + "</span>";
 }
+/* ---------- AI 估值 / 買入區距離 ---------- */
+function valuationOf(tk) {
+  return (DASH_DATA.valuations || {})[tk] || null;
+}
+function valDistancePct(tk) {
+  const v = valuationOf(tk);
+  const q = QUOTES[tk];
+  if (!v || !v.buy_high || !q || !q.ok || !(Number(q.price) > 0)) return null;
+  return (Number(q.price) / Number(v.buy_high) - 1) * 100;
+}
+function valDistanceHtml(tk) {
+  const v = valuationOf(tk);
+  if (!v) return '<div class="q-sub">估值待排程</div>';
+  if (!v.buy_high) return '<div class="q-sub">估值 N/A</div>';
+  const d = valDistancePct(tk);
+  if (d == null) return '<div class="q-sub">買入區 ≤ ' + escHtml(Number(v.buy_high).toFixed(2)) + "</div>";
+  if (d <= 0) return '<div class="q-sub"><span class="badge badge-gold">已入買入區</span></div>';
+  return '<div class="q-sub">距買入區 +' + escHtml(d.toFixed(1)) + "%</div>";
+}
 function renderQuoteList() {
   const watch = DASH_DATA.watchlist || [];
   const el = document.getElementById("quoteList");
@@ -1047,7 +1074,8 @@ function renderQuoteList() {
   el.innerHTML = watch.map(w =>
     '<button class="quote-row" data-action="chip-ticker" data-ticker="' + escHtml(w.ticker) + '">' +
       '<span><span class="q-name">' + escHtml(w.ticker) + '</span> ' +
-      '<span class="q-sub">' + escHtml(w.asset_type || "") + "</span></span>" +
+      '<span class="q-sub">' + escHtml(w.asset_type || "") + "</span>" +
+      valDistanceHtml(w.ticker) + "</span>" +
       quoteCells(w.ticker) +
     "</button>"
   ).join("");
@@ -1142,6 +1170,46 @@ function renderDetailQuote() {
     '<div class="muted">昨收 ' + escHtml(Number(q.prev_close).toFixed(2)) +
       (q.quote_time ? " · 報價時間 " + escHtml(String(q.quote_time).replace("T", " ").slice(0, 16)) : "") +
       (q.is_stale ? " · 數據可能已過期" : "") + "</div>";
+}
+function renderValuation() {
+  const box = document.getElementById("valuationBox");
+  if (!box) return;
+  const v = valuationOf(ACTIVE_TICKER);
+  document.getElementById("valDate").textContent = v && v.date ? ("估值日期：" + v.date) : "";
+  if (!v) {
+    box.innerHTML = '<div class="muted">估值由排程每星期自動更新（開市前 cron，每次最多更新 2 隻），未有數據。</div>';
+    return;
+  }
+  if (!v.buy_high) {
+    box.innerHTML = '<div class="stage"><div class="stage-hd">估值不適用（' +
+      escHtml(v.method || "N/A") + '）</div>' + escBr(v.thesis || "") + "</div>";
+    return;
+  }
+  const money = n => (n == null ? "—" : "$" + Number(n).toFixed(2));
+  const d = valDistancePct(ACTIVE_TICKER);
+  const distHtml = d == null
+    ? '<span class="badge">距離待報價</span>'
+    : (d <= 0
+      ? '<span class="badge badge-gold">已入買入區</span>'
+      : '<span class="badge">距買入區 +' + escHtml(d.toFixed(1)) + "%</span>");
+  const verdictCls = v.redteam_verdict === "唔企得住" ? "badge-up"
+    : (v.redteam_verdict === "企得住" ? "badge-down" : "badge-gold");
+  box.innerHTML =
+    '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:8px;">' +
+      distHtml +
+      '<span class="badge">安全邊際 ' + escHtml(v.margin_pct == null ? "—" : Number(v.margin_pct).toFixed(0) + "%") + "</span>" +
+      (v.method ? '<span class="muted">' + escHtml(v.method) + "</span>" : "") +
+    "</div>" +
+    '<table class="ab-table"><tbody>' +
+      "<tr><td>合理價 low / base / high</td><td>" +
+        escHtml(money(v.fair_low) + " / " + money(v.fair_base) + " / " + money(v.fair_high)) + "</td></tr>" +
+      "<tr><td>買入區</td><td>" + escHtml(money(v.buy_low) + " – " + money(v.buy_high)) + "</td></tr>" +
+    "</tbody></table>" +
+    (v.thesis ? '<div class="stage"><div class="stage-hd">估值論據（已凍結）</div>' + escBr(v.thesis) + "</div>" : "") +
+    '<div class="stage"><div class="stage-hd">🟥 紅隊反證 ' +
+      (v.redteam_verdict ? '<span class="badge ' + verdictCls + '">' + escHtml(v.redteam_verdict) + "</span>" : "") +
+      "</div>" + escBr(v.redteam || "未有紅隊記錄。") + "</div>" +
+    '<div class="muted" style="margin-top:6px;">AI 估值只作參考，唔係買賣建議；數字每星期排程更新，紅隊唔會改凍結咗嘅估值。</div>';
 }
 function renderLogs() {
   const recsAll = tickerRecords(ACTIVE_TICKER);
@@ -1240,6 +1308,7 @@ function renderDetail() {
   document.getElementById("period1dBtn").classList.toggle("active", PERIOD === "1D");
   document.getElementById("period30dBtn").classList.toggle("active", PERIOD === "30D");
   renderDetailQuote();
+  renderValuation();
   renderScore();
   renderLogs();
   renderStockRules();

@@ -29,7 +29,10 @@ from hub_common import (
     resolve_row_index, row_record_id, validate_delete,
 )
 from hub_config import canonical_category, is_prepaid_category, load_config, normalize_category
-from inventory_module import calc_next_inventory_rows, inventory_key, recompute_inventory_updates
+from inventory_module import (
+    barcode_token, calc_next_inventory_rows, clean_barcode, inventory_key,
+    recompute_inventory_updates,
+)
 from record_module import calc_qty_unit_total, is_amount_category, is_inventory_category
 from shared_core import get_hk_date_str, get_hk_time_str
 
@@ -249,7 +252,9 @@ def _genie_inventory_record(r):
 def _genie_inventory_add(it, ctx):
     qty = it.get("qty") if it.get("qty") is not None else (it.get("amount") or 1)
     return {"date": _s(it.get("date")) or ctx["default_date"], "item": _s(it.get("item")),
-            "sub": _s(it.get("sub_cat")), "delta": qty, "unit": _s(it.get("note")) or "件"}
+            "sub": _s(it.get("sub_cat")), "delta": qty, "unit": _s(it.get("note")) or "件",
+            "barcode": clean_barcode(it.get("barcode")),
+            "barcode_category": _s(it.get("barcode_category"))[:60]}
 
 
 def _genie_inventory_edit(f):
@@ -796,8 +801,17 @@ def _handle_add(cfg, body):
         rows = calc_next_inventory_rows(
             existing, [e for e, _ in pending_inv],
             sub_col_name=cfg["inventory_sub_col"])
-        grouped[inv_spec["sheet"]] = [row + [rid] for row, (_, rid)
-                                      in zip(rows, pending_inv)]
+        inv_rows = []
+        for row, (entry, rid) in zip(rows, pending_inv):
+            cells = row + [rid]
+            # Barcode memory is Genie-only; Ops rows never gain the token.
+            if cfg.get("system") == "genie":
+                token = barcode_token(entry.get("barcode"),
+                                      entry.get("barcode_category"))
+                if token:
+                    cells.append(token)
+            inv_rows.append(cells)
+        grouped[inv_spec["sheet"]] = inv_rows
 
     results, saved_count = {}, 0
     for sheet, rows in grouped.items():

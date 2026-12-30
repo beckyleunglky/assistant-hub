@@ -9,6 +9,54 @@
 from hub_common import finite_decimal
 from hub_config import normalize_category
 
+# Barcode memory lives as a tail token cell on the inventory row, after
+# the record_id: "BC:<code>" or "BC:<code>|<category>". Same tail-cell
+# assumption as record_id (GAS append tolerates extra tail cells, no
+# header change needed). Category is display metadata only; the balance
+# key stays (item, brand) as before.
+BARCODE_TOKEN_PREFIX = "BC:"
+
+
+def clean_barcode(value):
+    """Normalise a scanned/typed barcode, or '' when implausible."""
+    s = str(value or "").strip().replace(" ", "").replace("\t", "")
+    if not (4 <= len(s) <= 32):
+        return ""
+    if any(not (c.isalnum() or c in "-._") for c in s):
+        return ""
+    return s
+
+
+def barcode_token(barcode, category=""):
+    code = clean_barcode(barcode)
+    if not code:
+        return ""
+    cat = str(category or "").strip().replace("|", "／")[:60]
+    return BARCODE_TOKEN_PREFIX + code + (("|" + cat) if cat else "")
+
+
+def parse_barcode_token(cell):
+    """'BC:<code>|<category>' -> (code, category) or ('', '')."""
+    s = str(cell or "").strip()
+    if not s.startswith(BARCODE_TOKEN_PREFIX):
+        return "", ""
+    code, _, cat = s[len(BARCODE_TOKEN_PREFIX):].partition("|")
+    code = clean_barcode(code)
+    return (code, cat.strip()[:60]) if code else ("", "")
+
+
+def _row_barcode(row, barcode_idx=None):
+    if barcode_idx is not None:
+        code = clean_barcode(_cell(row, barcode_idx))
+        if code:
+            return code, ""
+    if isinstance(row, (list, tuple)):
+        for cell in row:
+            code, cat = parse_barcode_token(cell)
+            if code:
+                return code, cat
+    return "", ""
+
 
 def _to_num(val, default=0.0):
     if val in (None, "") or isinstance(val, bool):
@@ -53,6 +101,7 @@ def _inventory_columns(values, sub_col_name="牌子"):
         "delta": _header_index(headers, ["出入庫數量", "數量"]),
         "unit": _header_index(headers, ["單位"]),
         "remain": _header_index(headers, ["剩餘", "總數"]),
+        "barcode": _header_index(headers, ["Barcode", "barcode", "條碼"]),
     }
     if cols["item"] is None:
         return None
@@ -81,6 +130,7 @@ def _sorted_inventory_entries(values, sub_col_name="牌子"):
             continue
         sub = str(_cell(row, cols["sub"]) or "").strip()
         delta_raw = _cell(row, cols["delta"])
+        barcode, barcode_cat = _row_barcode(row, cols.get("barcode"))
         entries.append({
             "row_index": seq,
             "seq": seq,
@@ -90,6 +140,8 @@ def _sorted_inventory_entries(values, sub_col_name="牌子"):
             "unit": str(_cell(row, cols["unit"]) or "").strip(),
             "delta": None if delta_raw in (None, "") else _to_num(delta_raw, 0),
             "remain_raw": _cell(row, cols["remain"]),
+            "barcode": barcode,
+            "barcode_category": barcode_cat,
             "key": _key(item, sub),
             "row": list(row),
         })
@@ -126,6 +178,29 @@ def get_latest_inventory_summary(values, sub_col_name="牌子"):
             "unit": e["unit"], "date": e["date"],
         }
     return list(latest.values())
+
+
+def extract_barcode_products(values, sub_col_name="牌子"):
+    """barcode -> remembered product {barcode, item, brand, category,
+    unit, remain}. Latest row carrying the barcode wins for metadata;
+    remain is the replayed balance for that (item, brand)."""
+    entries, _cols = _sorted_inventory_entries(values, sub_col_name)
+    if not entries:
+        return {}
+    balances = _replay_balances(entries)
+    products = {}
+    for e in entries:  # sorted ascending; later rows overwrite metadata
+        if not e.get("barcode"):
+            continue
+        products[e["barcode"]] = {
+            "barcode": e["barcode"],
+            "item": e["item"],
+            "brand": e["sub"],
+            "category": e.get("barcode_category") or "",
+            "unit": e["unit"] or "件",
+            "remain": balances.get(e["key"], 0),
+        }
+    return products
 
 
 def build_inventory_prompt_block(values, sub_col_name="牌子"):
