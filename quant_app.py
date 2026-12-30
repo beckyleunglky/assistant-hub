@@ -807,12 +807,17 @@ QUANT_HTML_BODY = r'''<body>
       <div id="scoreBox"></div>
     </div>
 
-    <div class="card">
+    <div class="period-bar" role="tablist" aria-label="記錄與規則">
+      <button class="period-btn active" id="detailLogsTab" data-action="detail-tab" data-tab="logs">📋 推演與覆盤記錄</button>
+      <button class="period-btn" id="detailRulesTab" data-action="detail-tab" data-tab="rules">📜 相關規則<span class="cnt" id="stockRuleCount"></span></button>
+    </div>
+
+    <div class="card" id="detailLogsCard">
       <div class="card-hd"><span class="title">推演與覆盤記錄</span><span class="muted" id="logCount"></span></div>
       <div id="logList"><div class="muted">載入中...</div></div>
     </div>
 
-    <div class="card" style="border-left:4px solid var(--primary);">
+    <div class="card hidden" id="detailRulesCard" style="border-left:4px solid var(--primary);">
       <div class="card-hd">
         <span class="title">📜 相關規則 (L2 / L3)</span>
         <button class="btn btn-sm" data-action="add-stock-rule">+ 新增規則</button>
@@ -879,6 +884,7 @@ let QUOTES_LOADING = false;
 let VIEW = "watch";        // watch | detail | macro | cal
 let ACTIVE_TICKER = "";
 let PERIOD = "1D";         // 1D | 30D
+let DETAIL_TAB = "logs";   // logs | rules（個股詳情：記錄／規則分頁）
 
 function apiHeaders() {
   return { "Content-Type": "application/json", "X-App-Pin": APP_PIN };
@@ -1017,6 +1023,7 @@ function showView(view) {
 }
 function selectTicker(tk) {
   ACTIVE_TICKER = tk;
+  DETAIL_TAB = "logs";
   renderDetail();
   showView("detail");
 }
@@ -1291,6 +1298,7 @@ function promoteThreshold() {
 function renderStockRules() {
   const rules = (DASH_DATA.rules || []).filter(r =>
     (r.layer === "L2" || r.layer === "L3") && (r.target === ACTIVE_TICKER || r.target === "ALL"));
+  document.getElementById("stockRuleCount").textContent = rules.length + " 條";
   const el = document.getElementById("stockRules");
   el.innerHTML = rules.length
     ? rules.map(r => ruleBoxHtml(r, promoteThreshold())).join("")
@@ -1312,6 +1320,10 @@ function renderDetail() {
   renderScore();
   renderLogs();
   renderStockRules();
+  document.getElementById("detailLogsTab").classList.toggle("active", DETAIL_TAB === "logs");
+  document.getElementById("detailRulesTab").classList.toggle("active", DETAIL_TAB === "rules");
+  document.getElementById("detailLogsCard").classList.toggle("hidden", DETAIL_TAB !== "logs");
+  document.getElementById("detailRulesCard").classList.toggle("hidden", DETAIL_TAB !== "rules");
 }
 
 /* ---------- Macro / 日曆 ---------- */
@@ -1462,6 +1474,7 @@ document.addEventListener("click", function (ev) {
   else if (action === "chip-ticker") selectTicker(btn.getAttribute("data-ticker"));
   else if (action === "nav") showView(btn.getAttribute("data-view"));
   else if (action === "period") { PERIOD = btn.getAttribute("data-period"); renderDetail(); }
+  else if (action === "detail-tab") { DETAIL_TAB = btn.getAttribute("data-tab"); renderDetail(); }
   else if (action === "add-macro-rule") openRuleModal(null, "L1", "ALL");
   else if (action === "add-stock-rule") openRuleModal(null, "L2", ACTIVE_TICKER);
   else if (action === "edit-rule") openRuleModal(btn.getAttribute("data-id"));
